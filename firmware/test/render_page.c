@@ -7,6 +7,9 @@
  * cues 2 and 18 on bank A) and one stale one (18M, not heard for 42 s, wire on
  * cue 1). Frames are the verified ones; timestamps, counters and the
  * continuity on the 36M are made up.
+ * The USB device table shows a dock: a hub on the root port, an Ethernet
+ * adapter and the 18R2 behind it (18R2 strings from docs/investigation.md;
+ * the hub, the Ethernet adapter and the host counters are made up).
  */
 #include <stdio.h>
 #include <string.h>
@@ -33,6 +36,24 @@ static void event(uint32_t t, const char *text)
     snprintf(e->text, sizeof(e->text), "%s", text);
     st.event_head = (st.event_head + 1) % LOG_EVENTS;
     if (st.event_count < LOG_EVENTS) st.event_count++;
+}
+
+static void usb_dev(uint8_t addr, uint16_t vid, uint16_t pid, uint8_t cls, uint8_t parent, uint8_t port,
+                    const uint8_t *ifs, uint8_t n_if, const char *manu, const char *prod)
+{
+    usb_dev_entry_t *e = &st.usb_devs[st.usb_dev_n++];
+    memset(e, 0, sizeof(*e));
+    e->addr = addr;
+    e->vid = vid;
+    e->pid = pid;
+    e->dev_class = cls;
+    e->speed = 1;
+    e->parent_addr = parent;
+    e->parent_port = port;
+    e->n_if = n_if;
+    memcpy(e->if_class, ifs, n_if < USB_DEV_IFACES ? n_if : USB_DEV_IFACES);
+    snprintf(e->manufacturer, sizeof(e->manufacturer), "%s", manu);
+    snprintf(e->product, sizeof(e->product), "%s", prod);
 }
 
 static void write_file(void *ctx, const char *d, size_t n)
@@ -129,6 +150,26 @@ int main(int argc, char **argv)
     st.rx_frames = 1534; st.tx_frames = 41; st.rx_by_type_notice = 1520; st.rx_by_type_status = 3;
     st.rx_by_type_module = 10; st.rx_by_type_devinfo = 1; st.watchdog_trips = 1;
     st.last_rx_ms = 1530000;
+
+    {   /* USB host: a dock (hub + Ethernet) with the 18R2 behind it. */
+        static const uint8_t hub_if[] = { 0x09 }, eth_if[] = { 0xFF }, cobra_if[] = { 0x02, 0x0A };
+        usb_dev(1, 0x2109, 0x2817, 0x09, 0, 1, hub_if, 1, "VIA Labs, Inc.", "USB2.0 Hub");
+        usb_dev(2, 0x0BDA, 0x8153, 0x00, 1, 2, eth_if, 1, "Realtek", "USB 10/100/1000 LAN");
+        usb_dev(3, 0x2504, 0x0300, 0x02, 1, 4, cobra_if, 2, "COBRA FIRING SYSTEMS", "COBRA 18R2");
+        st.usb_dev_listed = 3;
+        st.usb_scans = 715;
+        st.usb_scan_t_ms = 1530100;
+        st.lib_num_devices = 3;
+        st.lib_num_clients = 2;
+        st.cdc_new_dev_cbs = 3;
+        st.cdc_new_dev_vid = 0x2504;
+        st.cdc_new_dev_pid = 0x0300;
+        st.cdc_new_dev_t_ms = 1900;
+        st.host_new_dev_events = 3;
+        st.open_attempts = 3;
+        snprintf(st.open_err, sizeof(st.open_err), "ESP_ERR_NOT_FOUND");
+        st.open_err_t_ms = 1400000;
+    }
 
     FILE *f = fopen(argc > 1 ? argv[1] : "page.html", "w");
     if (!f) return 1;

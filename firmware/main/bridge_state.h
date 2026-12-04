@@ -34,6 +34,26 @@ typedef struct {
     char text[72];
 } event_log_t;
 
+/* USB devices seen by the host library (the "USB devices seen" table). */
+#define USB_DEVS_MAX      12   /* entries kept per scan */
+#define USB_DEV_IFACES    6    /* interface classes kept per device */
+#define USB_HOST_CHANNELS 8    /* ESP32-S3 USB-OTG host channels (hardware, not configurable) */
+#define USB_ERR_NAME_LEN  28
+
+typedef struct {
+    uint8_t addr;
+    char err[USB_ERR_NAME_LEN]; /* usb_host_device_open() failed: error name; nothing below is set */
+    uint16_t vid, pid;
+    uint8_t dev_class;          /* bDeviceClass (0x09 = hub, 0x00 = per interface) */
+    uint8_t speed;              /* 0 low, 1 full, 2 high */
+    uint8_t parent_addr;        /* 0 = root port, 0xFF = parent not in this scan */
+    uint8_t parent_port;
+    uint8_t n_if;               /* interfaces in the active configuration (alt 0) */
+    uint8_t if_class[USB_DEV_IFACES];
+    char manufacturer[24];      /* from the strings cached at enumeration; "" if none */
+    char product[32];
+} usb_dev_entry_t;
+
 typedef struct {
     bool started;               /* WiFi soft-AP and USB host are up (status LED) */
     usb_state_t usb;
@@ -67,6 +87,33 @@ typedef struct {
     uint32_t event_head, event_count;   /* ring of events */
     event_log_t events[LOG_EVENTS];
     uint32_t watchdog_trips;
+
+    /* USB host diagnostics. The device table is rewritten by the scanner task every couple
+       of seconds; the counters are since boot. */
+    uint32_t usb_scan_t_ms;         /* last scan, 0 = none yet */
+    uint32_t usb_scans;
+    char usb_scan_err[USB_ERR_NAME_LEN];   /* scanner client / address list error, "" = none */
+    uint8_t usb_dev_listed;         /* addresses the host library listed (can exceed USB_DEVS_MAX) */
+    uint8_t usb_dev_n;              /* entries in usb_devs */
+    usb_dev_entry_t usb_devs[USB_DEVS_MAX];
+    int8_t lib_num_devices;         /* usb_host_lib_info(): devices incl. ones still enumerating, -1 = unknown */
+    int8_t lib_num_clients;
+
+    uint32_t cdc_new_dev_cbs;       /* new-device callbacks from the CDC-ACM driver */
+    uint16_t cdc_new_dev_vid, cdc_new_dev_pid;   /* of the last one */
+    uint32_t cdc_new_dev_t_ms;
+    uint32_t host_new_dev_events, host_dev_gone_events;   /* seen by the scanner's own client */
+
+    uint32_t open_attempts;         /* cdc_acm_host_open() calls for the 18R2 */
+    uint32_t open_fails_in_row;
+    char open_err[USB_ERR_NAME_LEN];   /* last failure, "" = none yet */
+    uint32_t open_err_t_ms;
+
+    uint32_t lib_flag_events;       /* usb_host_lib_handle_events() returns with any flag set */
+    uint32_t lib_no_clients, lib_all_free;
+    uint32_t lib_flags_seen;        /* OR of all flags seen */
+    uint32_t root_power_cycles;     /* re-enumerations by root port power cycle */
+    uint32_t recover_failures;      /* failed recoveries in a row (watchdog trips / failed re-opens) */
 } bridge_state_t;
 
 void bridge_state_init(void);

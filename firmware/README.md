@@ -252,8 +252,16 @@ booted it is a USB device and supplies nothing, so the bridge needs its own
 5 V supply (a power bank is enough), and that 5 V should also reach the
 remote's VBUS pin.
 
+**Working bench setup (verified):** a USB-C hub with a charging port.
+Charger or power bank into the hub's charging port, the ESP32 board on the
+hub's host ("PC") connector, and the 18R2 on one of the hub's device ports
+(a USB-C port needed an A-to-C OTG adapter for the remote's cable). The hub
+powers the board and the remote's side, and the bridge opens the 18R2 through
+it. With the board on any other hub port the host sees no devices at all.
+
 On-board checks done so far: boot, soft-AP, status page and the status LED
-(blue at start, red blink with no remote) all work on a HW-747 board. The
+(blue at start, red blink with no remote, green with the remote answering)
+all work on a HW-747 board, including USB host mode through a hub. The
 default red/green order is right for it.
 
 None of this has been checked on the board. These are the things to find out,
@@ -330,6 +338,19 @@ physical unplug/replug brought it back. The firmware's watchdog:
    the device and enumerate it again, with a bus reset.
 3. This repeats (re-open, then port power cycle) for as long as the remote
    stays silent, and every step is listed on the page.
+4. Behind a hub, a root port power cycle resets the hub and everything on
+   it, so when the latest USB scan shows a hub the watchdog closes and
+   re-opens up to 5 times (watchdog trips or failed re-opens in a row)
+   before it power-cycles the root port.
+
+While the 18R2 is not open, the firmware tries `cdc_acm_host_open()` for
+2504:0300, at any address, every 2 s, whatever else enumerates. It does not
+open other CDC-ACM devices. The page's "USB host" and "USB devices seen"
+sections show the open attempts and last error, the CDC driver's
+new-device callbacks, the host library's event flags, and every device the
+host library has enumerated (address, VID:PID, class, speed, parent hub and
+port, interface classes, strings), with an estimate of the 8 host channels
+in use (1 per device, +1 per hub, +3 for the open 18R2).
 
 What the stack can **not** do: remove 5 V from VBUS. The root port power state
 is internal to the USB controller; this board has no VBUS switch for it to
@@ -362,7 +383,8 @@ README. UART adapter connected. Log lines below are what the code prints;
    I (...) usb: opened COBRA 18R2 (2504:0300)
    ```
    followed by the descriptor dump. If nothing appears, go back to questions
-   2 to 4. If a different VID:PID appears, the page flags it as not an 18R2.
+   2 to 4. Every enumerated device, the 18R2 or not, is listed under "USB
+   devices seen" on the page.
 4. **Session.** Expect, within a few seconds (heartbeats with no flags are
    logged only at debug level):
    ```
@@ -397,8 +419,8 @@ README. UART adapter connected. Log lines below are what the code prints;
 7. **Watchdog**, if the remote goes silent on its own (or switch the remote
    off while plugged in, which may instead look like a disconnect):
    ```
-   W (...) state: event: watchdog: no valid frame for 5 s; closing and re-opening
-   W (...) state: event: watchdog: still silent after re-open; re-enumerating (port power cycle)
+   W (...) state: event: watchdog: no valid frame for 5 s; close and re-open (1 of 2)
+   W (...) state: event: watchdog: no valid frame for 5 s; port power cycle (2 fails)
    ```
    Note whether the remote comes back after the port power cycle. That
    answers whether a VBUS switch is needed (section 5).

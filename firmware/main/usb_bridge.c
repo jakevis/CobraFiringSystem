@@ -5,7 +5,14 @@
  * Tasks:
  *   usb_lib   - services the ESP-IDF USB Host Library.
  *   cobra     - opens the device, runs the session, watchdog.
+ *   usb_scan  - diagnostics only: its own USB host client lists every
+ *               enumerated device (cached descriptors, no bus traffic).
  *   (the CDC-ACM driver's own task calls rx_cb/event_cb below)
+ *
+ * Behind a hub: the 18R2 is opened by VID/PID at any address, retried every
+ * OPEN_RETRY_MS whatever else enumerates. A root port power cycle resets the
+ * hub and everything on it, so when a hub is on the bus the watchdog closes
+ * and re-opens several times before it falls back to one.
  *
  * The only code path that writes to the remote is bridge_transmit(), which
  * goes through cobra_build_tx() and therefore the compile-time policy table
@@ -48,14 +55,22 @@ static const char *TAG = "usb";
 #define WALK_MIN_INTERVAL_MS ((uint32_t)CONFIG_BRIDGE_WALK_MIN_INTERVAL_MS)
 #define PERIODIC_REFRESH_MS  ((uint32_t)CONFIG_BRIDGE_PERIODIC_REFRESH_S * 1000u)
 #define PORT_OFF_MS        1000  /* root port power-off time when re-enumerating */
-#define OPEN_TIMEOUT_MS    1000
+#define OPEN_TIMEOUT_MS    1500  /* cdc_acm_host_open() polls the device list this long */
+#define OPEN_RETRY_MS      2000  /* one open attempt this often while the 18R2 is not open */
+#define POWER_CYCLE_AFTER_DIRECT 2   /* failed recoveries before a root port power cycle: no hub */
+#define POWER_CYCLE_AFTER_HUB    5   /* ... and with a hub on the bus (it resets the whole hub) */
+#define SCAN_EVERY_MS      2000  /* USB device table refresh */
 
 /* -------------------------------------------------------- driver callbacks */
 
 static StreamBufferHandle_t s_rx;           /* bytes from the CDC driver task */
 static atomic_bool s_disconnected;
 static atomic_uint_fast32_t s_rx_overflow;  /* bytes lost because the stream buffer was full */
-static atomic_uint_fast32_t s_last_vid_pid; /* VID << 16 | PID of the last enumerated device */
+
+static void set_err_name(char *dst, esp_err_t err)
+{
+    snprintf(dst, USB_ERR_NAME_LEN, "%s", esp_err_to_name(err));
+}
 
 static bool rx_cb(const uint8_t *data, size_t len, void *arg)
 {
@@ -70,7 +85,6 @@ static void event_cb(const cdc_acm_host_dev_event_data_t *ev, void *ctx)
     case CDC_ACM_HOST_DEVICE_DISCONNECTED:
         ESP_LOGW(TAG, "device disconnected");
         atomic_store(&s_disconnected, true);   /* the cobra task closes the handle */
-        atomic_store(&s_last_vid_pid, 0);
         break;
     case CDC_ACM_HOST_ERROR:
         ESP_LOGE(TAG, "CDC-ACM error %d", ev->data.error);
@@ -83,22 +97,190 @@ static void event_cb(const cdc_acm_host_dev_event_data_t *ev, void *ctx)
     }
 }
 
+/* Diagnostics only: the open loop does not depend on this (it polls by VID/PID). */
 static void new_dev_cb(usb_device_handle_t dev)
 {
     const usb_device_desc_t *d;
-    if (usb_host_get_device_descriptor(dev, &d) == ESP_OK) {
-        ESP_LOGI(TAG, "USB device enumerated: VID 0x%04X PID 0x%04X", d->idVendor, d->idProduct);
-        atomic_store(&s_last_vid_pid, (uint32_t)d->idVendor << 16 | d->idProduct);
+    uint16_t vid = 0, pid = 0;
+    if (usb_host_get_device_descriptor(dev, &d) == ESP_OK && d) {
+        vid = d->idVendor;
+        pid = d->idProduct;
+        ESP_LOGI(TAG, "USB device enumerated: VID 0x%04X PID 0x%04X", vid, pid);
     }
+    bridge_state_t *st = bridge_state_lock();
+    st->cdc_new_dev_cbs++;
+    st->cdc_new_dev_vid = vid;
+    st->cdc_new_dev_pid = pid;
+    st->cdc_new_dev_t_ms = bridge_now_ms();
+    bridge_state_unlock();
 }
 
 static void usb_lib_task(void *arg)
 {
     for (;;) {
-        uint32_t flags;
+        uint32_t flags = 0;
         usb_host_lib_handle_events(portMAX_DELAY, &flags);
+        if (flags) {
+            bridge_state_t *st = bridge_state_lock();
+            st->lib_flag_events++;
+            st->lib_flags_seen |= flags;
+            if (flags & USB_HOST_LIB_EVENT_FLAGS_NO_CLIENTS) st->lib_no_clients++;
+            if (flags & USB_HOST_LIB_EVENT_FLAGS_ALL_FREE) st->lib_all_free++;
+            bridge_state_unlock();
+            ESP_LOGW(TAG, "USB host library event flags 0x%02" PRIX32, flags);
+        }
         if (flags & USB_HOST_LIB_EVENT_FLAGS_NO_CLIENTS) usb_host_device_free_all();
     }
+}
+
+/* ------------------------------------------------ device table (diagnostics) */
+
+static void scan_client_cb(const usb_host_client_event_msg_t *msg, void *arg)
+{
+    bridge_state_t *st = bridge_state_lock();
+    if (msg->event == USB_HOST_CLIENT_EVENT_NEW_DEV) st->host_new_dev_events++;
+    else if (msg->event == USB_HOST_CLIENT_EVENT_DEV_GONE) st->host_dev_gone_events++;
+    bridge_state_unlock();
+}
+
+/* UTF-16LE string descriptor to printable ASCII ('?' for anything else). */
+static void str_desc(char *dst, size_t cap, const usb_str_desc_t *sd)
+{
+    size_t k = 0;
+    if (sd && sd->bLength >= 2) {
+        size_t n = (size_t)(sd->bLength - 2) / 2;
+        for (size_t i = 0; i < n && k + 1 < cap; i++) {
+            uint16_t c = sd->wData[i];
+            dst[k++] = c >= 0x20 && c < 0x7f ? (char)c : '?';
+        }
+    }
+    dst[k] = 0;
+}
+
+/* Interface classes (alternate setting 0) of the active configuration, from the cached descriptor. */
+static void iface_classes(usb_device_handle_t h, usb_dev_entry_t *e)
+{
+    const usb_config_desc_t *cfg;
+    e->n_if = 0;
+    if (usb_host_get_active_config_descriptor(h, &cfg) != ESP_OK || !cfg) return;
+    const uint8_t *p = (const uint8_t *)cfg;
+    size_t total = cfg->wTotalLength, off = 0;
+    while (off + 2 <= total && p[off] >= 2) {
+        if (p[off + 1] == USB_B_DESCRIPTOR_TYPE_INTERFACE && off + 6 <= total && p[off + 3] == 0) {
+            if (e->n_if < USB_DEV_IFACES) e->if_class[e->n_if] = p[off + 5];
+            if (e->n_if < 255) e->n_if++;
+        }
+        off += p[off];
+    }
+}
+
+static void scan_devices(usb_host_client_handle_t client)
+{
+    uint8_t addrs[32];
+    int listed = 0;
+    esp_err_t lerr = usb_host_device_addr_list_fill(sizeof(addrs), addrs, &listed);
+    if (lerr != ESP_OK) listed = 0;
+    if (listed > (int)sizeof(addrs)) listed = (int)sizeof(addrs);
+
+    static usb_dev_entry_t ents[USB_DEVS_MAX];
+    usb_device_handle_t hdls[USB_DEVS_MAX] = { 0 };
+    usb_device_handle_t parents[USB_DEVS_MAX] = { 0 };
+    int n = listed < USB_DEVS_MAX ? listed : USB_DEVS_MAX;
+
+    /* Open them all first so parent handles can be matched to addresses, then close them all. */
+    for (int i = 0; i < n; i++) {
+        usb_dev_entry_t *e = &ents[i];
+        memset(e, 0, sizeof(*e));
+        e->addr = addrs[i];
+        esp_err_t err = usb_host_device_open(client, addrs[i], &hdls[i]);
+        if (err != ESP_OK) {
+            hdls[i] = NULL;
+            set_err_name(e->err, err);
+            continue;
+        }
+        const usb_device_desc_t *d;
+        if (usb_host_get_device_descriptor(hdls[i], &d) == ESP_OK && d) {
+            e->vid = d->idVendor;
+            e->pid = d->idProduct;
+            e->dev_class = d->bDeviceClass;
+        }
+        usb_device_info_t info;
+        if (usb_host_device_info(hdls[i], &info) == ESP_OK) {
+            e->speed = (uint8_t)info.speed;
+            parents[i] = info.parent.dev_hdl;
+            e->parent_port = info.parent.port_num;
+            str_desc(e->manufacturer, sizeof(e->manufacturer), info.str_desc_manufacturer);
+            str_desc(e->product, sizeof(e->product), info.str_desc_product);
+        }
+        iface_classes(hdls[i], e);
+    }
+    for (int i = 0; i < n; i++) {
+        if (!hdls[i]) continue;
+        ents[i].parent_addr = parents[i] ? 0xFF : 0;
+        for (int j = 0; j < n && parents[i]; j++)
+            if (hdls[j] == parents[i]) ents[i].parent_addr = ents[j].addr;
+    }
+    for (int i = 0; i < n; i++)
+        if (hdls[i]) usb_host_device_close(client, hdls[i]);
+
+    usb_host_lib_info_t li;
+    bool have_li = usb_host_lib_info(&li) == ESP_OK;
+
+    bridge_state_t *st = bridge_state_lock();
+    st->usb_scan_t_ms = bridge_now_ms();
+    st->usb_scans++;
+    if (lerr != ESP_OK) set_err_name(st->usb_scan_err, lerr);
+    else st->usb_scan_err[0] = 0;
+    st->usb_dev_listed = (uint8_t)listed;
+    st->usb_dev_n = (uint8_t)n;
+    memcpy(st->usb_devs, ents, sizeof(ents[0]) * (size_t)n);
+    st->lib_num_devices = have_li ? (int8_t)li.num_devices : -1;
+    st->lib_num_clients = have_li ? (int8_t)li.num_clients : -1;
+    bridge_state_unlock();
+}
+
+/*
+ * Lists every enumerated device with its own client. Opening a device here only
+ * takes a reference and reads descriptors cached at enumeration: no transfers,
+ * no pipes (so no host channels), and the CDC session's own handle is untouched.
+ */
+static void scan_task(void *arg)
+{
+    const usb_host_client_config_t cfg = {
+        .is_synchronous = false,
+        .max_num_event_msg = 8,
+        .async = { .client_event_callback = scan_client_cb, .callback_arg = NULL },
+    };
+    usb_host_client_handle_t client;
+    esp_err_t err = usb_host_client_register(&cfg, &client);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "scanner client: %s", esp_err_to_name(err));
+        set_err_name(bridge_state_lock()->usb_scan_err, err);
+        bridge_state_unlock();
+        vTaskDelete(NULL);
+        return;
+    }
+    uint32_t last = bridge_now_ms() - SCAN_EVERY_MS;
+    for (;;) {
+        usb_host_client_handle_events(client, pdMS_TO_TICKS(100));
+        if (bridge_now_ms() - last >= SCAN_EVERY_MS) {
+            last = bridge_now_ms();
+            scan_devices(client);
+        }
+    }
+}
+
+/* A hub is on the bus (the 18R2 behind one, or any hub in the latest scan). */
+static bool hub_on_bus(void)
+{
+    bool hub = false;
+    bridge_state_t *st = bridge_state_lock();
+    for (int i = 0; i < st->usb_dev_n; i++) {
+        const usb_dev_entry_t *e = &st->usb_devs[i];
+        if (!e->err[0] && (e->dev_class == USB_CLASS_HUB || e->parent_addr != 0)) hub = true;
+    }
+    bridge_state_unlock();
+    return hub;
 }
 
 /* ------------------------------------------------------------- the session */
@@ -523,6 +705,8 @@ static void close_device(session_t *s)
 static void reenumerate(void)
 {
     bridge_set_usb(USB_REENUMERATING, 0, 0);
+    bridge_state_lock()->root_power_cycles++;
+    bridge_state_unlock();
     esp_err_t err = usb_host_lib_set_root_port_power(false);
     if (err != ESP_OK) ESP_LOGE(TAG, "root port power off: %s", esp_err_to_name(err));
     vTaskDelay(pdMS_TO_TICKS(PORT_OFF_MS));
@@ -530,11 +714,52 @@ static void reenumerate(void)
     if (err != ESP_OK) ESP_LOGE(TAG, "root port power on: %s", esp_err_to_name(err));
 }
 
+static void note_open(esp_err_t err)
+{
+    bridge_state_t *st = bridge_state_lock();
+    st->open_attempts++;
+    if (err == ESP_OK) {
+        st->open_fails_in_row = 0;
+    } else {
+        st->open_fails_in_row++;
+        set_err_name(st->open_err, err);
+        st->open_err_t_ms = bridge_now_ms();
+    }
+    bridge_state_unlock();
+}
+
+static void set_recover_failures(int n)
+{
+    bridge_state_lock()->recover_failures = (uint32_t)n;
+    bridge_state_unlock();
+}
+
+/*
+ * One more failed recovery (watchdog trip, or a failed re-open after one).
+ * Returns true if it led to a root port power cycle. With a hub on the bus a
+ * power cycle resets the hub and every device behind it, so it comes later.
+ */
+static bool recovery_failed(int *failures, const char *what)
+{
+    bool hub = hub_on_bus();
+    int limit = hub ? POWER_CYCLE_AFTER_HUB : POWER_CYCLE_AFTER_DIRECT;
+    (*failures)++;
+    if (*failures >= limit) {
+        bridge_log_event("%s; port power cycle (%d fails%s)", what, *failures, hub ? ", hub" : "");
+        *failures = 0;
+        set_recover_failures(0);
+        reenumerate();
+        return true;
+    }
+    bridge_log_event("%s; close and re-open (%d of %d%s)", what, *failures, limit, hub ? ", hub" : "");
+    set_recover_failures(*failures);
+    return false;
+}
+
 static void cobra_task(void *arg)
 {
     static session_t s;   /* large; keep it off the stack */
-    int silent_trips = 0; /* watchdog trips in a row with no valid frame between them */
-    bool reopen = false;  /* watchdog asked to re-open the same device */
+    int failures = 0;     /* failed recoveries in a row; 0 = not recovering */
 
     ESP_ERROR_CHECK(cdc_acm_host_install(&(cdc_acm_host_driver_config_t){
         .driver_task_stack_size = 4096,
@@ -542,50 +767,47 @@ static void cobra_task(void *arg)
         .xCoreID = 0,
         .new_dev_cb = new_dev_cb,
     }));
+    ESP_LOGI(TAG, "waiting for the 18R2 (%04X:%04X) at any address, directly or behind a hub", COBRA_VID, COBRA_PID);
 
     for (;;) {
         bridge_set_usb(USB_WAITING, 0, 0);
         memset(&s, 0, sizeof(s));
-        if (!reopen) ESP_LOGI(TAG, "waiting for a CDC-ACM device (18R2 is %04X:%04X)", COBRA_VID, COBRA_PID);
 
-        /* The 18R2 first; failing that, any CDC-ACM device (its VID/PID is logged and shown). */
-        uint16_t vid = COBRA_VID, pid = COBRA_PID;
+        /*
+         * Only the 18R2, by VID/PID at any address, every OPEN_RETRY_MS. No
+         * "any CDC-ACM device" fallback: behind a dock that would open the
+         * dock's own devices (a CDC Ethernet adapter, say), spend host
+         * channels on them and send them 0x61. Other devices show in the
+         * page's USB device table instead.
+         */
+        uint32_t t0 = bridge_now_ms();
         esp_err_t err = open_device(&s, COBRA_VID, COBRA_PID, OPEN_TIMEOUT_MS);
+        note_open(err);
         if (err != ESP_OK) {
-            err = open_device(&s, CDC_HOST_ANY_VID, CDC_HOST_ANY_PID, 100);
-            if (err == ESP_OK) {
-                /* VID/PID come from new_dev_cb, which runs in the driver task; give it a moment. */
-                for (int i = 0; i < 10 && !atomic_load(&s_last_vid_pid); i++) vTaskDelay(pdMS_TO_TICKS(20));
-                uint32_t vp = atomic_load(&s_last_vid_pid);
-                vid = (uint16_t)(vp >> 16);
-                pid = (uint16_t)vp;
+            if (err != ESP_ERR_NOT_FOUND) ESP_LOGW(TAG, "open 18R2: %s", esp_err_to_name(err));
+            if (failures) {
+                char what[48];
+                snprintf(what, sizeof(what), "re-open: %s", esp_err_to_name(err));
+                if (recovery_failed(&failures, what)) continue;
             }
+            uint32_t spent = bridge_now_ms() - t0;
+            if (spent < OPEN_RETRY_MS) vTaskDelay(pdMS_TO_TICKS(OPEN_RETRY_MS - spent));
+            continue;
         }
-        if (err != ESP_OK) {
-            if (reopen) {
-                bridge_log_event("re-open after watchdog failed (%s); re-enumerating", esp_err_to_name(err));
-                reopen = false;
-                silent_trips = 0;
-                reenumerate();
-            }
-            continue;   /* open already waited */
-        }
-        reopen = false;
 
-        if (vid == COBRA_VID && pid == COBRA_PID) ESP_LOGI(TAG, "opened COBRA 18R2 (%04X:%04X)", vid, pid);
-        else ESP_LOGW(TAG, "opened a CDC-ACM device that is not an 18R2: %04X:%04X (0000 = unknown)", vid, pid);
+        ESP_LOGI(TAG, "opened COBRA 18R2 (%04X:%04X)", COBRA_VID, COBRA_PID);
         cdc_acm_host_desc_print(s.dev);
         setup_line(&s);
 
         reset_modules();
         bridge_state_t *st = bridge_state_lock();
         st->usb = USB_OPEN;
-        st->vid = vid;
-        st->pid = pid;
+        st->vid = COBRA_VID;
+        st->pid = COBRA_PID;
         st->opens++;
         st->open_t_ms = bridge_now_ms();
         bridge_state_unlock();
-        bridge_log_event("opened %04X:%04X", vid, pid);
+        bridge_log_event("opened %04X:%04X", COBRA_VID, COBRA_PID);
 
         s.opened_ms = bridge_now_ms();
         s.last_tx_ms = s.opened_ms - TX_GAP_MS;
@@ -601,22 +823,18 @@ static void cobra_task(void *arg)
 
         if (end == END_DISCONNECTED) {
             bridge_log_event("device disconnected");
-            silent_trips = 0;
+            failures = 0;
+            set_recover_failures(0);
             continue;
         }
 
-        /* Watchdog. */
+        /* Watchdog. A session that heard frames resets the count: this trip is the first. */
         bridge_state_lock()->watchdog_trips++;
         bridge_state_unlock();
-        silent_trips = heard ? 1 : silent_trips + 1;
-        if (silent_trips == 1) {
-            bridge_log_event("watchdog: no valid frame for %d s; closing and re-opening", WATCHDOG_MS / 1000);
-            reopen = true;
-        } else {
-            bridge_log_event("watchdog: still silent after re-open; re-enumerating (port power cycle)");
-            silent_trips = 0;
-            reenumerate();
-        }
+        if (heard) failures = 0;
+        char what[48];
+        snprintf(what, sizeof(what), "watchdog: no valid frame for %d s", WATCHDOG_MS / 1000);
+        recovery_failed(&failures, what);
     }
 }
 
@@ -632,4 +850,5 @@ void usb_bridge_start(void)
     ESP_ERROR_CHECK(usb_host_install(&host_cfg));
     xTaskCreatePinnedToCore(usb_lib_task, "usb_lib", 4096, NULL, 20, NULL, 0);
     xTaskCreatePinnedToCore(cobra_task, "cobra", 6144, NULL, 5, NULL, 1);
+    xTaskCreatePinnedToCore(scan_task, "usb_scan", 4096, NULL, 3, NULL, 0);
 }

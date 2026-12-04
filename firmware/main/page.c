@@ -8,6 +8,7 @@
 
 #include <inttypes.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -70,6 +71,144 @@ static void continuity(char *b, size_t cap, uint32_t bits)
     if (!k) snprintf(b, cap, "none");
 }
 
+static const char *class_name(uint8_t c)
+{
+    switch (c) {
+    case 0x00: return "per interface";
+    case 0x01: return "audio";
+    case 0x02: return "CDC";
+    case 0x03: return "HID";
+    case 0x08: return "mass storage";
+    case 0x09: return "hub";
+    case 0x0A: return "CDC data";
+    case 0x0E: return "video";
+    case 0x11: return "billboard";
+    case 0xE0: return "wireless";
+    case 0xEF: return "misc";
+    case 0xFF: return "vendor";
+    }
+    return "";
+}
+
+static const char *speed_name(uint8_t sp)
+{
+    return sp == 0 ? "low" : sp == 1 ? "full" : sp == 2 ? "high" : "?";
+}
+
+static bool is_cobra(uint16_t vid, uint16_t pid)
+{
+    return vid == 0x2504 && pid == 0x0300;
+}
+
+static void out_escaped(out_t *o, const char *text)
+{
+    for (const char *c = text; *c; c++) {
+        if (*c == '<') outf(o, "&lt;");
+        else if (*c == '>') outf(o, "&gt;");
+        else if (*c == '&') outf(o, "&amp;");
+        else outf(o, "%c", *c);
+    }
+}
+
+static void fmt_ago(char *b, size_t cap, uint32_t now, uint32_t t_ms)
+{
+    uint32_t d = now - t_ms;
+    snprintf(b, cap, "%" PRIu32 ".%" PRIu32 " s ago", d / 1000, d % 1000 / 100);
+}
+
+/* Host side: open attempts, callbacks, library flags, and every device the host library has. */
+static void render_usb_host(out_t *o, const bridge_state_t *s, uint32_t now)
+{
+    char t[24];
+    outf(o, "<h2>USB host</h2><table>");
+    outf(o, "<tr><th>18R2 open attempts</th><td>%" PRIu32 " (%" PRIu32 " failed in a row)</td></tr>",
+         s->open_attempts, s->open_fails_in_row);
+    if (s->open_err[0]) {
+        fmt_ago(t, sizeof(t), now, s->open_err_t_ms);
+        outf(o, "<tr><th>last open error</th><td>%s, %s%s</td></tr>", s->open_err, t,
+             !strcmp(s->open_err, "ESP_ERR_NOT_FOUND") ? " <small>(no 2504:0300 in the device list)</small>"
+             : !strcmp(s->open_err, "ESP_ERR_NOT_SUPPORTED") ? " <small>(often: no free host channel)</small>" : "");
+    } else {
+        outf(o, "<tr><th>last open error</th><td>none</td></tr>");
+    }
+    outf(o, "<tr><th>CDC new-device callbacks</th><td>%" PRIu32, s->cdc_new_dev_cbs);
+    if (s->cdc_new_dev_cbs) {
+        fmt_ago(t, sizeof(t), now, s->cdc_new_dev_t_ms);
+        outf(o, ", last %04X:%04X %s", s->cdc_new_dev_vid, s->cdc_new_dev_pid, t);
+    }
+    outf(o, "</td></tr><tr><th>host client events</th><td>new device %" PRIu32 ", device gone %" PRIu32 "</td></tr>",
+         s->host_new_dev_events, s->host_dev_gone_events);
+    outf(o, "<tr><th>host library flags</th><td>%" PRIu32 " event(s): NO_CLIENTS %" PRIu32 ", ALL_FREE %" PRIu32
+            " (seen 0x%02" PRIX32 ")</td></tr>",
+         s->lib_flag_events, s->lib_no_clients, s->lib_all_free, s->lib_flags_seen);
+    outf(o, "<tr><th>recovery</th><td>%" PRIu32 " failed in a row; %" PRIu32 " root port power cycle(s)</td></tr>",
+         s->recover_failures, s->root_power_cycles);
+    if (s->usb_scans)
+        outf(o, "<tr><th>host library</th><td>%d device(s), %d client(s)</td></tr>", s->lib_num_devices, s->lib_num_clients);
+    outf(o, "</table>");
+
+    /* Devices */
+    outf(o, "<h2>USB devices seen</h2>");
+    if (!s->usb_scans) {
+        outf(o, "no scan yet%s%s", s->usb_scan_err[0] ? ": " : "", s->usb_scan_err);
+        return;
+    }
+    fmt_ago(t, sizeof(t), now, s->usb_scan_t_ms);
+    outf(o, "%u device(s) listed, scanned %s", s->usb_dev_listed, t);
+    if (s->usb_scan_err[0]) outf(o, " &middot; <span class=w>list error %s</span>", s->usb_scan_err);
+    if (s->usb_dev_listed > s->usb_dev_n) outf(o, " &middot; %u not shown", s->usb_dev_listed - s->usb_dev_n);
+    if (s->lib_num_devices > (int)s->usb_dev_listed)
+        outf(o, " &middot; <span class=w>%d more in the host library, not fully enumerated</span>",
+             s->lib_num_devices - (int)s->usb_dev_listed);
+    outf(o, "<table><tr><th>addr</th><th>VID:PID</th><th>class</th><th>speed</th><th>parent</th>"
+            "<th>interfaces</th><th>manufacturer / product</th></tr>");
+    unsigned hubs = 0;
+    bool cobra_listed = false;
+    for (int i = 0; i < s->usb_dev_n; i++) {
+        const usb_dev_entry_t *e = &s->usb_devs[i];
+        if (e->err[0]) {
+            outf(o, "<tr><td>%u</td><td colspan=6 class=w>open failed: %s</td></tr>", e->addr, e->err);
+            continue;
+        }
+        bool cobra = is_cobra(e->vid, e->pid);
+        cobra_listed |= cobra;
+        if (e->dev_class == 0x09) hubs++;
+        outf(o, "<tr><td>%u</td><td>%s%04X:%04X%s</td><td>%02X %s</td><td>%s</td><td>", e->addr,
+             cobra ? "<b>" : "", e->vid, e->pid, cobra ? " (18R2)</b>" : "", e->dev_class, class_name(e->dev_class),
+             speed_name(e->speed));
+        if (e->parent_addr == 0) outf(o, "root");
+        else if (e->parent_addr == 0xFF) outf(o, "? port %u", e->parent_port);
+        else outf(o, "hub %u port %u", e->parent_addr, e->parent_port);
+        outf(o, "</td><td>");
+        int shown = e->n_if < USB_DEV_IFACES ? e->n_if : USB_DEV_IFACES;
+        for (int k = 0; k < shown; k++) {
+            const char *cn = class_name(e->if_class[k]);
+            outf(o, "%s%02X%s%s", k ? ", " : "", e->if_class[k], *cn ? " " : "", cn);
+        }
+        if (e->n_if > shown) outf(o, ", +%u", e->n_if - shown);
+        if (!e->n_if) outf(o, "-");
+        outf(o, "</td><td>");
+        out_escaped(o, e->manufacturer[0] ? e->manufacturer : "-");
+        outf(o, " / ");
+        out_escaped(o, e->product[0] ? e->product : "-");
+        outf(o, "</td></tr>");
+    }
+    if (!s->usb_dev_n) outf(o, "<tr><td colspan=7>none</td></tr>");
+    outf(o, "</table>");
+
+    /* Host channel budget: every enumerated device keeps one for its control endpoint,
+       every hub one more for its interrupt endpoint, and the open 18R2 two or three more. */
+    bool open = s->usb == USB_OPEN;
+    unsigned est = s->usb_dev_listed + hubs + (open ? 3u : 0u);
+    outf(o, "Host channels in use (estimate): <b>%u of %d</b> &middot; 1 per device, +1 per hub, +3 while the "
+            "18R2 is open.", est, USB_HOST_CHANNELS);
+    if (!open && est + 3 > USB_HOST_CHANNELS)
+        outf(o, " <span class=w>Not enough left to open the 18R2 (needs 3)%s.</span>",
+             cobra_listed ? "" : est >= USB_HOST_CHANNELS ? "; none left to enumerate another device" : "");
+    outf(o, "<br><small>Scanning reads descriptors cached at enumeration; it sends nothing on the bus "
+            "and does not touch the 18R2 session.</small>");
+}
+
 void page_render(const bridge_state_t *s, uint32_t now, page_write_fn write, void *ctx)
 {
     out_t ob = { .write = write, .ctx = ctx, .len = 0 }, *o = &ob;
@@ -99,6 +238,7 @@ void page_render(const bridge_state_t *s, uint32_t now, page_write_fn write, voi
         outf(o, "<tr><th>last valid frame</th><td>%s s ago</td></tr>", t);
     }
     outf(o, "<tr><th>opens since boot</th><td>%" PRIu32 "</td></tr></table>", s->opens);
+    render_usb_host(o, s, now);
 
     /* Remote */
     outf(o, "<h2>Remote</h2><table>");
