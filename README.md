@@ -35,15 +35,56 @@ So the remote is a standard USB CDC-ACM serial device. It shows up as
 
 - The serial protocol itself: framing, baud (if it matters), handshake.
 - Whether the remote speaks first or waits for the host.
-- USB host hardware: the classic ESP32 in the Core2/Tough has no USB host
-  port, so it needs a MAX3421E host module, or an ESP32-S3 board instead.
+- USB host wiring on the chosen board (below): supplying 5 V to the port, and
+  whether the 18R2 needs to see bus power before it enumerates.
 
-## Safety
+## Hardware
 
-This is pyrotechnic firing equipment. Ground rules for all work here:
+- **Bridge:** ESP32-S3 Super Mini (HW-747 V0.0.2). The S3 has native USB
+  host, BLE and WiFi.
+- Its single USB-C port becomes the link to the 18R2, so flashing after the
+  first load is over the air, and debug logs come out of the TX/RX pins.
+- In host mode the board does not power the port by itself; 5 V is fed in on
+  the 5V pin (battery pads B+/B- are also available).
 
-- Protocol work is done with the remote **disarmed** and **no modules with
-  e-matches or product connected**.
+## Goals
+
+1. Read status from the 18R2 (modules, continuity, battery, signal, mode) and
+   show it on a phone.
+2. Write scripts ("scenes") to the 18R2 from the phone.
+3. Optionally forward status from the phone to an internet endpoint.
+
+## Approach to scope
+
+The protocol is documented in full: everything the official Control Panel
+software can send or decode, including firing, sequencing and arming
+messages. See [docs/protocol/](docs/protocol/) and
+[docs/script-format.md](docs/script-format.md).
+
+What the bridge and phone app actually *do* with that is a separate, explicit
+policy decided feature by feature as the software is built:
+
+- Every outbound message type is off until deliberately enabled. The
+  firmware holds the policy table; the phone app cannot widen it.
+- Firing, sequencing and arming messages are documented but start disabled.
+  Enabling any of them is its own decision, with its own safeguards
+  (pairing, hold-to-confirm, no replay on reconnect).
+- Module arming stays physical regardless: per the 18R2 manual it needs each
+  module's key turned to ARM.
+- The serial link has no authentication, so the bridge's policy table is the
+  only gate between the phone and the remote.
+- Firmware updates are signed, and refused unless the device is idle. WiFi
+  is allowed for updates and downloads.
+- The internet endpoint only receives status. The bridge never fetches
+  commands from it.
+
+## Safety during development
+
+This is pyrotechnic firing equipment.
+
+- Protocol work is done with the remote **disarmed** and **no e-matches or
+  product connected** to any module.
 - Listen before talking. Nothing is written to the remote until the traffic
   is understood.
-- The bridge never bypasses the remote's own arming key and fire controls.
+
+See [docs/investigation.md](docs/investigation.md) for the capture plan.
