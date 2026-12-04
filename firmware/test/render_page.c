@@ -120,7 +120,9 @@ int main(int argc, char **argv)
     F(1530000, false, 0x30,0x09,0x01,0x01,0x00,0x02,0x00,0x20,0x5d);
     st.have_notice = cobra_decode_notice(last, lastn, &st.notice);
 
+    st.started = true;
     st.usb = USB_OPEN;
+    st.open_t_ms = 1400400;
     st.vid = 0x2504;
     st.pid = 0x0300;
     st.opens = 2;

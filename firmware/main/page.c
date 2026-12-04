@@ -4,6 +4,8 @@
  */
 #include "page.h"
 
+#include "status_led_logic.h"
+
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -82,6 +84,10 @@ void page_render(const bridge_state_t *s, uint32_t now, page_write_fn write, voi
             ".w{color:#b00}tr.s td{color:#888;background:#f4f4f4}tr.s td.h{color:#b00}</style></head><body>");
     fmt_time(t, sizeof(t), now);
     outf(o, "<b>COBRA 18R2 bridge</b> &middot; milestone 1, read-only &middot; uptime %s s", t);
+    led_inputs_t led;
+    led_inputs_from_state(s, now, &led);
+    outf(o, "<br>LED: %s <small>(connection only; says nothing about armed/safe)</small>",
+         led_state_words(led_classify(&led)));
 
     /* USB */
     outf(o, "<h2>USB</h2><table><tr><th>state</th><td>%s</td></tr>", usb_state_name(s->usb));

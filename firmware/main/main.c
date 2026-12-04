@@ -12,6 +12,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
+#include "status_led.h"
 #include "usb_bridge.h"
 #include "web.h"
 
@@ -34,8 +35,11 @@ void app_main(void)
     ESP_ERROR_CHECK(err);
 
     bridge_state_init();
+    status_led_start();                        /* blue until the two below are up */
     web_start();
     usb_bridge_start();
+    bridge_state_lock()->started = true;
+    bridge_state_unlock();
 
     /* One summary line every 30 s for anyone watching the UART. */
     for (;;) {

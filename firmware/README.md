@@ -96,10 +96,13 @@ firmware/
     usb_bridge.c            USB host, CDC-ACM, session, watchdog
     bridge_state.c/.h       shared state for the page (mutex)
     page.c/.h               the HTML page (host-buildable)
+    status_led_logic.c/.h   status LED meanings: state -> colour (host-buildable)
+    status_led.c/.h         status LED task and WS2812 driver (RMT)
     web.c                   soft-AP and HTTP server
-    Kconfig.projbuild       soft-AP password override, module list timings
+    Kconfig.projbuild       soft-AP password override, module list timings, LED pin/order
   test/
     test_cobra_proto.c      host unit tests (frames from verified.md)
+    test_status_led.c       host unit tests for the status LED states and blinking
     render_page.c           renders the page on the host for review
     Makefile
 ```
@@ -107,8 +110,8 @@ firmware/
 ## Build
 
 Versions used: PlatformIO Core 6.1.19, platform `espressif32@6.12.0`, ESP-IDF
-5.5.0, managed component `espressif/usb_host_cdc_acm` 2.4.1 (the USB Host
-Library itself is part of ESP-IDF 5.5).
+5.5.0, managed components `espressif/usb_host_cdc_acm` 2.4.1 (the USB Host
+Library itself is part of ESP-IDF 5.5) and `espressif/led_strip` 3.1.1.
 
 ```
 cd firmware
@@ -127,7 +130,8 @@ Host tests (any C compiler, no ESP-IDF):
 
 ```
 make -C test                # protocol core: framing, decoders, transmit policy,
-                            # module table merge/ageing, walk end rules, ack rule
+                            # module table merge/ageing, walk end rules, ack rule;
+                            # status LED states and blink timing
 make -C test page           # writes test/build/page.html from the verified session
 ```
 
@@ -206,10 +210,51 @@ and time since boot.
 Signal is shown as negative dBm; lower numbers are better (verified.md).
 Batteries are the remote's 0-9 levels.
 
-**On-board LED:** not used. Which pin (if any) drives an LED on this exact
-board is not known, so the firmware does not guess.
+The top of the page also shows the status LED's current state in words
+(for example `LED: green (remote answering)`), so the page and the light can
+be compared.
+
+## Status LED
+
+The on-board WS2812 shows whether the remote is on USB and answering. **It
+says nothing about armed or safe state, of the remote or of any module.** A
+green light does not mean safe and does not mean armed; check the remote and
+the modules themselves.
+
+| LED | Meaning |
+|---|---|
+| Blue, solid | Starting up (WiFi soft-AP and USB host not up yet) |
+| Red, slow blink (0.5 s on, 0.5 s off) | No remote on USB: nothing open, including while the watchdog re-opens or re-enumerates |
+| Yellow, solid | USB device open, but no valid frame from it since it was opened, or the last one is more than 3 s old |
+| Green, solid | Remote answering (valid frame within 3 s) and every module in the table heard within 30 s |
+| Green with a short off-blink every 3 s | Remote answering, but the module table is empty or at least one module has not been heard for 30 s |
+
+The table and timings are in `main/status_led_logic.c` / `.h` (a pure
+function, host-tested in `test/test_status_led.c`). The LED runs dim (level
+24 of 255). A task polls the shared state about 10 times a second and writes
+the LED only when the colour changes; it reads state only and never touches
+USB.
+
+Options (`pio run -t menuconfig` -> Cobra bridge):
+
+- `BRIDGE_LED_GPIO` (default 48): the WS2812 data pin. 48 on the ESP32-S3
+  Super Mini.
+- `BRIDGE_LED_RG_SWAPPED` (default on): the LED on this board takes red
+  before green (RGB order), the opposite of a normal WS2812 (GRB). With the
+  wrong setting, green shows as red and red as green (blue and yellow look
+  right), so check this first if the colours look wrong. Turn it off for a
+  board with a normal WS2812.
 
 ## Wiring for host mode: open questions
+
+Observed on the bench: the 18R2 powers its USB port only while booting. Once
+booted it is a USB device and supplies nothing, so the bridge needs its own
+5 V supply (a power bank is enough), and that 5 V should also reach the
+remote's VBUS pin.
+
+On-board checks done so far: boot, soft-AP, status page and the status LED
+(blue at start, red blink with no remote) all work on a HW-747 board. The
+default red/green order is right for it.
 
 None of this has been checked on the board. These are the things to find out,
 and how.
@@ -307,8 +352,8 @@ README. UART adapter connected. Log lines below are what the code prints;
    I (...) web: status page: http://192.168.4.1/
    I (...) usb: waiting for a CDC-ACM device (18R2 is 2504:0300)
    ```
-   Check the reported flash size. Join the WiFi network; the page shows
-   `waiting for device`.
+   Check the reported flash size. The LED is blue briefly, then blinks red.
+   Join the WiFi network; the page shows `waiting for device`.
 2. **Measure VBUS** at the port with the board powered as you intend to run
    it (questions 1 and 2). Expect about 5 V.
 3. **Plug in the 18R2** (switched on, TEST mode).

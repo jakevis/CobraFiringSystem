@@ -107,8 +107,11 @@ and needs no undocumented serial commands.
 
 Open points:
 
-- Whether the 18R2 uses the same USB port for flash drives and for the
-  Control Panel link, and how it decides which role to take.
+- The 18R2 uses the same USB port for both. Observed on fw 6.1.9: it powers
+  the port while booting (host role, looking for a drive) and stops powering
+  it once booted (device role, the Control Panel link). So a bridge posing as
+  a drive is powered by the remote at boot, but must bring its own 5 V to
+  act as host afterwards. How the remote decides the role is still unknown.
 - Whether an ESP32-S3 presenting as a drive is accepted by the 18R2.
 
 ## Sources

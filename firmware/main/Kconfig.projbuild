@@ -36,4 +36,19 @@ config BRIDGE_PERIODIC_REFRESH_S
         disturbs the remote is not yet known. The refresh at connect is
         always sent.
 
+config BRIDGE_LED_GPIO
+    int "Status LED (WS2812) GPIO"
+    range 0 48
+    default 48
+    help
+        GPIO driving the on-board WS2812. 48 on the ESP32-S3 Super Mini.
+
+config BRIDGE_LED_RG_SWAPPED
+    bool "Status LED takes red before green (RGB order)"
+    default y
+    help
+        A normal WS2812 takes green, red, blue. The LED on this board takes
+        red first, so without this "green" shows red and "red" shows green.
+        Turn it off for a board with a normal WS2812.
+
 endmenu

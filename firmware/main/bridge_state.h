@@ -35,9 +35,11 @@ typedef struct {
 } event_log_t;
 
 typedef struct {
+    bool started;               /* WiFi soft-AP and USB host are up (status LED) */
     usb_state_t usb;
     uint16_t vid, pid;          /* of the open device, 0 if none */
     uint32_t opens;             /* successful opens since boot */
+    uint32_t open_t_ms;         /* when the device was last opened */
 
     bool have_devinfo;
     cobra_devinfo_t devinfo;

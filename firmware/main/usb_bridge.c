@@ -583,6 +583,7 @@ static void cobra_task(void *arg)
         st->vid = vid;
         st->pid = pid;
         st->opens++;
+        st->open_t_ms = bridge_now_ms();
         bridge_state_unlock();
         bridge_log_event("opened %04X:%04X", vid, pid);
 
