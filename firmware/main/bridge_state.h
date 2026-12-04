@@ -1,6 +1,7 @@
 /*
- * Shared state between the USB session task (the only writer) and the web
- * page (reader). All access goes through bridge_state_lock()/unlock(); the
+ * Shared state between the USB tasks (writers), the web page and the
+ * Bluetooth LE link (readers; ble_link.c writes only its own `ble` field,
+ * wifi_sta.c only `net`, ota.c only `fw`). All access goes through bridge_state_lock()/unlock(); the
  * web handler takes a private copy with bridge_state_snapshot().
  */
 #pragma once
@@ -53,6 +54,52 @@ typedef struct {
     char manufacturer[24];      /* from the strings cached at enumeration; "" if none */
     char product[32];
 } usb_dev_entry_t;
+
+/* Bluetooth LE status link (ble_link.c writes, the page reads). Read-only link. */
+typedef struct {
+    bool up;                    /* NimBLE host synced, advertising or connected */
+    char name[24];              /* advertised name, "cobra-bridge-XXXX" */
+    char err[USB_ERR_NAME_LEN]; /* start-up error, "" = none */
+    bool connected;
+    bool subscribed;            /* client has notifications on (TX characteristic) */
+    uint16_t mtu;               /* negotiated ATT MTU of the current connection */
+    uint32_t connections;       /* since boot */
+    uint32_t lines_sent;        /* since boot */
+    uint32_t cmds_received;     /* command lines since boot, unknown ones included */
+} ble_status_t;
+
+/* WiFi: soft-AP (always up) and the optional station on the home LAN (wifi_sta.c writes). */
+typedef enum {
+    STA_NOT_CONFIGURED,         /* no network saved */
+    STA_CONNECTING,             /* association / DHCP in progress */
+    STA_CONNECTED,              /* has an IP address */
+    STA_RETRY_WAIT,             /* disconnected, next attempt at retry_at_ms */
+} sta_state_t;
+
+typedef struct {
+    char ap_ssid[33];
+    char hostname[33];          /* DHCP and mDNS name (without ".local") */
+    bool mdns_up;
+    sta_state_t sta;
+    char sta_ssid[33];          /* the saved network; the password is never copied here */
+    bool sta_pass_set;          /* false = open network */
+    uint8_t sta_ip[4];          /* valid when STA_CONNECTED */
+    int8_t rssi;                /* dBm, valid when STA_CONNECTED; 0 = not read yet */
+    uint8_t last_reason;        /* last disconnect reason (wifi_err_reason_t), 0 = none */
+    uint32_t retries;           /* failed attempts since the last connection */
+    uint32_t retry_at_ms;
+} net_status_t;
+
+/* The running firmware image and over-the-air updates (ota.c writes). */
+typedef struct {
+    char version[32];           /* build version, changes on every build */
+    char partition[17];         /* running app partition label */
+    bool pending_verify;        /* new OTA image, not yet marked valid (rollback armed) */
+    char rolled_back[17];       /* label of an image the bootloader rejected/rolled back, "" = none */
+    bool upload_running;
+    uint32_t upload_done, upload_total;   /* bytes */
+    char last_result[64];       /* last upload result, "" = none since boot */
+} fw_status_t;
 
 typedef struct {
     bool started;               /* WiFi soft-AP and USB host are up (status LED) */
@@ -114,7 +161,22 @@ typedef struct {
     uint32_t lib_flags_seen;        /* OR of all flags seen */
     uint32_t root_power_cycles;     /* re-enumerations by root port power cycle */
     uint32_t recover_failures;      /* failed recoveries in a row (watchdog trips / failed re-opens) */
+
+    ble_status_t ble;
+    net_status_t net;
+    fw_status_t fw;
 } bridge_state_t;
+
+static inline const char *sta_state_name(sta_state_t s)
+{
+    switch (s) {
+    case STA_NOT_CONFIGURED: return "not configured";
+    case STA_CONNECTING:     return "connecting";
+    case STA_CONNECTED:      return "connected";
+    case STA_RETRY_WAIT:     return "waiting to retry";
+    }
+    return "?";
+}
 
 void bridge_state_init(void);
 bridge_state_t *bridge_state_lock(void);

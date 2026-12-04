@@ -11,7 +11,13 @@ Scope of this milestone:
 - Read-only session: acknowledge change notices, request device info and
   status (with pingback), keep a module table (see "Module list" below).
 - One status page on a WiFi soft-AP. Logs on the UART pads.
-- No BLE, no phone app, nothing that sets, arms or fires.
+- The same status, read-only, over Bluetooth LE (see "Bluetooth LE
+  interface"), read on a Mac with `tools/ble_status.py`.
+- Optionally joins the home WiFi as well (see "WiFi setup"): status page and
+  a read-only JSON API on `http://cobra-bridge.local/` (see "HTTP API").
+- Signed over-the-air updates with rollback (see "Over-the-air updates"),
+  pushed from a Mac with `tools/deploy.py`.
+- No phone app yet, nothing that sets, arms or fires.
 
 **Status: builds, host unit tests pass. Not yet run on hardware.** Nothing
 below about the USB wiring has been tried; the open questions are listed as
@@ -45,8 +51,9 @@ anything else (wrong opcode, wrong length, 0x31 flag above 1).
 `bridge_transmit()` in `main/usb_bridge.c` is the only function that writes
 to the USB device; a refusal is logged on the UART, counted and shown on the
 page. The web page has one URI (`GET /`), no forms, and cannot trigger a
-transmission. Widening the table is a deliberate code change, per the
-project README.
+transmission. The Bluetooth LE link is read-only in the same way: it reads
+the shared state and never calls into the USB transmit path. Widening the
+table is a deliberate code change, per the project README.
 
 ## Module list
 
@@ -86,10 +93,13 @@ The three timings are in `pio run -t menuconfig` -> Cobra bridge.
 firmware/
   platformio.ini            PlatformIO project (ESP-IDF framework, env esp32s3)
   CMakeLists.txt            ESP-IDF project file
-  sdkconfig.defaults        flash size, UART console, partition table
-  partitions.csv            single 1.9 MB app partition (4 MB flash)
+  sdkconfig.defaults        flash size, UART console, partition table, app rollback
+  partitions.csv            two 1984 KB OTA app slots, otadata, 64 KB NVS (4 MB flash)
   dependencies.lock         pinned managed components (tracked)
+  keys/                     OTA signing key (git-ignored, see "Over-the-air updates")
   scripts/git_ceiling.py    build workaround, see "Build" below
+  scripts/ota_build.py      build version, OTA public key header, signs firmware.bin
+  scripts/ota_sign.py       ECDSA P-256 signing / checking (also usable by hand)
   components/cobra_proto/   protocol core: plain C, no ESP-IDF dependency
   main/
     main.c                  start-up, 30 s summary line on the UART
@@ -98,11 +108,21 @@ firmware/
     page.c/.h               the HTML page (host-buildable)
     status_led_logic.c/.h   status LED meanings: state -> colour (host-buildable)
     status_led.c/.h         status LED task and WS2812 driver (RMT)
-    web.c                   soft-AP and HTTP server
-    Kconfig.projbuild       soft-AP password override, module list timings, LED pin/order
+    web.c                   WiFi (soft-AP + station), HTTP server and its URIs
+    wifi_sta.c/.h           home network: saved credentials, reconnect, mDNS
+    net_api.c/.h            WiFi form parsing, soft-AP check, API lines (host-buildable)
+    ota.c/.h                POST /api/ota, GET /api/version, rollback guard
+    ota_verify.c/.h         ECDSA P-256 check (mbedtls, host-buildable)
+    version.c/.h            per-build version string (main/generated/, git-ignored)
+    ble_json.c/.h           BLE status lines (JSON), chunking, command parser (host-buildable)
+    ble_link.c/.h           BLE peripheral (NimBLE): advertising, GATT service, status task
+    Kconfig.projbuild       soft-AP password override, hostname, module list timings, LED pin/order
   test/
     test_cobra_proto.c      host unit tests (frames from verified.md)
     test_status_led.c       host unit tests for the status LED states and blinking
+    test_ble_json.c         host unit tests for the BLE lines, chunking and commands
+    test_net_api.c          host unit tests for the WiFi form, soft-AP check, API lines
+    test_ota_verify.c       the firmware's ECDSA check against ESP-IDF's mbedtls, on the host
     render_page.c           renders the page on the host for review
     Makefile
 ```
@@ -131,8 +151,13 @@ Host tests (any C compiler, no ESP-IDF):
 ```
 make -C test                # protocol core: framing, decoders, transmit policy,
                             # module table merge/ageing, walk end rules, ack rule;
-                            # status LED states and blink timing
-make -C test page           # writes test/build/page.html from the verified session
+                            # status LED states and blink timing; BLE JSON lines
+                            # (valid JSON, < 512 bytes with 40 modules), chunking
+                            # at MTU 23 and 185, command parsing; WiFi form rules,
+                            # soft-AP-only check, API lines; ECDSA check (builds
+                            # ESP-IDF's mbedtls from ~/.platformio, skipped if absent)
+make -C test page           # writes test/build/page.html from the verified session,
+                            # and wifi.html / wifi_lan.html (the WiFi settings page)
 ```
 
 ### Flash size, PSRAM
@@ -183,7 +208,22 @@ Once this firmware is running, the USB-C port is a **host** port and the board
 no longer shows up on a computer. To flash again, use the same BOOT/RESET
 sequence (the ROM bootloader runs before the firmware and still answers on
 USB), or a USB-serial adapter on TX/RX with GPIO0 held low at reset.
-Over-the-air updates are not part of this milestone.
+After that, updates go over WiFi: see "Over-the-air updates".
+
+**Moving from the single-app layout to OTA** (once): the partition table and
+the bootloader change, so this must be a full cable flash, as above:
+
+```
+pio run -t upload --upload-port /dev/cu.usbmodemXXXX
+```
+
+That writes the bootloader, the new partition table, an empty `otadata` and
+the app into `ota_0`. No erase is needed: the old app area becomes `ota_0`,
+`otadata` is written blank, and NVS moved to the end of flash, where the
+firmware formats it on first boot if it holds anything else. (The old NVS
+area, 0x9000-0xD000, is simply unused; `pio run -t erase` before the upload
+is harmless if you want a clean slate. The only thing NVS held was PHY
+calibration data, which is rebuilt.)
 
 ## Logs (UART)
 
@@ -197,6 +237,196 @@ board RX only if you want to send to it; nothing reads it). Then:
 pio device monitor -p /dev/cu.<adapter> -b 115200
 ```
 
+## WiFi setup
+
+The soft-AP (`cobra-bridge-XXXX`, 192.168.4.1) is always on. The bridge can
+also join a home network as a station at the same time (APSTA mode):
+
+1. Join `cobra-bridge-XXXX` and open `http://192.168.4.1/wifi` (or "WiFi
+   settings" under the "Network" table on the status page).
+2. Enter the network name and password (8-63 characters, or the 64-digit hex
+   key; tick "open network" for one without a password) and press "Save and
+   connect".
+3. Reload `/wifi` or the status page: the "Network" table shows the station
+   state, SSID, IP address, RSSI and hostname. On the home network the
+   bridge answers as `http://cobra-bridge.local/` (mDNS, `_http._tcp`
+   advertised; change the name with `pio run -t menuconfig` -> Cobra bridge ->
+   Hostname).
+
+Details:
+
+- Credentials are stored in NVS (namespace `sta`), in plain text like any
+  ESP32 WiFi credentials without flash encryption: someone with the board and
+  a USB-serial adapter can read them out. They are never logged, and the
+  page and API never show the password, only the SSID and "password set".
+  The WiFi driver's own copy is kept in RAM only.
+- "Forget network" erases them and disconnects.
+- **Only the soft-AP can change them.** `POST /wifi` and `POST /wifi/forget`
+  are refused unless the request arrived on the soft-AP: the connection's
+  local address must be the soft-AP's (192.168.4.1) *and* the client must be
+  in the soft-AP subnet. (lwIP would accept a packet for 192.168.4.1 that a
+  LAN host routes via the bridge's LAN address; checking the client address
+  as well stops that, because the TCP replies then go out of the soft-AP.)
+  Browser requests must also come from the bridge's own page
+  (`http://192.168.4.1` or `http://cobra-bridge.local`; Origin/Referer check). Over the LAN, `/wifi` shows the state but no forms.
+- If the network drops or the password is wrong, the station retries after
+  1, 2, 4 ... up to 60 s. The soft-AP stays up throughout.
+- In APSTA mode both interfaces share one radio channel: once the station is
+  connected, the soft-AP moves to the home network's channel (phones on the
+  soft-AP normally follow; some reconnect). While the station is retrying it
+  scans, which can briefly disturb soft-AP clients.
+- A home network that itself uses 192.168.4.0/24 clashes with the soft-AP
+  subnet; use the bridge on a LAN with another range.
+- WPA2/WPA3-Personal only (no enterprise/802.1X). With a password set, the
+  bridge refuses to join an open or WEP network of the same name.
+
+## HTTP API
+
+Served on both interfaces (soft-AP and home network), port 80, no
+authentication:
+
+| Request | Reply |
+|---|---|
+| `GET /api/status` | newline-delimited JSON (`application/x-ndjson`): `hello`, `net`, `bridge`, `remote`, one `module` per module, `modules_end`, one `usbdev` per USB device |
+| `GET /api/frames` | the raw frame log, oldest first: `frame` lines, then `frames_end` |
+| `GET /api/version` | one JSON object, see below |
+| `POST /api/ota` | signed firmware update, see "Over-the-air updates" |
+
+The status lines are exactly the Bluetooth LE ones (see "Messages" below),
+made by the same code (`ble_json.c`), so `tools/ble_status.py`'s parsing
+applies. `hello.fw_ver` is the build version. One extra line type, only here:
+
+```
+{"t":"net","sta":"connected","ssid":"Home","ip":"192.168.1.50","rssi":-61,"retries":0,"reason":0,
+ "hostname":"cobra-bridge","mdns":true,"ap_ssid":"cobra-bridge-1A2B"}
+```
+
+`sta` is `not_configured`, `connecting`, `connected` or `retry_wait`;
+`ssid` is null when none is saved; `ip`/`rssi` null unless connected;
+`reason` is the last disconnect reason (`wifi_err_reason_t`).
+
+`/api/version`:
+
+```
+{"project":"cobra_bridge","version":"d8d8ed6-dirty+20261204.153012","build_time":"2026-12-04T15:30:12Z",
+ "idf":"v5.5","partition":"ota_0","state":"valid","pending_verify":false,"verified":true,
+ "rolled_back_from":null,"key":"450b110195a28cc8","up_ms":123456}
+```
+
+`version` is `<git describe --dirty>+<UTC build time>` and changes with every
+build. `state` is the running image's OTA state (`undefined` for an image
+flashed over the cable). `rolled_back_from` names a slot whose image was
+rejected or rolled back. `key` is the fingerprint of the OTA public key this
+firmware trusts.
+
+Print it on a Mac (no extra packages):
+
+```
+python3 tools/deploy.py --status            # summary: firmware, network, USB, remote, modules
+python3 tools/deploy.py --status --frames   # ... and the raw frame log
+python3 tools/deploy.py --status --json     # the raw lines
+python3 tools/deploy.py --status --host 192.168.1.50   # if .local does not resolve
+```
+
+**Security note.** `/api/status`, `/api/frames` and `/api/version` are
+unauthenticated, read-only data: anyone on the home LAN (or on the soft-AP)
+can read the remote's state, module list and raw frames. Nothing in the API
+can transmit to the remote (`web.c`, `ota.c` and `wifi_sta.c` do not include
+`usb_bridge.h`). **Any future endpoint that controls anything (arming, firing,
+settings) must require authentication first**, and should not rely on being
+"only on the LAN". The only write endpoints today are the WiFi form (soft-AP
+only) and `POST /api/ota` (accepts only images signed with the OTA key; see
+below for what that does and does not protect against).
+
+## Over-the-air updates
+
+After the one cable flash above, updates go over WiFi:
+
+```
+python3 tools/deploy.py              # build, upload to cobra-bridge.local, wait until verified
+python3 tools/deploy.py --no-build   # upload the last build
+python3 tools/deploy.py --host 192.168.1.50
+python3 tools/deploy.py --selftest   # offline checks against a fake board on 127.0.0.1
+```
+
+It runs `pio run`, checks the board is reachable and its current image is
+verified, uploads `firmware.bin` with its signature, waits for the reboot, and
+polls `/api/version` until the board reports the new version and
+`"verified":true` (about 25-30 s in all). It exits non-zero with a message if
+the build fails (1), the board is unreachable (2), rejects the image (3),
+**rolls back to the previous version** (4), or does not come back verified in
+time (5).
+
+### Signing
+
+The board only boots an uploaded image that is signed with the project's
+private key. The scheme is our own, not ESP-IDF's "signed app images":
+on the ESP32-S3, ESP-IDF's signed apps without secure boot only offer RSA-3072
+(Secure Boot V2 scheme); its ECDSA scheme is ESP32-only, and PlatformIO's
+builder refuses it anyway. So:
+
+- **Key:** `firmware/keys/ota_signing_key.pem`, an ECDSA P-256
+  (prime256v1) private key, **not in git** (`firmware/.gitignore` has
+  `keys/`). Created with
+  `openssl ecparam -name prime256v1 -genkey -noout -out keys/ota_signing_key.pem`
+  (the same key type `espsecure.py generate_signing_key --version 1` makes).
+  Keep a copy somewhere safe (password manager, encrypted backup). The build
+  stops with instructions if it is missing.
+- **Build:** `scripts/ota_build.py` (PlatformIO post-script) writes
+  `main/generated/ota_pubkey.h` with the public key (65-byte uncompressed
+  point, compiled into the firmware), and after linking signs `firmware.bin`:
+  `firmware.bin.sig` holds the ECDSA P-256 signature over SHA-256 of the
+  whole file, as 128 hex digits (r || s). The build log shows
+  `ota_sign: signed firmware.bin (... bytes, sha256 ...)` and the key
+  fingerprint. Check a signature by hand with
+  `scripts/ota_sign.py verify keys/ota_signing_key.pem .pio/build/esp32s3/firmware.bin .pio/build/esp32s3/firmware.bin.sig`
+  (needs Python with `cryptography`; PlatformIO's
+  `~/.platformio/penv/.espidf-5.5.0/bin/python` has it).
+- **Upload:** `POST /api/ota`, body = the raw `firmware.bin`, `Content-Length`
+  required, header `X-Signature: <the 128 hex digits>`. The board streams the
+  body into the inactive OTA slot while hashing it, then (1) `esp_ota_end`
+  checks it is a complete, valid app image, (2) the signature is checked
+  with mbedtls against the compiled-in public key, (3) the project name must
+  match; only then is the boot slot switched. It replies with JSON
+  (`{"ok":true,...}` or `{"ok":false,"error":...}`, HTTP 4xx/5xx) and reboots
+  1 s after a success. An unsigned or wrongly signed image is rejected with
+  403 and the boot slot is not touched; after any rejected or broken upload
+  the first 4 KB of the inactive slot are erased, so the bootloader (which
+  does not check signatures) can never fall back to what was written there. A second upload while one is running
+  (or while the reboot is pending) gets 409; an upload in the first 20 s after
+  an update (image not yet verified) gets 503. While an upload runs, the web
+  server answers nothing else.
+
+What the signature does not do: the bootloader does not check signatures
+(no secure boot, no eFuses burnt, nothing irreversible), so anyone with the
+board and a USB cable can still flash anything. And any image ever signed
+with the key stays acceptable: someone on the LAN who has kept an old signed
+`firmware.bin` can upload it again (a downgrade). There is no version
+anti-rollback.
+
+**If the key is lost:** the boards keep running and keep refusing OTA images
+signed with any other key. Make a new key (command above), rebuild, and flash
+each board **once over the cable** (see "First flash"); from then on OTA
+works with the new key. If the key leaks, do the same: the old public key is
+compiled into the running firmware, so only a new firmware built with a new
+key stops the leaked one from being accepted.
+
+### Rollback
+
+ESP-IDF app rollback is on (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`). A new
+image boots in "pending verify". The firmware marks it valid only after it
+has started the web server and the USB host tasks and then run for 20 s
+since boot (`ota.c`). If it resets before that (crash, panic, watchdog,
+brown-out, power cut), the bootloader returns to the previous image on the
+next boot and the failed slot is marked invalid (`/api/version` then shows
+the old version and `rolled_back_from`). If the web server or USB host have
+not come up after 60 s, the firmware rolls back on its own. An image that
+hangs without resetting and without blocking that check is not caught.
+`deploy.py` reports a rollback as "board rolled back to previous version".
+
+The status page header and its "Firmware" table show the running version,
+slot, whether it is still pending verification, and the last upload result.
+
 ## Status page
 
 Join the `cobra-bridge-XXXX` network and open `http://192.168.4.1/`. It
@@ -209,6 +439,13 @@ and time since boot.
 
 Signal is shown as negative dBm; lower numbers are better (verified.md).
 Batteries are the remote's 0-9 levels.
+
+A "Bluetooth" table shows the advertised name, whether a client is
+connected (with its MTU), and how many lines were sent and commands received.
+A "Network" table shows the soft-AP and the home-network station (state,
+SSID, IP address, RSSI, hostname) with a link to the WiFi settings, and a
+"Firmware" table the running version and OTA state. Over the home network
+the same page is at `http://cobra-bridge.local/`.
 
 The top of the page also shows the status LED's current state in words
 (for example `LED: green (remote answering)`), so the page and the light can
@@ -244,6 +481,174 @@ Options (`pio run -t menuconfig` -> Cobra bridge):
   wrong setting, green shows as red and red as green (blue and yellow look
   right), so check this first if the colours look wrong. Turn it off for a
   board with a normal WS2812.
+
+## Bluetooth LE interface
+
+The bridge also serves its status over Bluetooth LE, so a Mac (and later an
+iPhone/iPad app) can read it without joining the soft-AP. It runs alongside
+the WiFi soft-AP (software coexistence). Code: `main/ble_link.c` (NimBLE) and
+`main/ble_json.c` (the lines; host-tested in `test/test_ble_json.c`).
+
+**Read-only.** The link only reads the shared state. Nothing received over
+Bluetooth can cause a transmission to the 18R2: the BLE code does not call
+into the USB transmit path at all (`ble_link.c` does not include
+`usb_bridge.h`), and the commands below only choose which status lines are
+sent back.
+
+**No pairing or bonding.** Anyone in range can connect and read the status
+(remote, module table, raw frames, USB devices). That is accepted for
+read-only status. Any future feature that writes or changes anything must
+first require an authenticated, bonded (LE Secure Connections) link; do not
+add one to this unauthenticated service.
+
+One client at a time. Advertising restarts when it disconnects.
+
+### Advertising and GATT
+
+| | |
+|---|---|
+| Name | `cobra-bridge-XXXX`, same suffix as the soft-AP SSID (in the scan response) |
+| Service | `d1221a04-aec7-4c9b-9290-d1d237f1a73b` (in the advertising data) |
+| TX characteristic (notify) | `ca92cb9d-05fa-421e-baf2-9f3e1beb4b53`: bridge to client |
+| RX characteristic (write, write without response) | `f97195f8-417e-43f9-812b-e622042fce68`: client to bridge |
+
+TX carries newline-delimited compact JSON, one message per line, each line
+under 512 bytes (the longest possible, with 40 modules and every counter at
+its maximum, is about 450). A line is split across as many notifications as
+it needs, each at most MTU - 3 bytes (20 at the default MTU of 23; the bridge
+offers 256). A notification never holds bytes of two lines. Clients append
+notification payloads and split on `\n`.
+
+### Commands (RX)
+
+ASCII, one per line, ending in `\n` (a `\r` before it and surrounding spaces
+are ignored; blank lines are ignored). Lines over 32 bytes are rejected.
+
+| Command | Reply |
+|---|---|
+| `snapshot` | `bridge`, `remote`, one `usbdev` per USB device, one `module` per module, `modules_end` |
+| `frames` | one `frame` per logged frame (up to 50, oldest first), then `frames_end` |
+| `ping` | `pong` |
+| anything else | `{"t":"error","msg":"unknown command","cmd":"..."}` (or `"command too long"`) |
+
+### When lines are sent
+
+- **On subscribe** (client turns on TX notifications): `hello`, then a full
+  snapshot as for `snapshot`.
+- **Changes:** about 4 times a second the bridge compares each `bridge`,
+  `remote` and `module` line with the last one sent (leaving out uptime, ages
+  and frame counters, which change all the time) and sends the ones that
+  changed. If a module was added or removed, it sends the whole module list
+  and `modules_end` again.
+- **Heartbeat:** a `bridge` line at least every 5 s, so a client can tell a
+  dead link (nothing for 15 s) from a quiet one.
+
+### Messages
+
+Every line is a JSON object; `t` is the message type. Times are
+milliseconds; `up_ms` is the bridge's uptime, fields ending `_ago_ms` /
+`_age_ms` / `heard_ms` are how long ago, at the moment the line was built.
+`null` means not known yet. Examples are real output of `ble_json.c` for the
+same state as the page rendered by `make -C test page`.
+
+**hello**: `v` protocol version (1), `fw` firmware (project) name, `fw_ver`
+firmware version (git describe), `up_ms`, `read_only` (always true).
+
+```
+{"t":"hello","v":1,"fw":"cobra_bridge","fw_ver":"d8d8ed6-dirty","up_ms":1530900,"read_only":true}
+```
+
+**bridge**: `up_ms`; `usb` (`starting`, `waiting`, `open`, `reenumerating`,
+`error`); `vid`, `pid` of the open device (hex strings, or null); `led`
+(`starting`, `no_remote`, `not_answering`, `answering`, `modules_stale`) and
+`led_words` (as on the page; the LED says nothing about armed/safe);
+`opens`; `rx`, `tx` (valid frames), `junk` (bytes); `last_rx_ago_ms`;
+`refused` (transmissions refused by the policy table), `tx_err`, `watchdog`
+(trips); `modules`, `stale` (entries in the table, of which not heard for
+30 s); `open_err` (last USB open error name or null) and `open_err_ago_ms`.
+
+```
+{"t":"bridge","up_ms":1530900,"usb":"open","vid":"2504","pid":"0300","led":"modules_stale","led_words":"green, off-blink every 3 s (remote answering; no modules listed or a module not heard for 30 s)","opens":2,"rx":1534,"tx":41,"junk":0,"last_rx_ago_ms":900,"refused":0,"tx_err":0,"watchdog":1,"modules":2,"stale":1,"open_err":"ESP_ERR_NOT_FOUND","open_err_ago_ms":130900}
+```
+
+**remote**: `type` (raw device type, 1 = 18R2), `type_name`, `fw`
+(firmware, e.g. `6.1.9r`); `channel`, `mode` (`TEST`, `ARMED` or
+`unknown`), `mode_raw`, `battery` (0-9), `status_age_ms`; `hb`: the last
+0x30 heartbeat bytes `device`, `module`, `fired`, `extra` (raw values, see
+"Acknowledging").
+
+```
+{"t":"remote","type":1,"type_name":"18R2","fw":"6.1.9r","channel":0,"mode":"TEST","mode_raw":1,"battery":9,"status_age_ms":400,"hb":{"device":0,"module":2,"fired":0,"extra":32}}
+```
+
+**module** (one per module): `id`, `type` (`18M`, `36M`, ..., `WSQP`,
+`AUDIOBOX`), `bank` (`A`-`E` for a bank of a 36M-90M, else null),
+`channel`, `batt` (two 0-9 levels), `signal_dbm` (negative; closer to 0 is
+stronger), `igniter` (`eMatch` or `clip-on`), `volts`, `key` (`ARM` or
+`TEST`), `armed` (bool), `cont` (cue numbers 1-18 with continuity),
+`heard_ms` (since this record was heard), `stale` (not heard for 30 s; the
+values are the last ones heard; the entry is dropped after 5 minutes).
+
+```
+{"t":"module","id":0,"type":"36M","bank":"A","channel":0,"batt":[9,9],"signal_dbm":-7,"igniter":"clip-on","volts":14.8,"key":"TEST","armed":false,"cont":[2,18],"heard_ms":3099,"stale":false}
+{"t":"module","id":2,"type":"18M","bank":null,"channel":0,"batt":[8,8],"signal_dbm":-22,"igniter":"clip-on","volts":9.0,"key":"TEST","armed":false,"cont":[1],"heard_ms":42100,"stale":true}
+```
+
+**modules_end**: `n` (entries in the table) and `ids`, the complete list
+of module ids. A client should drop any module whose id is not listed.
+
+```
+{"t":"modules_end","n":2,"ids":[0,2]}
+```
+
+**usbdev** (one per device the USB host library has enumerated): `addr`,
+`vid`, `pid` (hex strings), `class` (bDeviceClass), `speed` (`low`, `full`,
+`high`), `parent` (hub address, 0 = root port, null = unknown), `port`,
+`ifaces` (interface classes, up to 6), `n_if`, `mfr`, `product`, `cobra`
+(true for 2504:0300). A device that could not be opened has only `addr` and
+`err`.
+
+```
+{"t":"usbdev","addr":3,"vid":"2504","pid":"0300","class":2,"speed":"full","parent":1,"port":4,"ifaces":[2,10],"n_if":2,"mfr":"COBRA FIRING SYSTEMS","product":"COBRA 18R2","cobra":true}
+```
+
+**frame** (reply to `frames`): `t_ms` (uptime when logged; `t` is taken by
+the message type), `dir` (`rx` or `tx`), `len` (real frame length), `hex`
+(first 40 bytes at most), `cut` (true if longer than 40). **frames_end**:
+`n` frames sent.
+
+```
+{"t":"frame","t_ms":1530000,"dir":"rx","len":9,"hex":"30090101000200205d","cut":false}
+{"t":"frames_end","n":50}
+```
+
+**pong**: `up_ms`. **error**: `msg` and `cmd` (the offending line, cut to
+32 characters, non-printable bytes as `?`).
+
+```
+{"t":"pong","up_ms":1530900}
+{"t":"error","msg":"unknown command","cmd":"arm"}
+```
+
+### Mac reader: tools/ble_status.py
+
+Python 3 with [bleak](https://github.com/hbldh/bleak), in a virtualenv:
+
+```
+python3 -m venv .venv                       # at the project root (git-ignored)
+.venv/bin/pip install -r tools/requirements.txt
+.venv/bin/python tools/ble_status.py        # summary of remote and modules
+.venv/bin/python tools/ble_status.py --json     # raw JSON lines
+.venv/bin/python tools/ble_status.py --frames   # also the raw frame log
+.venv/bin/python tools/ble_status.py --watch    # keep printing changes (Ctrl-C)
+.venv/bin/python tools/ble_status.py --selftest # reassembly and formatting, no Bluetooth
+```
+
+It scans for the service UUID (or a name starting `cobra-bridge-`),
+connects, subscribes, sends `ping` then `snapshot` (the `pong` marks where the
+requested snapshot starts), and prints it. The first run triggers the macOS
+Bluetooth permission prompt for the app running Python. Exit codes: 2 no
+bridge found, 3 Bluetooth off or permission denied, 4 timed out or link lost.
 
 ## Wiring for host mode: open questions
 
@@ -371,6 +776,7 @@ README. UART adapter connected. Log lines below are what the code prints;
    I (...) main: cobra bridge milestone 1 (read-only); chip rev 0.x, 2 core(s), flash 4 MB
    I (...) web: WiFi soft-AP up: SSID "cobra-bridge-XXXX", password "..."
    I (...) web: status page: http://192.168.4.1/
+   I (...) ble: advertising as "cobra-bridge-XXXX" (read-only status, no pairing)
    I (...) usb: waiting for a CDC-ACM device (18R2 is 2504:0300)
    ```
    Check the reported flash size. The LED is blue briefly, then blinks red.
@@ -425,6 +831,16 @@ README. UART adapter connected. Log lines below are what the code prints;
    Note whether the remote comes back after the port power cycle. That
    answers whether a VBUS switch is needed (section 5).
 8. **Refusal counter** on the page stays at 0.
+9. **WiFi and OTA** (not yet tried on hardware). After the cable flash the
+   log shows `ota: firmware <version> (built ...) on ota_0, state undefined;
+   OTA key <fingerprint>`. Save the home network on `http://192.168.4.1/wifi`;
+   expect `sta: connected, IP ...` and the page at `http://cobra-bridge.local/`.
+   From the Mac: `python3 tools/deploy.py --status`, then
+   `python3 tools/deploy.py`; it should end with `OK: ... verified` and the
+   board on `ota_1`. To see a rejection without risk, upload with a wrong
+   signature: `curl -X POST --data-binary @.pio/build/esp32s3/firmware.bin
+   -H "X-Signature: $(printf '0%.0s' {1..128})" http://cobra-bridge.local/api/ota`
+   should answer 403 and the board keeps running its image.
 
 Every 30 s the UART also prints one summary line:
 

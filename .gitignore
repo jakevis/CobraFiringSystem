@@ -11,3 +11,4 @@ reference/
 *.apk
 *.xapk
 __pycache__/
+.venv/

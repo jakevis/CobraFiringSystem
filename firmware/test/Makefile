@@ -1,5 +1,8 @@
-# Host unit tests for the protocol core and the status LED logic. Needs only a C compiler:
+# Host unit tests for the protocol core, the status LED logic, the BLE JSON lines, the WiFi form /
+# HTTP API helpers and the OTA signature check. Needs only a C compiler:
 #     make -C firmware/test
+# test_ota_verify builds ESP-IDF's own mbedtls sources from PlatformIO's framework-espidf package
+# (IDF_PATH below); if that is not installed it is skipped with a note.
 CC ?= cc
 CFLAGS ?= -std=c99 -Wall -Wextra -Werror -Wconversion -O1 -g -fsanitize=address,undefined
 PROTO := ../components/cobra_proto
@@ -12,10 +15,45 @@ build/test_status_led: test_status_led.c ../main/status_led_logic.c ../main/stat
 	@mkdir -p build
 	$(CC) $(CFLAGS) -I$(PROTO)/include -I../main -o $@ test_status_led.c ../main/status_led_logic.c $(PROTO)/cobra_proto.c
 
+build/test_ble_json: test_ble_json.c json_check.h ../main/ble_json.c ../main/ble_json.h ../main/status_led_logic.c ../main/status_led_logic.h ../main/bridge_state.h $(PROTO)/cobra_proto.c
+	@mkdir -p build
+	$(CC) $(CFLAGS) -I$(PROTO)/include -I../main -o $@ test_ble_json.c ../main/ble_json.c ../main/status_led_logic.c $(PROTO)/cobra_proto.c
+
+NET_API_SRCS := ../main/net_api.c ../main/ble_json.c ../main/status_led_logic.c $(PROTO)/cobra_proto.c
+build/test_net_api: test_net_api.c json_check.h $(NET_API_SRCS) ../main/net_api.h ../main/ble_json.h ../main/bridge_state.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -I$(PROTO)/include -I../main -o $@ test_net_api.c $(NET_API_SRCS)
+
+# The firmware's ECDSA check against ESP-IDF's mbedtls (only the files it needs, minimal config).
+IDF_PATH ?= $(HOME)/.platformio/packages/framework-espidf
+MBEDTLS := $(IDF_PATH)/components/mbedtls/mbedtls
+MBEDTLS_SRCS := $(addprefix $(MBEDTLS)/library/,bignum.c bignum_core.c ecp.c ecp_curves.c ecdsa.c \
+                constant_time.c platform_util.c asn1parse.c asn1write.c)
+MBEDTLS_FLAGS := -I. -I$(MBEDTLS)/include -DMBEDTLS_CONFIG_FILE='"mbedtls_host_config.h"'
+build/test_ota_verify: test_ota_verify.c mbedtls_host_config.h ../main/ota_verify.c ../main/ota_verify.h $(NET_API_SRCS)
+	@mkdir -p build/mbedtls
+	cd build/mbedtls && $(CC) -std=c99 -O1 -g -fsanitize=address,undefined -w -I../.. -I$(MBEDTLS)/include \
+	    -I$(MBEDTLS)/library -DMBEDTLS_CONFIG_FILE='"mbedtls_host_config.h"' -c $(MBEDTLS_SRCS)
+	$(CC) $(CFLAGS) $(MBEDTLS_FLAGS) -I$(PROTO)/include -I../main -o $@ test_ota_verify.c ../main/ota_verify.c \
+	    $(NET_API_SRCS) build/mbedtls/*.o
+
+ifneq ($(wildcard $(MBEDTLS)/library/ecdsa.c),)
+OTA_TEST := build/test_ota_verify
+else
+OTA_TEST :=
+endif
+
 .PHONY: test clean
-test: build/test_cobra_proto build/test_status_led
+test: build/test_cobra_proto build/test_status_led build/test_ble_json build/test_net_api $(OTA_TEST)
 	./build/test_cobra_proto
 	./build/test_status_led
+	./build/test_ble_json
+	./build/test_net_api
+ifneq ($(OTA_TEST),)
+	./build/test_ota_verify
+else
+	@echo "SKIPPED test_ota_verify: no mbedtls sources at $(MBEDTLS) (set IDF_PATH)"
+endif
 
 clean:
 	rm -rf build
@@ -23,11 +61,11 @@ clean:
 .DEFAULT_GOAL := test
 
 # Render the diagnostics page from the verified session, to look at the layout.
-build/render_page: render_page.c ../main/page.c ../main/page.h ../main/bridge_state.h ../main/status_led_logic.c ../main/status_led_logic.h $(PROTO)/cobra_proto.c
+build/render_page: render_page.c ../main/page.c ../main/page.h ../main/net_api.h ../main/bridge_state.h ../main/status_led_logic.c ../main/status_led_logic.h $(PROTO)/cobra_proto.c
 	@mkdir -p build
 	$(CC) $(CFLAGS) -Wno-conversion -I$(PROTO)/include -I../main -o $@ render_page.c ../main/page.c ../main/status_led_logic.c $(PROTO)/cobra_proto.c
 
 .PHONY: page
 page: build/render_page
-	./build/render_page build/page.html
-	@echo "wrote test/build/page.html"
+	./build/render_page build/page.html build/wifi.html build/wifi_lan.html
+	@echo "wrote test/build/page.html, wifi.html (over the soft-AP) and wifi_lan.html (over the LAN)"

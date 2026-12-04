@@ -110,6 +110,21 @@ static void out_escaped(out_t *o, const char *text)
     }
 }
 
+/* For text inside an attribute value in double quotes (and anywhere else). */
+static void out_attr(out_t *o, const char *text, size_t max)
+{
+    for (size_t i = 0; i < max && text[i]; i++) {
+        char c = text[i];
+        if (c == '<') outf(o, "&lt;");
+        else if (c == '>') outf(o, "&gt;");
+        else if (c == '&') outf(o, "&amp;");
+        else if (c == '"') outf(o, "&quot;");
+        else if (c == '\'') outf(o, "&#39;");
+        else if ((unsigned char)c < 0x20) outf(o, "?");
+        else outf(o, "%c", c);
+    }
+}
+
 static void fmt_ago(char *b, size_t cap, uint32_t now, uint32_t t_ms)
 {
     uint32_t d = now - t_ms;
@@ -209,20 +224,138 @@ static void render_usb_host(out_t *o, const bridge_state_t *s, uint32_t now)
             "and does not touch the 18R2 session.</small>");
 }
 
+static void render_network(out_t *o, const bridge_state_t *s, uint32_t now)
+{
+    const net_status_t *n = &s->net;
+    outf(o, "<h2>Network</h2><table><tr><th>station</th><td>%s", sta_state_name(n->sta));
+    if (n->sta == STA_RETRY_WAIT) {
+        int32_t left = (int32_t)(n->retry_at_ms - now);
+        outf(o, " (attempt %" PRIu32 " failed, reason %u; next in %" PRId32 " s)", n->retries, n->last_reason,
+             left > 0 ? (left + 999) / 1000 : 0);
+    }
+    outf(o, "</td></tr><tr><th>SSID</th><td>");
+    if (n->sta == STA_NOT_CONFIGURED) {
+        outf(o, "-");
+    } else {
+        out_attr(o, n->sta_ssid, sizeof(n->sta_ssid));
+        outf(o, " <small>(%s)</small>", n->sta_pass_set ? "password set" : "open network");
+    }
+    outf(o, "</td></tr>");
+    if (n->sta == STA_CONNECTED) {
+        outf(o, "<tr><th>IP address</th><td>%u.%u.%u.%u</td></tr>", n->sta_ip[0], n->sta_ip[1], n->sta_ip[2],
+             n->sta_ip[3]);
+        if (n->rssi) outf(o, "<tr><th>RSSI</th><td>%d dBm</td></tr>", n->rssi);
+        else outf(o, "<tr><th>RSSI</th><td>-</td></tr>");
+    } else {
+        outf(o, "<tr><th>IP address</th><td>-</td></tr><tr><th>RSSI</th><td>-</td></tr>");
+    }
+    outf(o, "<tr><th>hostname</th><td>");
+    out_attr(o, n->hostname, sizeof(n->hostname));
+    outf(o, "%s</td></tr><tr><th>soft-AP</th><td>", n->mdns_up ? ".local (mDNS)" : " <small>(mDNS not running)</small>");
+    out_attr(o, n->ap_ssid, sizeof(n->ap_ssid));
+    outf(o, ", always on</td></tr></table><a href=/wifi>WiFi settings</a> "
+            "<small>(can only be changed from the bridge's own WiFi)</small>");
+}
+
+static void render_firmware(out_t *o, const bridge_state_t *s)
+{
+    const fw_status_t *f = &s->fw;
+    outf(o, "<h2>Firmware</h2><table><tr><th>version</th><td>");
+    out_attr(o, f->version, sizeof(f->version));
+    outf(o, "</td></tr><tr><th>partition</th><td>");
+    out_attr(o, f->partition, sizeof(f->partition));
+    outf(o, "</td></tr><tr><th>state</th><td>%s</td></tr>",
+         f->pending_verify ? "<span class=w>new image, pending verification (rolls back if it resets)</span>"
+                           : "verified");
+    if (f->rolled_back[0]) {
+        outf(o, "<tr><th>rolled back</th><td class=w>the image in ");
+        out_attr(o, f->rolled_back, sizeof(f->rolled_back));
+        outf(o, " was rejected or rolled back</td></tr>");
+    }
+    if (f->upload_running)
+        outf(o, "<tr><th>upload</th><td>%" PRIu32 " of %" PRIu32 " bytes</td></tr>", f->upload_done, f->upload_total);
+    if (f->last_result[0]) {
+        outf(o, "<tr><th>last upload</th><td>");
+        out_attr(o, f->last_result, sizeof(f->last_result));
+        outf(o, "</td></tr>");
+    }
+    outf(o, "</table><small>Updates: signed images only, via POST /api/ota (tools/deploy.py).</small>");
+}
+
+static void page_head(out_t *o, const char *title, bool refresh)
+{
+    outf(o, "<!DOCTYPE html><html><head><meta charset=utf-8>"
+            "<meta name=viewport content='width=device-width,initial-scale=1'>"
+            "%s<title>%s</title><style>"
+            "body{font:14px system-ui,sans-serif;margin:8px}table{border-collapse:collapse;margin:4px 0 12px;display:block;overflow-x:auto}"
+            "td,th{border:1px solid #ccc;padding:2px 6px;text-align:left}th{background:#eee}"
+            "code{font:12px ui-monospace,monospace;white-space:pre}h2{font-size:16px;margin:12px 0 4px}"
+            ".w{color:#b00}.ok{color:#070}tr.s td{color:#888;background:#f4f4f4}tr.s td.h{color:#b00}"
+            "label{display:block;margin:6px 0}input[type=text],input[type=password]{width:16em}</style></head><body>",
+         refresh ? "<meta http-equiv=refresh content=2>" : "", title);
+}
+
+void page_render_wifi(const net_status_t *n, bool from_softap, const char *msg, bool msg_ok, page_write_fn write,
+                      void *ctx)
+{
+    out_t ob = { .write = write, .ctx = ctx, .len = 0 }, *o = &ob;
+    page_head(o, "cobra bridge: WiFi", false);
+    outf(o, "<b>COBRA 18R2 bridge</b> &middot; WiFi settings &middot; <a href=/>status page</a>");
+    if (msg) {
+        outf(o, "<p class=%s>", msg_ok ? "ok" : "w");
+        out_attr(o, msg, 160);
+        outf(o, "</p>");
+    }
+    outf(o, "<h2>Home network (station)</h2><table><tr><th>saved network</th><td>");
+    if (n->sta == STA_NOT_CONFIGURED) {
+        outf(o, "none");
+    } else {
+        out_attr(o, n->sta_ssid, sizeof(n->sta_ssid));
+        outf(o, " <small>(%s)</small>", n->sta_pass_set ? "password set" : "open network");
+    }
+    outf(o, "</td></tr><tr><th>state</th><td>%s</td></tr>", sta_state_name(n->sta));
+    if (n->sta == STA_CONNECTED)
+        outf(o, "<tr><th>IP address</th><td>%u.%u.%u.%u</td></tr>", n->sta_ip[0], n->sta_ip[1], n->sta_ip[2],
+             n->sta_ip[3]);
+    outf(o, "</table>");
+
+    if (!from_softap) {
+        outf(o, "<p>WiFi settings can only be changed from the bridge's own network (");
+        out_attr(o, n->ap_ssid, sizeof(n->ap_ssid));
+        outf(o, ", http://192.168.4.1/wifi), not over the home network.</p></body></html>");
+        flush_out(o);
+        return;
+    }
+
+    outf(o, "<h2>Join a network</h2><form method=post action=/wifi>"
+            "<label>Network name (SSID)<br><input type=text name=ssid maxlength=32 required value=\"");
+    if (n->sta != STA_NOT_CONFIGURED) out_attr(o, n->sta_ssid, sizeof(n->sta_ssid));
+    outf(o, "\"></label><label>Password<br><input type=password name=password maxlength=64 "
+            "autocomplete=new-password></label>"
+            "<label><input type=checkbox name=open value=1> open network (no password)</label>"
+            "<button>Save and connect</button></form>"
+            "<small>8-63 characters, or the 64-digit hex key. The password is stored on the bridge and never "
+            "shown again. The bridge's own network stays on.</small>");
+    if (n->sta != STA_NOT_CONFIGURED)
+        outf(o, "<h2>Forget</h2><form method=post action=/wifi/forget>"
+                "<button>Forget network</button></form>");
+    outf(o, "</body></html>");
+    flush_out(o);
+}
+
 void page_render(const bridge_state_t *s, uint32_t now, page_write_fn write, void *ctx)
 {
     out_t ob = { .write = write, .ctx = ctx, .len = 0 }, *o = &ob;
     char t[24];
 
-    outf(o, "<!DOCTYPE html><html><head><meta charset=utf-8>"
-            "<meta name=viewport content='width=device-width,initial-scale=1'>"
-            "<meta http-equiv=refresh content=2><title>cobra bridge</title><style>"
-            "body{font:14px system-ui,sans-serif;margin:8px}table{border-collapse:collapse;margin:4px 0 12px;display:block;overflow-x:auto}"
-            "td,th{border:1px solid #ccc;padding:2px 6px;text-align:left}th{background:#eee}"
-            "code{font:12px ui-monospace,monospace;white-space:pre}h2{font-size:16px;margin:12px 0 4px}"
-            ".w{color:#b00}tr.s td{color:#888;background:#f4f4f4}tr.s td.h{color:#b00}</style></head><body>");
+    page_head(o, "cobra bridge", true);
     fmt_time(t, sizeof(t), now);
     outf(o, "<b>COBRA 18R2 bridge</b> &middot; milestone 1, read-only &middot; uptime %s s", t);
+    outf(o, "<br>firmware ");
+    out_attr(o, s->fw.version[0] ? s->fw.version : "?", sizeof(s->fw.version));
+    outf(o, " on ");
+    out_attr(o, s->fw.partition[0] ? s->fw.partition : "?", sizeof(s->fw.partition));
+    if (s->fw.pending_verify) outf(o, " <span class=w>(new image, not yet marked valid)</span>");
     led_inputs_t led;
     led_inputs_from_state(s, now, &led);
     outf(o, "<br>LED: %s <small>(connection only; says nothing about armed/safe)</small>",
@@ -309,6 +442,31 @@ void page_render(const bridge_state_t *s, uint32_t now, page_write_fn write, voi
             "<tr><th>watchdog trips</th><td>%" PRIu32 "</td><th></th><td></td></tr></table>",
          s->rx_frames, s->tx_frames, s->rx_by_type_notice, s->rx_by_type_status, s->rx_by_type_module,
          s->rx_by_type_devinfo, s->rx_other, s->rx_junk_bytes, s->tx_refused, s->tx_errors, s->watchdog_trips);
+
+    /* Bluetooth LE status link */
+    outf(o, "<h2>Bluetooth</h2><table>");
+    if (s->ble.err[0]) {
+        outf(o, "<tr><th>state</th><td class=w>not running: %s</td></tr>", s->ble.err);
+    } else if (!s->ble.up) {
+        outf(o, "<tr><th>state</th><td>starting</td></tr>");
+    } else {
+        outf(o, "<tr><th>advertised name</th><td>");
+        out_escaped(o, s->ble.name);
+        outf(o, "</td></tr>");
+        if (s->ble.connected)
+            outf(o, "<tr><th>connected</th><td>yes, MTU %u%s</td></tr>", s->ble.mtu,
+                 s->ble.subscribed ? ", subscribed" : ", not subscribed");
+        else
+            outf(o, "<tr><th>connected</th><td>no (advertising)</td></tr>");
+        outf(o, "<tr><th>lines sent</th><td>%" PRIu32 "</td></tr><tr><th>commands received</th><td>%" PRIu32
+                "</td></tr><tr><th>connections</th><td>%" PRIu32 "</td></tr>",
+             s->ble.lines_sent, s->ble.cmds_received, s->ble.connections);
+    }
+    outf(o, "</table><small>Read-only status over BLE, no pairing. Nothing received over Bluetooth "
+            "can send anything to the remote.</small>");
+
+    render_network(o, s, now);
+    render_firmware(o, s);
 
     /* Events, newest first */
     outf(o, "<h2>Watchdog and connection events</h2><table><tr><th>time (s)</th><th>event</th></tr>");

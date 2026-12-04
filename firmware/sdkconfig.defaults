@@ -17,3 +17,35 @@ CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
 
 # External hubs, so the remote can sit behind a powered USB-C hub or adapter.
 CONFIG_USB_HOST_HUBS_SUPPORTED=y
+
+# Bluetooth LE status link (main/ble_link.c): NimBLE peripheral only, one
+# connection, no pairing/bonding (read-only status). WiFi soft-AP keeps
+# running alongside, with software coexistence.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
+CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BT_NIMBLE_SECURITY_ENABLE=n
+CONFIG_BT_NIMBLE_NVS_PERSIST=n
+CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=256
+CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y
+CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
+
+# Over-the-air updates (main/ota.c, partitions.csv): two OTA slots and app
+# rollback. A new image starts in "pending verify"; main.c marks it valid
+# after it has run 20 s with the web server and USB host up. If it resets
+# before that, the bootloader boots the previous image again.
+# Images are checked with an ECDSA P-256 signature over their SHA-256 (see
+# README); ESP-IDF's own signed-app option is not used on the S3 (it only
+# offers RSA there).
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+CONFIG_MBEDTLS_ECDSA_C=y
+CONFIG_MBEDTLS_ECP_C=y
+CONFIG_MBEDTLS_ECP_DP_SECP256R1_ENABLED=y
+
+# WiFi station credentials live in our own NVS keys (main/wifi_sta.c);
+# the WiFi driver keeps its config in RAM only, so the password is stored once.
+CONFIG_ESP_WIFI_NVS_ENABLED=n

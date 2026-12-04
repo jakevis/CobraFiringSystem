@@ -1,0 +1,375 @@
+/*
+ * Host unit tests for main/net_api.c:
+ *   - the WiFi form: URL decoding, SSID and password length/charset rules,
+ *     "open network", outputs cleared on every error;
+ *   - the "only from the soft-AP" check, incl. IPv4-mapped IPv6 addresses;
+ *   - GET /api/status and /api/frames line order and validity, GET
+ *     /api/version and the OTA result object;
+ *   - the X-Signature hex parser.
+ *     make -C firmware/test
+ */
+#include "net_api.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static int fails, passes;
+
+#define CHECK(cond) do { \
+    if (cond) passes++; \
+    else { fails++; printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); } \
+} while (0)
+
+#include "json_check.h"
+
+/* ------------------------------------------------------------------ form */
+
+static char ssid[WIFI_SSID_MAX + 1], pass[WIFI_PSK_HEX_LEN + 1];
+
+static wifi_form_err_t form(const char *body)
+{
+    memset(ssid, 'X', sizeof(ssid));   /* garbage, to see that outputs are always written */
+    memset(pass, 'X', sizeof(pass));
+    return wifi_form_parse(body, strlen(body), ssid, pass);
+}
+
+static bool cleared(void)
+{
+    for (size_t i = 0; i < sizeof(ssid); i++)
+        if (ssid[i]) return false;
+    for (size_t i = 0; i < sizeof(pass); i++)
+        if (pass[i]) return false;
+    return true;
+}
+
+static void repeat(char *out, char c, size_t n)
+{
+    memset(out, c, n);
+    out[n] = 0;
+}
+
+static void test_form(void)
+{
+    char body[600], a[200], b[200];
+
+    CHECK(form("ssid=Home&password=secret12") == WIFI_FORM_OK);
+    CHECK(!strcmp(ssid, "Home") && !strcmp(pass, "secret12"));
+
+    /* Decoding: '+' is a space, %XX either case, field order free, unknown fields ignored. */
+    CHECK(form("x=1&password=p%40ss+w%6frd&ssid=My+Net%2fwork%21&submit=") == WIFI_FORM_OK);
+    CHECK(!strcmp(ssid, "My Net/work!") && !strcmp(pass, "p@ss word"));
+    /* Last of a repeated field wins. */
+    CHECK(form("ssid=a&ssid=Second&password=12345678") == WIFI_FORM_OK && !strcmp(ssid, "Second"));
+    /* UTF-8 SSIDs are fine (any bytes but NUL). */
+    CHECK(form("ssid=Caf%C3%A9&password=12345678") == WIFI_FORM_OK && !strcmp(ssid, "Caf\xc3\xa9"));
+
+    /* SSID length: 1..32 bytes after decoding. */
+    repeat(a, 's', 32);
+    snprintf(body, sizeof(body), "ssid=%s&password=12345678", a);
+    CHECK(form(body) == WIFI_FORM_OK && strlen(ssid) == 32);
+    repeat(a, 's', 33);
+    snprintf(body, sizeof(body), "ssid=%s&password=12345678", a);
+    CHECK(form(body) == WIFI_FORM_SSID_TOO_LONG && cleared());
+    /* 32 bytes encoded as 96 characters is still 32. */
+    body[0] = 0;
+    strcat(body, "ssid=");
+    for (int i = 0; i < 32; i++) strcat(body, "%41");
+    strcat(body, "&password=12345678");
+    CHECK(form(body) == WIFI_FORM_OK && strlen(ssid) == 32 && ssid[0] == 'A');
+    CHECK(form("ssid=&password=12345678") == WIFI_FORM_NO_SSID && cleared());
+    CHECK(form("password=12345678") == WIFI_FORM_NO_SSID && cleared());
+    CHECK(form("") == WIFI_FORM_NO_SSID && cleared());
+    CHECK(form("ssid=a%00b&password=12345678") == WIFI_FORM_SSID_NUL && cleared());
+
+    /* Password: 8..63 printable ASCII. */
+    CHECK(form("ssid=n&password=1234567") == WIFI_FORM_PASS_TOO_SHORT && cleared());
+    CHECK(form("ssid=n&password=12345678") == WIFI_FORM_OK);
+    repeat(b, 'p', 63);
+    snprintf(body, sizeof(body), "ssid=n&password=%s", b);
+    CHECK(form(body) == WIFI_FORM_OK && strlen(pass) == 63);
+    repeat(b, 'p', 64);   /* 64 characters that are not all hex */
+    snprintf(body, sizeof(body), "ssid=n&password=%s", b);
+    CHECK(form(body) == WIFI_FORM_PASS_TOO_LONG && cleared());
+    repeat(b, 'a', 64);   /* ... or the raw PSK as 64 hex digits */
+    b[10] = 'F';
+    snprintf(body, sizeof(body), "ssid=n&password=%s", b);
+    CHECK(form(body) == WIFI_FORM_OK && strlen(pass) == 64);
+    repeat(b, 'a', 65);
+    snprintf(body, sizeof(body), "ssid=n&password=%s", b);
+    CHECK(form(body) == WIFI_FORM_PASS_TOO_LONG && cleared());
+    repeat(b, 'a', 150);
+    snprintf(body, sizeof(body), "ssid=n&password=%s", b);
+    CHECK(form(body) == WIFI_FORM_PASS_TOO_LONG && cleared());
+    CHECK(form("ssid=n&password=1234%0A5678") == WIFI_FORM_PASS_BAD_CHAR && cleared());
+    CHECK(form("ssid=n&password=1234%005678") == WIFI_FORM_PASS_BAD_CHAR && cleared());
+    CHECK(form("ssid=n&password=1234%7F5678") == WIFI_FORM_PASS_BAD_CHAR && cleared());
+    CHECK(form("ssid=n&password=caf%C3%A9caf%C3%A9") == WIFI_FORM_PASS_BAD_CHAR && cleared());
+    CHECK(form("ssid=n&password=with+spaces") == WIFI_FORM_OK && !strcmp(pass, "with spaces"));
+
+    /* Open networks need the checkbox; a password with it ticked is a mistake. */
+    CHECK(form("ssid=n&password=") == WIFI_FORM_PASS_MISSING && cleared());
+    CHECK(form("ssid=n") == WIFI_FORM_PASS_MISSING && cleared());
+    CHECK(form("ssid=n&password=&open=1") == WIFI_FORM_OK && !strcmp(ssid, "n") && pass[0] == 0);
+    CHECK(form("ssid=n&open=on") == WIFI_FORM_OK && pass[0] == 0);
+    CHECK(form("ssid=n&password=12345678&open=1") == WIFI_FORM_PASS_WITH_OPEN && cleared());
+    CHECK(form("ssid=n&password=12345678&open=") == WIFI_FORM_OK);   /* empty value = not ticked */
+
+    /* Bad escapes anywhere reject the whole form. */
+    CHECK(form("ssid=a%G1&password=12345678") == WIFI_FORM_BAD_ENCODING && cleared());
+    CHECK(form("ssid=a&password=12345678%4") == WIFI_FORM_BAD_ENCODING && cleared());
+    CHECK(form("ssid=a&password=12345678%") == WIFI_FORM_BAD_ENCODING && cleared());
+    CHECK(form("ssid=a&open=%zz") == WIFI_FORM_BAD_ENCODING && cleared());
+
+    /* Not NUL-terminated input: only len bytes are read. */
+    const char raw[] = "ssid=abc&password=12345678JUNK";
+    CHECK(wifi_form_parse(raw, strlen(raw) - 4, ssid, pass) == WIFI_FORM_OK && !strcmp(pass, "12345678"));
+
+    /* Every error has a message. */
+    for (int e = WIFI_FORM_OK; e <= WIFI_FORM_PASS_BAD_CHAR; e++) CHECK(strlen(wifi_form_err_text((wifi_form_err_t)e)) > 3);
+}
+
+/* ------------------------------------------------------ soft-AP predicate */
+
+static void test_softap(void)
+{
+    const uint8_t ap[4] = { 192, 168, 4, 1 }, mask[4] = { 255, 255, 255, 0 }, nomask[4] = { 0 };
+    const uint8_t phone[4] = { 192, 168, 4, 2 }, lan_ip[4] = { 192, 168, 1, 50 }, lan_peer[4] = { 192, 168, 1, 20 };
+
+    CHECK(net_request_from_softap(ap, phone, ap, mask));
+    /* A LAN client talks to the station address: refused. */
+    CHECK(!net_request_from_softap(lan_ip, lan_peer, ap, mask));
+    /* A LAN host that routes 192.168.4.1 via the bridge: right destination, wrong peer subnet. */
+    CHECK(!net_request_from_softap(ap, lan_peer, ap, mask));
+    /* Soft-AP client sending to the station address (allowed by lwIP's weak host model): refused. */
+    CHECK(!net_request_from_softap(lan_ip, phone, ap, mask));
+    /* Odd peers: the AP itself, network, broadcast. */
+    CHECK(!net_request_from_softap(ap, ap, ap, mask));
+    CHECK(!net_request_from_softap(ap, (const uint8_t[4]){ 192, 168, 4, 0 }, ap, mask));
+    CHECK(!net_request_from_softap(ap, (const uint8_t[4]){ 192, 168, 4, 255 }, ap, mask));
+    /* Unknown netmask: refuse rather than accept everything. */
+    CHECK(!net_request_from_softap(ap, phone, ap, nomask));
+
+    /* Addresses as the socket API returns them. */
+    uint8_t out[4];
+    const uint8_t v4[4] = { 192, 168, 4, 1 };
+    const uint8_t mapped[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 192, 168, 4, 1 };
+    const uint8_t linklocal[16] = { 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 192, 168, 4, 1 };
+    const uint8_t compat[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 192, 168, 4, 1 };
+    CHECK(net_ipv4_from_addr(v4, 4, out) && !memcmp(out, v4, 4));
+    CHECK(net_ipv4_from_addr(mapped, 16, out) && !memcmp(out, v4, 4));
+    CHECK(!net_ipv4_from_addr(linklocal, 16, out));   /* real IPv6 never counts as the soft-AP */
+    CHECK(!net_ipv4_from_addr(compat, 16, out));
+    CHECK(!net_ipv4_from_addr(mapped, 8, out));
+}
+
+/* -------------------------------------------------------------- API lines */
+
+static bridge_state_t st;
+static char line[BLEJ_LINE_MAX + 1];
+
+typedef struct {
+    char text[64 * 1024];
+    size_t len;
+    int writes;
+} sink_t;
+
+static void sink(void *ctx, const char *data, size_t len)
+{
+    sink_t *s = ctx;
+    if (s->len + len < sizeof(s->text)) {
+        memcpy(s->text + s->len, data, len);
+        s->len += len;
+        s->text[s->len] = 0;
+    }
+    s->writes++;
+}
+
+/* Splits the output into lines, checks each is valid, and writes their "t" values (comma-separated) to types. */
+static bool lines_ok(const sink_t *s, char *types, size_t cap)
+{
+    types[0] = 0;
+    size_t off = 0;
+    int n = 0;
+    while (off < s->len) {
+        const char *nl = memchr(s->text + off, '\n', s->len - off);
+        if (!nl) return false;
+        size_t len = (size_t)(nl - (s->text + off)) + 1;
+        char one[BLEJ_LINE_MAX + 1];
+        if (len > BLEJ_LINE_MAX) return false;
+        memcpy(one, s->text + off, len);
+        one[len] = 0;
+        if (!valid_line(one, len)) {
+            printf("bad line: %s", one);
+            return false;
+        }
+        const char *t = strstr(one, "\"t\":\"");
+        if (t != one + 1) return false;   /* "t" comes first */
+        t += 5;
+        size_t tl = strcspn(t, "\"");
+        if (strlen(types) + tl + 2 >= cap) return false;
+        if (n++) strcat(types, ",");
+        strncat(types, t, tl);
+        off += len;
+    }
+    return n == s->writes;
+}
+
+static void add_module(uint16_t id)
+{
+    cobra_module_entry_t *e = &st.modules.e[st.modules.n++];
+    memset(e, 0, sizeof(*e));
+    e->rec.id = id;
+    e->rec.type = COBRA_MOD_18M;
+    e->heard_ms = 1000;
+}
+
+static void test_status_lines(void)
+{
+    static sink_t out;
+    char types[512];
+
+    memset(&st, 0, sizeof(st));
+    memset(&out, 0, sizeof(out));
+    api_status_lines(&st, 5000, "cobra_bridge", "d8d8ed6-dirty+20261204.153012", line, sizeof(line), sink, &out);
+    CHECK(lines_ok(&out, types, sizeof(types)));
+    CHECK(!strcmp(types, "hello,net,bridge,remote,modules_end"));
+    CHECK(strstr(out.text, "\"fw_ver\":\"d8d8ed6-dirty+20261204.153012\"") != NULL);
+    CHECK(strstr(out.text, "\"sta\":\"not_configured\",\"ssid\":null,\"ip\":null") != NULL);
+
+    add_module(7);
+    add_module(9);
+    st.usb_dev_n = 2;
+    st.usb_devs[0].addr = 1;
+    st.usb_devs[0].dev_class = 9;
+    st.usb_devs[1].addr = 2;
+    st.usb_devs[1].vid = 0x2504;
+    st.usb_devs[1].pid = 0x0300;
+    st.net.sta = STA_CONNECTED;
+    snprintf(st.net.sta_ssid, sizeof(st.net.sta_ssid), "Home \"5G\"\\");
+    st.net.sta_ip[0] = 192, st.net.sta_ip[1] = 168, st.net.sta_ip[2] = 1, st.net.sta_ip[3] = 50;
+    st.net.rssi = -61;
+    snprintf(st.net.hostname, sizeof(st.net.hostname), "cobra-bridge");
+    snprintf(st.net.ap_ssid, sizeof(st.net.ap_ssid), "cobra-bridge-1A2B");
+    memset(&out, 0, sizeof(out));
+    api_status_lines(&st, 5000, "cobra_bridge", "v1", line, sizeof(line), sink, &out);
+    CHECK(lines_ok(&out, types, sizeof(types)));
+    CHECK(!strcmp(types, "hello,net,bridge,remote,module,module,modules_end,usbdev,usbdev"));
+    CHECK(strstr(out.text, "\"ssid\":\"Home \\\"5G\\\"\\\\\"") != NULL);
+    CHECK(strstr(out.text, "\"ip\":\"192.168.1.50\",\"rssi\":-61") != NULL);
+    CHECK(strstr(out.text, "\"hostname\":\"cobra-bridge\",\"mdns\":false,\"ap_ssid\":\"cobra-bridge-1A2B\"") != NULL);
+    CHECK(strstr(out.text, "\"ids\":[7,9]") != NULL);
+    /* No password field anywhere. */
+    CHECK(strstr(out.text, "pass") == NULL);
+
+    /* Retry state, connected but RSSI not read yet. */
+    st.net.sta = STA_RETRY_WAIT;
+    st.net.retries = 3;
+    st.net.last_reason = 201;
+    CHECK(valid_line(line, api_net_line(line, sizeof(line), &st.net)));
+    CHECK(strstr(line, "\"sta\":\"retry_wait\",\"ssid\":\"Home") && strstr(line, "\"ip\":null,\"rssi\":null,\"retries\":3,\"reason\":201"));
+    st.net.sta = STA_CONNECTED;
+    st.net.rssi = 0;
+    CHECK(valid_line(line, api_net_line(line, sizeof(line), &st.net)) && strstr(line, "\"rssi\":null"));
+    CHECK(api_net_line(line, 20, &st.net) == 0 && line[0] == 0);   /* does not fit: nothing */
+}
+
+static void test_frames_lines(void)
+{
+    static sink_t out;
+    char types[4096];
+
+    memset(&st, 0, sizeof(st));
+    memset(&out, 0, sizeof(out));
+    api_frames_lines(&st, line, sizeof(line), sink, &out);
+    CHECK(lines_ok(&out, types, sizeof(types)) && !strcmp(types, "frames_end"));
+    CHECK(strstr(out.text, "\"n\":0") != NULL);
+
+    /* 60 frames into the 50-entry ring: the last 50, oldest first. */
+    for (uint32_t i = 0; i < 60; i++) {
+        frame_log_t *f = &st.frames[st.frame_head];
+        f->t_ms = 1000 + i;
+        f->len = 3;
+        f->bytes[0] = (uint8_t)i;
+        st.frame_head = (st.frame_head + 1) % LOG_FRAMES;
+        if (st.frame_count < LOG_FRAMES) st.frame_count++;
+    }
+    memset(&out, 0, sizeof(out));
+    api_frames_lines(&st, line, sizeof(line), sink, &out);
+    CHECK(lines_ok(&out, types, sizeof(types)));
+    CHECK(out.writes == 51);
+    const char *first = strstr(out.text, "\"t_ms\":");
+    CHECK(first && !strncmp(first, "\"t_ms\":1010,", 12));
+    CHECK(strstr(out.text, "\"t_ms\":1059,") != NULL && strstr(out.text, "\"t_ms\":1009,") == NULL);
+    CHECK(strstr(out.text, "{\"t\":\"frames_end\",\"n\":50}\n") != NULL);
+}
+
+static void test_version_json(void)
+{
+    char out[512];
+    api_version_t v = {
+        .project = "cobra_bridge",
+        .version = "d8d8ed6-dirty+20261204.153012",
+        .build_time = "2026-12-04T15:30:12Z",
+        .idf = "v5.5",
+        .partition = "ota_1",
+        .state = "pending_verify",
+        .pending_verify = true,
+        .rolled_back_from = NULL,
+        .key_fingerprint = "450b110195a28cc8",
+        .uptime_ms = 12345,
+    };
+    size_t n = api_version_json(out, sizeof(out), &v);
+    CHECK(n > 0 && valid_line(out, n));
+    CHECK(strstr(out, "\"version\":\"d8d8ed6-dirty+20261204.153012\"") != NULL);
+    CHECK(strstr(out, "\"partition\":\"ota_1\",\"state\":\"pending_verify\",\"pending_verify\":true,\"verified\":false") != NULL);
+    CHECK(strstr(out, "\"rolled_back_from\":null") != NULL);
+    CHECK(strstr(out, "\"up_ms\":12345}") != NULL);
+
+    v.pending_verify = false;
+    v.state = "valid";
+    v.rolled_back_from = "ota_0";
+    v.project = "we\"ird\\";
+    n = api_version_json(out, sizeof(out), &v);
+    CHECK(n > 0 && valid_line(out, n));
+    CHECK(strstr(out, "\"verified\":true,\"rolled_back_from\":\"ota_0\"") != NULL);
+    CHECK(strstr(out, "\"project\":\"we\\\"ird\\\\\"") != NULL);
+    v.rolled_back_from = "";
+    n = api_version_json(out, sizeof(out), &v);
+    CHECK(strstr(out, "\"rolled_back_from\":null") != NULL);
+    CHECK(api_version_json(out, 40, &v) == 0 && out[0] == 0);
+
+    n = api_result_json(out, sizeof(out), false, "signature does not match", "fingerprint \"x\"");
+    CHECK(n > 0 && valid_line(out, n) && !strncmp(out, "{\"ok\":false,\"error\":\"signature does not match\"", 46));
+    n = api_result_json(out, sizeof(out), true, "accepted", NULL);
+    CHECK(n > 0 && valid_line(out, n) && !strcmp(out, "{\"ok\":true,\"result\":\"accepted\"}\n"));
+}
+
+static void test_sig_hex(void)
+{
+    char hex[OTA_SIG_HEX_LEN + 2];
+    uint8_t sig[64];
+    for (int i = 0; i < 64; i++) snprintf(hex + 2 * i, 3, "%02x", i * 3);
+    CHECK(ota_sig_from_hex(hex, OTA_SIG_HEX_LEN, sig) && sig[0] == 0 && sig[1] == 3 && sig[63] == 189);
+    hex[0] = 'A';
+    hex[1] = 'b';
+    CHECK(ota_sig_from_hex(hex, OTA_SIG_HEX_LEN, sig) && sig[0] == 0xAB);
+    CHECK(!ota_sig_from_hex(hex, OTA_SIG_HEX_LEN - 1, sig));
+    CHECK(!ota_sig_from_hex(hex, OTA_SIG_HEX_LEN + 1, sig));
+    CHECK(!ota_sig_from_hex(NULL, OTA_SIG_HEX_LEN, sig));
+    hex[100] = 'g';
+    CHECK(!ota_sig_from_hex(hex, OTA_SIG_HEX_LEN, sig));
+    hex[100] = ' ';
+    CHECK(!ota_sig_from_hex(hex, OTA_SIG_HEX_LEN, sig));
+}
+
+int main(void)
+{
+    test_form();
+    test_softap();
+    test_status_lines();
+    test_frames_lines();
+    test_version_json();
+    test_sig_hex();
+    printf("test_net_api: %d passed, %d failed\n", passes, fails);
+    return fails ? 1 : 0;
+}

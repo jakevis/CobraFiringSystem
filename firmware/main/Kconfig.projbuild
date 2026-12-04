@@ -9,6 +9,14 @@ config BRIDGE_AP_PASSWORD
         characters. Set it with `pio run -t menuconfig`; the result is stored
         in the git-ignored sdkconfig.<env> file, not in the repository.
 
+config BRIDGE_HOSTNAME
+    string "Hostname on the home network (DHCP and mDNS)"
+    default "cobra-bridge"
+    help
+        The bridge answers as <hostname>.local on the home network once it
+        has joined one (WiFi settings on the status page). Letters, digits
+        and '-' only. Two bridges on one network need different names.
+
 config BRIDGE_REFRESH_WAIT_MS
     int "Wait between module refresh (0x63) and the module walk, ms"
     range 0 60000

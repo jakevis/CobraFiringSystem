@@ -171,9 +171,43 @@ int main(int argc, char **argv)
         st.open_err_t_ms = 1400000;
     }
 
+    /* Bluetooth: one client connected (made-up counters). */
+    st.ble.up = true;
+    snprintf(st.ble.name, sizeof(st.ble.name), "cobra-bridge-1A2B");
+    st.ble.connected = true;
+    st.ble.subscribed = true;
+    st.ble.mtu = 185;
+    st.ble.connections = 2;
+    st.ble.lines_sent = 412;
+    st.ble.cmds_received = 3;
+
+    /* WiFi: joined a home network (made-up SSID, address and RSSI); firmware after an OTA update. */
+    snprintf(st.net.ap_ssid, sizeof(st.net.ap_ssid), "cobra-bridge-1A2B");
+    snprintf(st.net.hostname, sizeof(st.net.hostname), "cobra-bridge");
+    st.net.mdns_up = true;
+    st.net.sta = STA_CONNECTED;
+    snprintf(st.net.sta_ssid, sizeof(st.net.sta_ssid), "Home <WiFi> \"5G\"");
+    st.net.sta_pass_set = true;
+    st.net.sta_ip[0] = 192, st.net.sta_ip[1] = 168, st.net.sta_ip[2] = 1, st.net.sta_ip[3] = 50;
+    st.net.rssi = -61;
+    snprintf(st.fw.version, sizeof(st.fw.version), "d8d8ed6-dirty+20261204.153012");
+    snprintf(st.fw.partition, sizeof(st.fw.partition), "ota_1");
+    snprintf(st.fw.last_result, sizeof(st.fw.last_result), "accepted into ota_1, rebooting");
+
     FILE *f = fopen(argc > 1 ? argv[1] : "page.html", "w");
     if (!f) return 1;
     page_render(&st, 1530900, write_file, f);
+    fclose(f);
+
+    /* The WiFi settings page: as seen over the soft-AP (forms) and over the LAN (no forms). */
+    f = fopen(argc > 2 ? argv[2] : "wifi.html", "w");
+    if (!f) return 1;
+    page_render_wifi(&st.net, true, "Saved. Connecting; this page does not refresh, reload it to see the state.", true,
+                     write_file, f);
+    fclose(f);
+    f = fopen(argc > 3 ? argv[3] : "wifi_lan.html", "w");
+    if (!f) return 1;
+    page_render_wifi(&st.net, false, NULL, false, write_file, f);
     fclose(f);
     return 0;
 }

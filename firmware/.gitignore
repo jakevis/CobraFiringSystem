@@ -7,3 +7,7 @@ sdkconfig.*
 sdkconfig.old
 # host unit test build
 test/build/
+# OTA signing key: never in git (see README, "Over-the-air updates")
+keys/
+# written by scripts/ota_build.py on every build
+main/generated/

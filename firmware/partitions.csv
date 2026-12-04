@@ -1,4 +1,10 @@
-# Name,   Type, SubType, Offset,  Size
-nvs,      data, nvs,     0x9000,  0x6000
-phy_init, data, phy,     0xf000,  0x1000
-factory,  app,  factory, 0x10000, 0x1F0000
+# 4 MB flash, two OTA slots (see README, "Over-the-air updates").
+# App slots must start on a 64 KB boundary, so two equal slots of 0x1F0000
+# (1984 KB) fill 0x10000-0x3F0000 and NVS takes the last 64 KB.
+# 0x9000-0xD000 (16 KB) is left unused (NVS lived there before OTA).
+# Name,   Type, SubType, Offset,   Size
+otadata,  data, ota,     0xd000,   0x2000
+phy_init, data, phy,     0xf000,   0x1000
+ota_0,    app,  ota_0,   0x10000,  0x1F0000
+ota_1,    app,  ota_1,   0x200000, 0x1F0000
+nvs,      data, nvs,     0x3F0000, 0x10000

@@ -1,16 +1,36 @@
 #!/usr/bin/env python3
-"""Read-only scripted conversation with an 18R2 remote over USB serial. Standard library only.
+"""Scripted conversation with an 18R2 remote over USB serial: read-only unless --set. Standard library only.
 
-The only messages this tool can transmit are the read-only queries/acks in ALLOWED
-below (see docs/protocol/overview.md and host-to-remote.md section 3): the six session
-messages plus the five script read-back requests 0x48, 0x49, 0x50, 0x51, 0x79 (payload
-lengths for firmware 6.1.x). transmit() is the one function that writes to the port and
-it refuses any other opcode or payload length before writing. Nothing that sets, arms,
-fires, clears or uploads can be sent.
+By default the only messages this tool can transmit are the read-only queries/acks in
+ALLOWED below (see docs/protocol/overview.md and host-to-remote.md section 3): the six
+session messages plus the five script read-back requests 0x48, 0x49, 0x50, 0x51, 0x79
+(payload lengths for firmware 6.1.x). transmit() is the one function that writes to the
+port and it refuses any other opcode or payload length before writing.
+
+The one exception is the SETTINGS table: four configuration messages (host-to-remote.md
+section 4) that the owner has chosen to bench-test. They can only be sent in a run
+started with --set, only the one message named there, only with every field in range
+(checked before anything is written), only after the operator types `yes` (or --yes),
+and only once (never retried; "flash off" is sent three times 500 ms apart, as the app
+does). Nothing that arms, fires, clears, uploads or reboots can be sent, ever.
 
 Usage:
     tools/probe.py [--port /dev/cu.usbmodem1101] [--step] [--listen-only] [--scripts]
+    tools/probe.py [--port ...] [--step] [--yes] --set NAME ARGS...
     tools/probe.py --selftest        (pty-simulated remote, no device touched)
+
+--set NAME ARGS (one per run; payload layouts for firmware 6.1.9):
+    flash MODULE on|off                    0x81 blink a module's cue LEDs (identify)
+    remote-channel N                       0x23 set the remote's radio channel, N 0-199
+    module-channel MODULE CHANNEL BANK     0x80 move a module, CHANNEL 0-199, BANK A-E or 0-4
+    module-mode MODULE ematch|clip VOLTS   0x27 output type and voltage, VOLTS 9/12/14.8/18/24
+MODULE is the module id as the probe shows it ("id 1"; decimal, or 0x-prefixed hex).
+For a bank of a multi-bank module (36M etc.) the docs say the parent's address is used,
+so the parent id from the module record is sent instead; the probe prints which address.
+A --set run: read-only session with a refresh (the "before" state) -> print the exact
+frame and its expected effect -> ask for `yes` -> send once -> listen 5 s, logging
+everything -> status, refresh, wait 6 s, module walk -> before/after diff of the remote
+channel and every module record (raw bytes that changed, plus decoded fields).
 
 Session: listen 2 s; 0x61 device info; 0x31 ack of the 0x30 notice; 0x66 device
 status with a 0x60 pingback after each 0x41; module walk with 0x6C from 0xFFFF;
@@ -60,10 +80,25 @@ ALLOWED = types.MappingProxyType({
     0x51: 3,   # request DMX next event: script, event index BE16 (fw >= 610 form) -> 0x76
     0x79: 3,   # request alternate event: script, event index BE16, 0xFFFF = first -> 0x79
 })
+
+# Settings messages: sendable only in a --set run (see transmit()). opcode -> payload
+# fields (name, width in bytes, allowed values, text for errors), big-endian, in order.
+# Lengths for firmware 6.1.9 (host-to-remote.md section 4). Nothing else is ever enabled.
+MODULE_ADDR = ("module address", 2, range(0, 0xFFFE), "0-0xFFFD")
+SETTINGS = types.MappingProxyType({
+    0x81: (MODULE_ADDR, ("enabled", 1, range(0, 2), "0 or 1")),                    # flash cues
+    0x23: (("channel", 2, range(0, 200), "0-199"),),                               # remote channel
+    0x80: (MODULE_ADDR, ("channel", 2, range(0, 200), "0-199"),                    # module channel
+           ("bank", 1, range(0, 5), "0-4 (A-E)")),
+    0x27: (MODULE_ADDR, ("mode", 1, (0, 1, 2, 3, 4, 8, 9, 10, 11, 12),             # module mode
+                         "voltage code 0-4, +8 for e-match")),
+})
 TX_NAMES = {0x31: "ack status change", 0x60: "status pingback", 0x61: "request device info",
             0x63: "request module refresh", 0x66: "request device status", 0x6C: "request module data",
             0x48: "request next script", 0x49: "request next event", 0x50: "request group name",
-            0x51: "request next DMX event", 0x79: "request alternate event"}
+            0x51: "request next DMX event", 0x79: "request alternate event",
+            0x81: "SET module flash cues", 0x23: "SET remote channel", 0x80: "SET module channel",
+            0x27: "SET module mode"}
 RX_NAMES = {0x30: "status-change notice", 0x41: "device status", 0x42: "fired cues",
             0x43: "script cues", 0x44: "script data", 0x45: "module data", 0x46: "script ping",
             0x47: "clear modules", 0x50: "group name", 0x61: "device info", 0x65: "event data",
@@ -109,14 +144,34 @@ def checksum(data):
     return sum(data) & 0xFF
 
 
-def transmit(fd, op, payload=b""):
-    """The only function in this file that writes to the port. Checks first, then writes."""
+def check_settings(op, payload):
+    """Raise NotAllowed unless payload is a well-formed, in-range SETTINGS message."""
+    spec = SETTINGS[op]
+    want = sum(w for _, w, _, _ in spec)
+    if len(payload) != want:
+        raise NotAllowed(f"opcode 0x{op:02X} takes {want} payload bytes, got {len(payload)}")
+    i = 0
+    for name, w, ok, text in spec:
+        v = int.from_bytes(payload[i:i + w], "big")
+        i += w
+        if v not in ok:
+            raise NotAllowed(f"0x{op:02X} {name} {v} is out of range (allowed {text})")
+
+
+def transmit(fd, op, payload=b"", settings=frozenset()):
+    """The only function in this file that writes to the port. Checks first, then writes.
+    `settings` is the set of SETTINGS opcodes this run was started for (--set); empty
+    in a normal run, so a normal run can only send ALLOWED messages."""
     payload = bytes(payload)
-    if op not in ALLOWED:
+    if op in SETTINGS:
+        if op not in settings:
+            raise NotAllowed(f"opcode 0x{op:02X} is a settings message; it needs --set for that message")
+        check_settings(op, payload)
+    elif op not in ALLOWED:
         raise NotAllowed(f"opcode 0x{op:02X} is not on the read-only allowlist")
-    if len(payload) != ALLOWED[op]:
+    elif len(payload) != ALLOWED[op]:
         raise NotAllowed(f"opcode 0x{op:02X} takes {ALLOWED[op]} payload bytes, got {len(payload)}")
-    if op == 0x31 and any(b > 1 for b in payload):
+    elif op == 0x31 and any(b > 1 for b in payload):
         raise NotAllowed("0x31 flags must each be 0 or 1")
     msg = bytes([op]) + payload
     frame = msg + bytes([checksum(msg)])
@@ -564,6 +619,162 @@ def decode(frame):
         return f"(decode failed: {type(e).__name__}; raw only)"
 
 
+# ---------------------------------------------------------------- --set settings
+
+VOLTS = {"9": 0, "12": 1, "14.8": 2, "18": 3, "24": 4}
+SET_USAGE = {"flash": "MODULE on|off", "remote-channel": "N",
+             "module-channel": "MODULE CHANNEL BANK", "module-mode": "MODULE ematch|clip VOLTS"}
+FLASH_OFF_SENDS, FLASH_OFF_GAP = 3, 0.5     # the app sends "stop" three times, 500 ms apart
+SET_TIMING = {"first": 2.0, "last": 2.0, "refresh": 6.0, "listen": 5.0}
+
+
+def mode_text(mode):
+    return igniter(mode) + ("" if mode in (0, 1, 2, 3, 4, 8, 9, 10, 11, 12) else " (?)")
+
+
+def parse_setting(words):
+    """--set NAME ARGS -> a description of the one message to send. Raises ValueError for
+    anything malformed or out of range (before any port is opened)."""
+    names = ", ".join(f"{k} {v}" for k, v in SET_USAGE.items())
+    if not words or words[0] not in SET_USAGE:
+        raise ValueError(f"--set needs one of: {names}")
+    name, args = words[0], list(words[1:])
+    if len(args) != len(SET_USAGE[name].split()):
+        raise ValueError(f"usage: --set {name} {SET_USAGE[name]}")
+
+    def number(text, what, base=10):
+        try:
+            v = int(text, 16 if base == 16 and text.lower().startswith("0x") else 10)
+        except ValueError:
+            raise ValueError(f"{what} {text!r} is not a number")
+        if not 0 <= v <= 0xFFFF:
+            raise ValueError(f"{what} {text} is out of range")
+        return v
+
+    s = types.SimpleNamespace(name=name, words=[name] + args, module=None, sends=1, rest=b"")
+    if name != "remote-channel":
+        s.module = number(args[0], "MODULE", 16)
+        if not 0 <= s.module <= 0xFFFD:
+            raise ValueError(f"MODULE {args[0]} is out of range (0-0xFFFD)")
+    if name == "flash":
+        if args[1] not in ("on", "off"):
+            raise ValueError("flash takes on or off")
+        on = args[1] == "on"
+        s.op, s.rest, s.sends = 0x81, bytes([on]), 1 if on else FLASH_OFF_SENDS
+        s.label = f"flash cues {'ON' if on else 'OFF'} on module {s.module}"
+        s.expect = lambda a: (f"module address {a}'s cue LEDs start blinking (identify); no record "
+                              "change is documented" if on else
+                              f"module address {a}'s cue LEDs stop blinking; sent {FLASH_OFF_SENDS} times "
+                              f"{int(FLASH_OFF_GAP * 1000)} ms apart, as the app sends stop")
+    elif name == "remote-channel":
+        ch = number(args[0], "N")
+        s.op, s.rest = 0x23, ch.to_bytes(2, "big")
+        s.label = f"set the remote's channel to {ch}"
+        s.expect = lambda a: (f"the remote changes its radio channel to {ch} and raises 0x30 with the "
+                              f"device flag; 0x41 bytes 4-5 then read {ch}")
+    elif name == "module-channel":
+        ch = number(args[1], "CHANNEL")
+        b = args[2].upper()
+        bank = "ABCDE".index(b) if len(b) == 1 and b in "ABCDE" else number(args[2], "BANK")
+        s.op = 0x80
+        s.rest = ch.to_bytes(2, "big") + bytes([min(bank, 255)])
+        s.bank = bank
+        s.label = f"move module {s.module} bank {'ABCDE'[bank] if 0 <= bank < 5 else bank} to channel {ch}"
+        s.expect = lambda a: (f"module address {a} bank {'ABCDE'[bank] if 0 <= bank < 5 else bank} moves "
+                              f"to channel {ch}: record bytes 10-11 of that bank should read {ch}. "
+                              "This changes what later firing commands reach")
+    else:
+        kind = args[1].lower()
+        if kind not in ("ematch", "clip"):
+            raise ValueError("module-mode takes ematch or clip")
+        if args[2] not in VOLTS:
+            raise ValueError(f"VOLTS {args[2]!r} must be one of {', '.join(VOLTS)}")
+        mode = VOLTS[args[2]] + (8 if kind == "ematch" else 0)
+        s.op, s.rest = 0x27, bytes([mode])
+        s.label = f"set module {s.module} to {mode_text(mode)} (mode byte {mode})"
+        s.expect = lambda a: (f"module address {a} (all its banks) switches to {mode_text(mode)}: record "
+                              f"byte 13 should read 0x{mode:02X}")
+    s.payload = lambda addr: (b"" if s.module is None else addr.to_bytes(2, "big")) + s.rest
+    try:
+        check_settings(s.op, s.payload(s.module or 0))
+    except NotAllowed as e:
+        raise ValueError(str(e))
+    return s
+
+
+def module_fields(frame):
+    """Decoded fields of a 0x45 module record, as an ordered dict of text (for diffs)."""
+    f = Fields(frame)
+    out = {}
+    mid = f.be(4, 2)
+    if mid is None or not f.has(6, 3):
+        return out
+    mtype = module_type(f.u8(6), f.u8(7), f.u8(8))
+    parent = f.be(15, 2)
+    bank = ""
+    if mtype in ("36M", "54M", "72M", "90M") and parent is not None and 0 <= mid - parent < 5:
+        bank = f" bank {'ABCDE'[mid - parent]}"
+    out["type"] = mtype + bank
+    if f.has(9):
+        out["key"] = "ARM?" if f.u8(9) & 0x80 else "TEST"
+        out["signal"] = str(f.u8(9) & 0x7F)
+    if f.has(10, 2):
+        out["channel"] = str(f.be(10, 2) & ~0x0800)
+        out["armed"] = "yes" if f.be(10, 2) & 0x0800 else "no"
+    if f.has(12):
+        out["batteries"] = f"{f.u8(12) & 0x0F}/{f.u8(12) >> 4}"
+    if f.has(13):
+        out["output"] = f"{igniter(f.u8(13))} (0x{f.u8(13):02X})"
+    out["parent"] = "?" if parent is None else str(parent)
+    out["cues"] = cue_string(f.u8(6), f.u8(7), f.u8(8))
+    return out
+
+
+def raw_changes(a, b):
+    """Byte-level differences between two frames, checksum byte excluded."""
+    if len(a) != len(b):
+        return [f"length {len(a)} -> {len(b)}"]
+    return [f"byte {i}: {a[i]:02x} -> {b[i]:02x}" for i in range(len(a) - 1) if a[i] != b[i]]
+
+
+def diff_snapshots(before, after):
+    """Lines describing what changed between two snapshots {"status": 0x41 frame or None,
+    "modules": {id: 0x45 frame}}."""
+    out = []
+    sb, sa = before["status"], after["status"]
+    cb = Fields(sb).be(4, 2) if sb else None
+    ca = Fields(sa).be(4, 2) if sa else None
+    if cb is None or ca is None:
+        out.append(f"remote channel: before {'not read' if cb is None else cb}, "
+                   f"after {'not read' if ca is None else ca}")
+    elif cb != ca:
+        out.append(f"remote channel: {cb} -> {ca}  CHANGED")
+    else:
+        out.append(f"remote channel: {cb} (unchanged)")
+    if sb and sa and raw_changes(sb, sa):
+        out.append("remote status 0x41 raw: " + "; ".join(raw_changes(sb, sa)))
+    mb, ma = before["modules"], after["modules"]
+    for mid in sorted(set(mb) | set(ma)):
+        if mid not in ma:
+            out.append(f"module {mid}: heard before, NOT heard after (not reported since the refresh?)")
+            continue
+        if mid not in mb:
+            out.append(f"module {mid}: not heard before, heard after: {decode(ma[mid])}")
+            continue
+        raw = raw_changes(mb[mid], ma[mid])
+        if not raw:
+            out.append(f"module {mid}: no change")
+            continue
+        fb, fa = module_fields(mb[mid]), module_fields(ma[mid])
+        dec = [f"{k}: {fb.get(k)} -> {fa.get(k)}" for k in dict.fromkeys(list(fb) + list(fa))
+               if fb.get(k) != fa.get(k)]
+        out.append(f"module {mid}: CHANGED; raw " + "; ".join(raw)
+                   + ("; decoded " + "; ".join(dec) if dec else ""))
+    if not mb and not ma:
+        out.append("modules: none heard before or after")
+    return out
+
+
 def configure(fd):
     attrs = termios.tcgetattr(fd)
     attrs[0] = 0                                        # iflag: no translation, no XON/XOFF
@@ -575,8 +786,11 @@ def configure(fd):
 
 
 class Probe:
-    def __init__(self, fd, log, raw=None, step=False, listen_only=False, quiet=False):
+    def __init__(self, fd, log, raw=None, step=False, listen_only=False, quiet=False, settings=frozenset()):
         self.fd, self.log, self.raw = fd, log, raw
+        self.settings = frozenset(settings)             # SETTINGS opcodes this run was started for (--set)
+        self.set_budget = 0                             # settings sends left; set only after confirmation
+        self.walked = {}                                # module id -> 0x45 record from the last walk
         self.step, self.listen_only, self.quiet = step, listen_only, quiet
         self.t0 = time.monotonic()
         self.reader = FrameReader()
@@ -684,6 +898,9 @@ class Probe:
     def send(self, op, payload=b""):
         if self.listen_only:
             raise NotAllowed("listen-only mode")
+        if op in SETTINGS:
+            if op not in self.settings or self.set_budget <= 0:
+                raise NotAllowed(f"0x{op:02X}: no confirmed settings send left (settings are never retried)")
         wait = GAP - (time.monotonic() - self.last_tx)
         if wait > 0:
             self.pump(wait)
@@ -694,7 +911,9 @@ class Probe:
                 input(f"           next: {preview} ({TX_NAMES.get(op, '?')}). Return to send, Ctrl-C to stop: ")
             except EOFError:
                 raise KeyboardInterrupt
-        frame = transmit(self.fd, op, payload)
+        if op in SETTINGS:
+            self.set_budget -= 1
+        frame = transmit(self.fd, op, payload, settings=self.settings)
         self.last_tx = time.monotonic()
         self.event("tx", hex=frame.hex())
         self.say(f"TX  {frame.hex(' ')}  ({describe(frame, False)})")
@@ -727,7 +946,7 @@ class Probe:
             self.note(f"no 0x{rtype:02X} reply to 0x{op:02X} (try {attempt + 1}/{tries})")
         return None
 
-    def session(self, first_listen=2.0, last_listen=5.0, refresh=False):
+    def session(self, first_listen=2.0, last_listen=5.0, refresh=False, refresh_wait=3.0):
         self.note(f"listening {first_listen:g} s")
         self.pump(first_listen)
         self.request(0x61, b"", 0x61, 3, 2.0)
@@ -741,8 +960,8 @@ class Probe:
         self.service()
         if refresh:
             self.send(0x63)
-            self.note("refresh requested; waiting 3 s")
-            self.pump(3.0)
+            self.note(f"refresh requested; waiting {refresh_wait:g} s")
+            self.pump(refresh_wait)
         self.walk_modules()
         self.auto = False
         self.note(f"listening {last_listen:g} s")
@@ -751,6 +970,7 @@ class Probe:
 
     def walk_modules(self):
         mid, seen = 0xFFFF, set()
+        self.walked = {}
         for _ in range(MAX_RECORDS):
             rec = self.request(0x6C, mid.to_bytes(2, "big"), 0x45, 2, 2.0)
             if rec is None:
@@ -763,8 +983,103 @@ class Probe:
             if nid in seen:
                 return self.note(f"module walk: id 0x{nid:04X} repeated, stopping")
             seen.add(nid)
+            if nid < 0xFFFE:
+                self.walked[nid] = rec
             mid = nid
         self.note(f"module walk: stopped at the {MAX_RECORDS}-record limit")
+
+    # ------------------------------------------------------------ --set
+    def snapshot(self, since=0):
+        status = [f for f in self.inbox[since:] if f[0] == 0x41]
+        return {"status": status[-1] if status else None, "modules": dict(self.walked)}
+
+    def resolve(self, s):
+        """The address to send for s.module: the parent's for a bank of a multi-bank module."""
+        m = s.module
+        rec = self.walked.get(m)
+        if rec is None:
+            self.note(f"module {m} was not in the module walk (not heard since the refresh?); "
+                      f"sending address {m} (0x{m:04X}) as given")
+            return m
+        f = Fields(rec)
+        parent, mtype = f.be(15, 2), module_type(f.u8(6), f.u8(7), f.u8(8))
+        if parent is not None and parent != m and 0 <= m - parent < 5:
+            self.note(f"module {m} is {mtype} bank {'ABCDE'[m - parent]} of parent {parent}; the docs say a "
+                      f"sub-unit is addressed by its parent, so sending PARENT address {parent} "
+                      f"(0x{parent:04X}), not {m}")
+            if s.op == 0x80 and s.bank != m - parent:
+                self.note(f"note: BANK given is {'ABCDE'[s.bank]}, but module {m} is bank "
+                          f"{'ABCDE'[m - parent]}; sending bank {'ABCDE'[s.bank]} as given")
+            return parent
+        self.note(f"module {m} is {mtype}" + (f" (its own parent)" if parent == m else ", no parent field")
+                  + f"; sending address {m} (0x{m:04X})")
+        return m
+
+    def summarize(self, frames, what):
+        kinds, flags = {}, {}
+        for b in frames:
+            kinds[b[0]] = kinds.get(b[0], 0) + 1
+            if b[0] == 0x30 and len(b) >= 9:
+                k = b[4:8].hex(" ")
+                flags[k] = flags.get(k, 0) + 1
+        self.note(f"{what}: " + (", ".join(f"{n}x 0x{t:02X} {RX_NAMES.get(t, '?')}" for t, n in kinds.items())
+                                  or "nothing received"))
+        if flags:
+            self.note(f"{what}: heartbeat 0x30 bytes 4-7 (device, module, fired flags, byte 7): "
+                      + ", ".join(f"{k} x{n}" for k, n in flags.items()))
+
+    def run_setting(self, s, yes=False, ask=input, timing=SET_TIMING):
+        """The --set flow. Returns True if the message was sent."""
+        t = timing
+        self.note(f"--set {' '.join(s.words)}: read-only session with a refresh first (the 'before' state)")
+        self.session(first_listen=t["first"], last_listen=t["last"], refresh=True, refresh_wait=t["refresh"])
+        before = self.snapshot()
+        self.note("before: " + ("remote status not read" if before["status"] is None else
+                                f"remote {decode(before['status'])}") + f"; {len(before['modules'])} module(s)")
+        addr = None if s.module is None else self.resolve(s)
+        payload = s.payload(addr)
+        check_settings(s.op, payload)                    # out of range: refused before anything is written
+        msg = bytes([s.op]) + payload
+        frame = msg + bytes([checksum(msg)])
+        times = f"{s.sends} times, {int(FLASH_OFF_GAP * 1000)} ms apart" if s.sends > 1 else "once"
+        self.note(f"ABOUT TO SEND {frame.hex(' ')} ({TX_NAMES[s.op]}) {times}: {s.label}", frame=frame.hex())
+        self.note(f"expected: {s.expect(addr)}")
+        if yes:
+            self.note("--yes given: sending without asking")
+        else:
+            try:
+                answer = ask(f"Send {frame.hex(' ')} {times}? Type yes to send, anything else cancels: ")
+            except EOFError:
+                answer = ""
+            if answer.strip() != "yes":
+                self.note(f"not confirmed (answer {answer.strip()!r}); nothing sent")
+                return False
+            self.note("confirmed by the operator")
+        start = len(self.inbox)
+        self.set_budget = s.sends
+        try:
+            for k in range(s.sends):
+                if k:
+                    self.pump(FLASH_OFF_GAP)
+                self.send(s.op, payload)
+        finally:
+            self.set_budget = 0
+        self.note(f"sent; not retried. Listening {t['listen']:g} s")
+        self.pump(t["listen"])
+        self.summarize(self.inbox[start:], "heard after the send")
+        self.note("after: device info, status, refresh, module walk")
+        self.sent_auto = 0
+        since = len(self.inbox)
+        self.session(first_listen=0.0, last_listen=t["last"], refresh=True, refresh_wait=t["refresh"])
+        after = self.snapshot(since)
+        self.note("before/after diff:")
+        for line in diff_snapshots(before, after):
+            self.note("diff " + line, diff=True)
+        if s.op == 0x81 and s.rest == b"\x01":
+            self.note(f"REMINDER: the module is still blinking. Stop it with: tools/probe.py --set flash "
+                      f"{s.module} off   (the app sends stop {FLASH_OFF_SENDS} times, "
+                      f"{int(FLASH_OFF_GAP * 1000)} ms apart; flash off does the same)")
+        return True
 
     # ------------------------------------------------------------ script read-back
 
@@ -871,7 +1186,9 @@ class Probe:
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    epilog = __doc__[__doc__.index("--set NAME ARGS (one per run"):__doc__.index("\nSession:")]
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0], epilog=epilog,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", help="serial device (default: the only /dev/cu.usbmodem*)")
     ap.add_argument("--step", action="store_true", help="wait for Return before each transmission")
     ap.add_argument("--listen-only", action="store_true", help="open read-only, transmit nothing")
@@ -879,6 +1196,11 @@ def main():
                     help="after the session, read back the stored scripts (read requests only)")
     ap.add_argument("--refresh", action="store_true",
                     help="send the module refresh request (0x63) before walking the module list")
+    ap.add_argument("--set", nargs="+", action="append", metavar="NAME_OR_ARG",
+                    help="send ONE settings message after a read-only 'before' session, then diff: "
+                         + "; ".join(f"{k} {v}" for k, v in SET_USAGE.items())
+                         + ". MODULE is the id the probe shows; VOLTS 9, 12, 14.8, 18 or 24; BANK A-E or 0-4")
+    ap.add_argument("--yes", action="store_true", help="with --set: do not ask for confirmation")
     ap.add_argument("--selftest", action="store_true", help="test against a simulated remote (no device)")
     ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "..", "captures", "private"))
     args = ap.parse_args()
@@ -886,6 +1208,18 @@ def main():
         sys.exit(selftest())
     if args.scripts and args.listen_only:
         ap.error("--scripts transmits read requests; it cannot be combined with --listen-only")
+    setting = None
+    if args.yes and not args.set:
+        ap.error("--yes only applies to --set")
+    if args.set:
+        if len(args.set) > 1:
+            ap.error("only one --set per run")
+        if args.listen_only or args.scripts:
+            ap.error("--set cannot be combined with --listen-only or --scripts")
+        try:
+            setting = parse_setting(args.set[0])
+        except ValueError as e:
+            ap.error(f"--set: {e}")
 
     port = args.port
     if not port:
@@ -899,15 +1233,18 @@ def main():
     mode = os.O_RDONLY if args.listen_only else os.O_RDWR
     fd = os.open(port, mode | os.O_NOCTTY | os.O_NONBLOCK)
     with open(base + ".jsonl", "w") as log, open(base + ".bin", "wb") as raw:
-        probe = Probe(fd, log, raw, step=args.step, listen_only=args.listen_only)
+        probe = Probe(fd, log, raw, step=args.step, listen_only=args.listen_only,
+                      settings=frozenset([setting.op]) if setting else frozenset())
         try:
             configure(fd)
             probe.note("start", port=port, listen_only=args.listen_only, step=args.step,
-                       wall=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+                       set=setting.words if setting else None, wall=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
             if args.listen_only:
                 probe.note("listen-only: nothing will be sent. Ctrl-C to stop.")
                 while True:
                     probe.pump(3600)
+            elif setting:
+                probe.run_setting(setting, yes=args.yes)
             else:
                 probe.session(refresh=args.refresh)
                 if args.scripts:
@@ -919,6 +1256,8 @@ def main():
             probe.note("stopped by Ctrl-C")
         except PortGone as e:
             probe.note(f"port went away: {e}")
+        except NotAllowed as e:
+            probe.note(f"refused, nothing written for it: {e}")
         finally:
             probe.note("stop")
             os.close(fd)
@@ -981,15 +1320,68 @@ def sim_event(k):
                    + (1 << (cue - 1)).to_bytes(4, "big") + bytes([1]) + k.to_bytes(2, "big") + desc)
 
 
-def sim_remote(master, stop, got):
-    """Stands in for the 18R2 on the pty master: notices until acked, replies to queries."""
+def sim_state(multibank=False):
+    """Simulated remote state: channel and modules (id -> type bytes, signal, channel,
+    batteries, output byte, parent or None for the short 16-byte demo-style record)."""
+    if not multibank:
+        mods = {0x0025: dict(type=[0x3F, 0x3F, 0x3F], sig=0x5A, ch=1, batt=0x33, mode=0x08, parent=None),
+                0x0031: dict(type=[0x3F, 0x3F, 0x3F], sig=0x5A, ch=1, batt=0x33, mode=0x08, parent=None)}
+    else:                                           # like the real bench: a 36M (ids 16, 17) and an 18M (18)
+        mods = {0x10: dict(type=[0x80, 0x00, 0x00], sig=7, ch=0, batt=0x99, mode=0x0A, parent=0x10),
+                0x11: dict(type=[0x80, 0x00, 0x40], sig=7, ch=1, batt=0x99, mode=0x0A, parent=0x10),
+                0x12: dict(type=[0x00, 0x00, 0x40], sig=22, ch=2, batt=0x88, mode=0x0A, parent=0x12)}
+    return {"channel": 5, "modules": mods, "refreshed": False, "flash": {}, "applied": []}
+
+
+def sim_record(mid, m):
+    if mid >= 0xFFFE:
+        return REAL_START if mid == 0xFFFE else REAL_END
+    data = [mid >> 8, mid & 0xFF] + m["type"] + [m["sig"], m["ch"] >> 8, m["ch"] & 0xFF, m["batt"], m["mode"], 0]
+    if m["parent"] is not None:
+        data += [m["parent"] >> 8, m["parent"] & 0xFF, 0xA4]
+    return mkframe(0x45, data)
+
+
+def sim_apply(state, cmd):
+    """Apply a settings message to the simulated state. Returns a 0x30 notice to raise, or None."""
+    op, p = cmd[0], cmd[1:-1]
+    mods = state["modules"]
+    state["applied"].append(bytes(cmd))
+    owner = lambda mid: mods[mid]["parent"] if mods[mid]["parent"] is not None else mid
+    if op == 0x23:
+        state["channel"] = int.from_bytes(p, "big")
+        return mkframe(0x30, [1, 0, 0, 0x20])           # device flag
+    addr = int.from_bytes(p[:2], "big")
+    if op == 0x81:
+        state["flash"][addr] = p[2]
+    elif op == 0x80:
+        target = addr + p[4]
+        if target in mods and owner(target) == addr:
+            mods[target]["ch"] = int.from_bytes(p[2:4], "big")
+            return mkframe(0x30, [0, 1, 0, 0x20])       # module flag (assumed)
+    elif op == 0x27:
+        for mid in mods:
+            if owner(mid) == addr:
+                mods[mid]["mode"] = p[2]
+        return mkframe(0x30, [0, 1, 0, 0x20])
+    return None
+
+
+def sim_remote(master, stop, got, state=None):
+    """Stands in for the 18R2 on the pty master: notices until acked, replies to queries,
+    applies the four settings messages to `state`."""
     port = os.fdopen(master, "r+b", buffering=0, closefd=False)
+    state = sim_state() if state is None else state
     lengths = {op: n + 2 for op, n in ALLOWED.items()}
-    buf, acked, next_notice = b"", False, 0.0
-    walk = {0xFFFF: 0x0025, 0x0025: 0x0031, 0x0031: 0xFFFF}
+    lengths.update({op: sum(w for _, w, _, _ in spec) + 2 for op, spec in SETTINGS.items()})
+    buf, acked, next_notice, notice = b"", False, 0.0, CAPTURED
     while not stop.is_set():
+        order = sorted(state["modules"])
+        walk = dict(zip(order, order[1:] + [0xFFFF]))
+        walk[0xFFFE] = order[0]
+        walk[0xFFFF] = 0xFFFE if state["refreshed"] else order[0]
         if not acked and time.monotonic() >= next_notice:
-            port.write(CAPTURED)
+            port.write(notice)
             next_notice = time.monotonic() + 1.0
         if select.select([master], [], [], 0.05)[0]:
             buf += os.read(master, 256)
@@ -997,17 +1389,24 @@ def sim_remote(master, stop, got):
             n = lengths.get(buf[0], 1)
             cmd, buf = buf[:n], buf[n:]
             got.append(cmd)
-            if cmd[0] == 0x31:
+            if cmd[0] in SETTINGS:
+                raised = sim_apply(state, cmd)
+                if raised:
+                    notice, acked, next_notice = raised, False, 0.0
+            elif cmd[0] == 0x31:
                 acked = True
+            elif cmd[0] == 0x63:
+                state["refreshed"] = True
             elif cmd[0] == 0x61:
                 port.write(DEVINFO[:4])                  # reply split across two reads
                 time.sleep(0.05)
                 port.write(DEVINFO[4:])
             elif cmd[0] == 0x66:
-                port.write(STATUS)
+                ch = state["channel"]
+                port.write(mkframe(0x41, [ch >> 8, ch & 0xFF, 0x64, 1, 0, 0, 0, 0, 0]))   # = STATUS at ch 5
             elif cmd[0] == 0x6C:
                 nid = walk.get(int.from_bytes(cmd[1:3], "big"), 0xFFFF)
-                rec = mkframe(0x45, [nid >> 8, nid & 0xFF, 0x3F, 0x3F, 0x3F, 0x5A, 0, 1, 0x33, 0x08, 0])
+                rec = sim_record(nid, state["modules"].get(nid))
                 port.write((b"\x13\x37" if nid == 0x0031 else b"") + rec)   # garbage before one
             elif cmd[0] == 0x48:
                 if cmd[1] == 0xFF:
@@ -1160,6 +1559,71 @@ def selftest():
         transmit(slave, op, payload)
         check(f"transmit 0x{op:02X} {payload.hex()} -> {want}", os.read(master, 64).hex() == want)
 
+    # ---- settings (--set) at the transmit() level
+    quiet_port = lambda: not select.select([master], [], [], 0.3)[0]
+    examples = [(0x81, "001201", "8100120194"), (0x23, "0005", "23000528"),
+                (0x80, "0012000500", "80001200050097"), (0x27, "001209", "2700120942")]
+    check("settings table is exactly 0x81, 0x23, 0x80, 0x27, disjoint from the read-only allowlist",
+          set(SETTINGS) == {0x81, 0x23, 0x80, 0x27} and not set(SETTINGS) & set(ALLOWED))
+    check("settings refused without --set (no settings opcodes given), nothing written",
+          all(raises(NotAllowed, transmit, slave, op, bytes.fromhex(pl)) for op, pl, _ in examples)
+          and quiet_port())
+    check("a settings opcode is refused when --set named a different one, nothing written",
+          all(raises(NotAllowed, transmit, slave, op, bytes.fromhex(pl), frozenset(SETTINGS) - {op})
+              for op, pl, _ in examples) and quiet_port())
+    for op, pl, want in examples:
+        transmit(slave, op, bytes.fromhex(pl), settings=frozenset([op]))
+        check(f"settings doc example 0x{op:02X} -> {want}", os.read(master, 64).hex() == want)
+    every = frozenset(SETTINGS)
+    bad = [(0x23, "00c8"), (0x23, "ffff"), (0x80, "0012 00c8 00"), (0x80, "0012 0005 05"),
+           (0x81, "0012 02"), (0x27, "0012 05"), (0x27, "0012 07"), (0x27, "0012 0d"), (0x27, "0012 ff"),
+           (0x81, "fffe 01"), (0x27, "ffff 09"), (0x80, "fffe 0005 00"),
+           (0x23, "05"), (0x81, "0012"), (0x80, "0012 0005"), (0x27, "0012 09 00")]
+    check("out-of-range or wrong-length settings refused even with --set, nothing written",
+          all(raises(NotAllowed, transmit, slave, op, bytes.fromhex(pl.replace(" ", "")), every)
+              for op, pl in bad) and quiet_port())
+    others = [(0x21, b""), (0x22, b""), (0x67, b"\x00\x01\x01\x00\x00"), (0x64, b""), (0x77, b""),
+              (0x24, b""), (0x25, b"\x01"), (0x26, b"\x00"), (0x2C, b"\x00\x05"), (0x32, b"\x00\x00\x01")]
+    check("other non-read opcodes (0x21, 0x22, 0x67, 0x64, 0x77, 0x24, ...) refused even with --set",
+          all(raises(NotAllowed, transmit, slave, op, pl, every | {op}) for op, pl in others) and quiet_port())
+    sp = Probe(slave, io.StringIO(), quiet=True)
+    check("a normal-run probe refuses every settings message", all(
+        raises(NotAllowed, sp.send, op, bytes.fromhex(pl)) for op, pl, _ in examples) and quiet_port())
+    sp = Probe(slave, io.StringIO(), quiet=True, settings=every)
+    check("a --set probe refuses a settings send that was not confirmed (budget 0)", all(
+        raises(NotAllowed, sp.send, op, bytes.fromhex(pl)) for op, pl, _ in examples) and quiet_port())
+    sp.set_budget = 1
+    sp.send(0x23, b"\x00\x05")
+    check("after confirmation exactly one send; the next (a retry) is refused",
+          os.read(master, 64).hex() == "23000528" and raises(NotAllowed, sp.send, 0x23, b"\x00\x05")
+          and quiet_port())
+    sp.set_budget = 5
+    check("a --set probe still refuses 0x21/0x67/0x77", all(
+        raises(NotAllowed, sp.send, op, pl) for op, pl in others[:5:2]) and quiet_port())
+
+    # ---- --set command line parsing
+    frame_of = lambda st, addr: (lambda m: (m + bytes([checksum(m)])).hex())(bytes([st.op]) + st.payload(addr))
+    check("--set doc examples build the documented frames", [
+        frame_of(parse_setting(["flash", "0x12", "on"]), 0x12),
+        frame_of(parse_setting(["remote-channel", "5"]), None),
+        frame_of(parse_setting(["module-channel", "18", "5", "A"]), 0x12),
+        frame_of(parse_setting(["module-mode", "0x12", "ematch", "12"]), 0x12)] == [w for _, _, w in examples])
+    check("--set module-mode clip 24 -> mode 4, ematch 14.8 -> mode 10, bank E -> 4, bank 3 -> 3",
+          parse_setting(["module-mode", "1", "clip", "24"]).rest == b"\x04"
+          and parse_setting(["module-mode", "1", "ematch", "14.8"]).rest == b"\x0a"
+          and parse_setting(["module-channel", "1", "7", "e"]).rest == b"\x00\x07\x04"
+          and parse_setting(["module-channel", "1", "7", "3"]).rest == b"\x00\x07\x03")
+    check("--set flash off is sent 3 times, everything else once",
+          parse_setting(["flash", "1", "off"]).sends == 3 and parse_setting(["flash", "1", "on"]).sends == 1
+          and parse_setting(["remote-channel", "0"]).sends == 1)
+    badargs = [["remote-channel", "200"], ["remote-channel", "-1"], ["remote-channel", "x"],
+               ["module-channel", "1", "200", "A"], ["module-channel", "1", "5", "F"],
+               ["module-channel", "1", "5", "5"], ["module-mode", "1", "ematch", "13"],
+               ["module-mode", "1", "fuse", "12"], ["flash", "1", "maybe"], ["flash", "0xfffe", "on"],
+               ["flash", "65536", "on"], ["flash", "1"], ["fire", "1"], [], ["remote-channel", "1", "2"]]
+    check("--set with out-of-range or malformed values is refused at parse time",
+          all(raises(ValueError, parse_setting, a) for a in badargs))
+
     check("decode 0x61 real: 18R2, firmware 6.1.9 'r'",
           decode(REAL_INFO).startswith("18R2, firmware 6.1.9 'r'"))
     check("decode 0x41 real: channel 0, battery 9/9, TEST",
@@ -1275,6 +1739,88 @@ def selftest():
     old.fw = (6, 0, 5)
     old.walk_scripts()
     check("scripts walk refuses to send on non-6.1 firmware", old.last_tx < 0)
+
+    # ---- full --set runs against the simulated remote (36M ids 16/17 with parent 16, 18M id 18)
+    fast = {"first": 1.2, "last": 0.2, "refresh": 0.3, "listen": 0.8}
+
+    def set_run(words, answer="yes"):
+        m, sl = os.openpty()
+        configure(sl)
+        os.set_blocking(sl, False)
+        st, sent_, lg = sim_state(multibank=True), [], io.StringIO()
+        stop_ = threading.Event()
+        th = threading.Thread(target=sim_remote, args=(m, stop_, sent_, st), daemon=True)
+        th.start()
+        setting = parse_setting(words)
+        pr = Probe(sl, lg, quiet=True, settings=frozenset([setting.op]))
+        asked = []
+
+        def ask(prompt):
+            asked.append(prompt)
+            if answer is EOFError:
+                raise EOFError
+            return answer
+        ok = pr.run_setting(setting, ask=ask, timing=fast)
+        stop_.set()
+        th.join()
+        os.close(m)
+        os.close(sl)
+        notes = [json.loads(x).get("text", "") for x in lg.getvalue().splitlines()]
+        return ok, [c.hex() for c in sent_], notes, st, asked
+
+    for ans in ("no", "y", "YES", "", EOFError):
+        ok, hx, notes, st, asked = set_run(["remote-channel", "7"], ans)
+        check(f"confirmation answer {ans if ans is not EOFError else 'EOF'!r}: nothing sent, only reads",
+              not ok and asked and "2300072a" in asked[0].replace(" ", "")
+              and not any(int(h[:2], 16) in SETTINGS for h in hx) and all(int(h[:2], 16) in ALLOWED for h in hx)
+              and st["channel"] == 5 and any("nothing sent" in t for t in notes))
+
+    ok, hx, notes, st, asked = set_run(["remote-channel", "7"])
+    sets = [h for h in hx if int(h[:2], 16) in SETTINGS]
+    check("--set remote-channel 7: before session with refresh, frame printed, sent once after yes",
+          ok and sets == ["2300072a"] and hx.index("6363") < hx.index("2300072a")
+          and any(t.startswith("ABOUT TO SEND 23 00 07 2a") for t in notes))
+    check("--set remote-channel 7: after-phase status, refresh and walk follow the send",
+          "6666" in hx[hx.index("2300072a"):] and "6363" in hx[hx.index("2300072a"):]
+          and "6cffff6a" in hx[hx.index("2300072a"):])
+    check("--set remote-channel 7: device-flag heartbeat logged in the listen window",
+          any("heard after the send" in t and "0x30" in t for t in notes)
+          and any("01 00 00 20" in t for t in notes if "heartbeat" in t))
+    check("--set remote-channel 7: diff reports remote channel 5 -> 7 and modules unchanged",
+          "diff remote channel: 5 -> 7  CHANGED" in notes
+          and any(t.startswith("diff remote status 0x41 raw: byte 5: 05 -> 07") for t in notes)
+          and "diff module 16: no change" in notes and "diff module 18: no change" in notes)
+
+    ok, hx, notes, st, asked = set_run(["module-channel", "17", "9", "B"])
+    check("--set module-channel 17 (36M bank B): parent address 16 sent, printed, frame 80 00 10 00 09 01 9a",
+          ok and [h for h in hx if h.startswith("80")] == ["800010000901" + "%02x" % checksum(bytes.fromhex("800010000901"))]
+          and any("sending PARENT address 16" in t for t in notes))
+    check("--set module-channel: diff shows module 17 channel 1 -> 9 (raw byte 11 too), others unchanged",
+          any(t.startswith("diff module 17: CHANGED; raw byte 11: 01 -> 09") and "channel: 1 -> 9" in t
+              for t in notes) and "diff module 16: no change" in notes and "diff module 18: no change" in notes
+          and "diff remote channel: 5 (unchanged)" in notes)
+
+    ok, hx, notes, st, asked = set_run(["module-mode", "18", "clip", "24"])
+    check("--set module-mode 18 clip 24: 18M sends its own address, frame 27 00 12 04 3d",
+          ok and [h for h in hx if h.startswith("27")] == ["270012043d"]
+          and any("sending address 18 (0x0012)" in t for t in notes))
+    check("--set module-mode: diff shows output eMatch 14.8 V -> Clip-on 24 V on module 18 only",
+          any(t.startswith("diff module 18: CHANGED; raw byte 13: 0a -> 04")
+              and "output: eMatch 14.8 V (0x0A) -> Clip-on 24 V (0x04)" in t for t in notes)
+          and "diff module 16: no change" in notes)
+
+    ok, hx, notes, st, asked = set_run(["flash", "16", "on"])
+    check("--set flash 16 on: sent exactly once, reminder to switch it off printed",
+          ok and [h for h in hx if h.startswith("81")] == ["8100100192"] and st["flash"] == {0x10: 1}
+          and any(t.startswith("REMINDER") and "--set flash 16 off" in t and "3 times" in t for t in notes))
+    ok, hx, notes, st, asked = set_run(["flash", "17", "off"])
+    check("--set flash 17 off: parent 16 addressed, stop sent exactly 3 times, no reminder",
+          ok and [h for h in hx if h.startswith("81")] == ["8100100091"] * 3 and st["flash"] == {0x10: 0}
+          and not any(t.startswith("REMINDER") for t in notes) and "3 times, 500 ms apart" in asked[0])
+    check("diff of two equal snapshots: no change lines",
+          diff_snapshots({"status": REAL_STATUS, "modules": {0: REAL_36A}},
+                         {"status": REAL_STATUS, "modules": {0: REAL_36A, 2: REAL_18M}})
+          [:2] == ["remote channel: 0 (unchanged)", "module 0: no change"])
 
     lp = Probe(slave, io.StringIO(), quiet=True, listen_only=True)
     check("listen-only mode refuses to send", raises(NotAllowed, lp.send, 0x61))
