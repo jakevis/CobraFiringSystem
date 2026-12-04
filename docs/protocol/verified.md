@@ -89,13 +89,71 @@ Replies arrive within a millisecond or two of the request.
 - Byte 13 = `0a` on all modules, decoded as eMatch mode at 14.8 V. The
   modules' own displays show 14.8, so the voltage bits are confirmed.
 
+## Script load and read-back (2026-12-04)
+
+`examples/cobra.csv` (one script, "BridgeTest", five events, last at 5.00 s)
+was loaded from a USB drive at power-on. All cue LEDs went green, so firmware
+6.1.9 accepts the documented CSV format, CRLF line endings included.
+
+After the load:
+
+- Device info bytes 9-13 changed from `00 00 00 03 00` to `00 00 00 04 01`.
+  Byte 13 is the script count (0, then 1). Byte 12 went up by one, so it
+  looks like a load counter or script-set id rather than a script id.
+- Remote status byte 13 changed from `00` to `01`.
+
+`48 ff 47` (first script) was answered with a script header in **two
+fragments**:
+
+```
+RX  44 2d 01 02 00 00 ff 00 00 00 00 ff 00 ff ff 00 00 05 00 00 01 f4
+       00 00 ff 00 00 00 05 00 00 00 00 00 42 72 69 64 67 65 54 65 73 74 5b
+RX  44 07 02 02 00 14 be
+```
+
+- **Fragment checksums are chained.** Fragment 1's checksum is the plain sum
+  of its bytes. Fragment 2's checksum is fragment 1's checksum plus the sum
+  of fragment 2's bytes (`5b` + `63` = `be`). A second request gave
+  `44 07 02 02 00 28 d2`, which fits the same rule. Only two-fragment
+  messages have been seen.
+- The message data is the fragments' data joined: 40 + 2 bytes here.
+- The header carries the script number (0), event count (5), the name in
+  ASCII, and a length of `01f4` = 500 for a 5.00 s script, so length is in
+  **hundredths of a second**.
+- The last two data bytes read `00 14`, `00 28`, then `00 28` again on
+  three requests. Meaning unknown; the `00` may just end the name.
+- Asking for the script after the last (`48 00`) returns a single-fragment
+  0x44 with id `ff`: end of list.
+
+The five events were then read with 0x49, one reply each:
+
+```
+TX  49 00 ff ff 47
+RX  65 1e 01 01 00 00 00 00 00 00 64 00 00 00 00 00 01 00 00 02
+       74 65 73 74 20 41 31 00 00 3e                             1.00 s ch 0 cue 1  "test A1"
+RX  65 1e 01 01 00 00 01 00 00 00 c8 00 00 00 00 00 02 00 00 03 ...  2.00 s ch 0 cue 2
+RX  65 1e 01 01 00 00 02 00 00 01 5e 00 01 00 00 00 01 00 00 04 ...  3.50 s ch 1 cue 1
+RX  65 21 01 01 00 00 03 00 00 01 f4 00 02 00 00 00 01 00 00 05 ...  5.00 s ch 2 cue 1
+RX  65 22 01 01 00 00 04 00 00 01 f4 00 02 00 02 00 00 00 00 06 ...  5.00 s ch 2 cue 18
+```
+
+- Every field matches the CSV: the read-back is a faithful round trip.
+- Event time is in **hundredths of a second** (the app treats it as tenths).
+- Each next request carries the previous reply's event index; the first
+  uses `ffff`.
+- Cue is a 32-bit mask, bit 0 = cue 1 (cue 18 = `00 02 00 00`).
+- Bytes 18-19 are the event's line number in the CSV file (2 to 6).
+- 0x51 (DMX) with no DMX events returns a 0x76 with index `ffff`.
+- 0x79 (alternate events) gets **no reply at all** when the script has none.
+
 ## Observed but not yet understood
 
 - Byte 17 of every 0x45 record is `a4`, including the markers. Not read by
   the app.
-- Device info bytes 9-13 read `00 00 00 03 00`. The app's reading is script
-  id 3 and script count 0, which looks off by one field.
 - Remote status bytes 12 and 14 (`01`, `65`).
+- Module signal and battery readings drift between sessions with nothing
+  moved (signal 7 to 18 on the 36M, 22 to 42 on the 18M; batteries 9/9 to
+  8/8 and 8/8 to 6/6).
 
 ## The remote can go silent
 
@@ -108,5 +166,5 @@ and a way to re-enumerate the port.
 
 ## Not yet tested
 
-Continuity with a cue bridged, armed state, script read-back, every config,
-arming and firing message.
+Continuity with a cue bridged, armed state, script event read-back, every
+config, arming and firing message.

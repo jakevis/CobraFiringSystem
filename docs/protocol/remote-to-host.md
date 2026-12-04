@@ -327,7 +327,7 @@ Reply to 0x48 REQ_NEXT_SCRIPT_DATA. Long, so normally fragmented. Firmware
 | 14 | Alternate fire button 2 | -1 = none |
 | 15 | Timecode | 0 = none, 1 = timecode 1, 2 = timecode 2 |
 | 16-17 | Pyro event count, BE16 | |
-| 18-21 | Script length, BE32 | If above 2^24, the app subtracts 2^24 (the 2^24 bit marks a step script, see 0x65). Units: tenths of a second [inferred from 0x65]. |
+| 18-21 | Script length, BE32 | If above 2^24, the app subtracts 2^24 (the 2^24 bit marks a step script, see 0x65). Units: hundredths of a second [verified on fw 6.1.9; the app's tenths reading is wrong]. |
 | 22 | Alternate event 1 length | |
 | 23 | Alternate event 2 length | |
 | 24 | DMX flag | |
@@ -472,21 +472,18 @@ Reply to 0x49 REQ_NEXT_EVENT_DATA. Firmware 6.1 path [bytecode]:
 |---|---|---|
 | 4 | Script index | |
 | 5-6 | Event index, BE16 | |
-| 7-10 | Time, BE32 | Tenths of a second (the app formats it with a tenths-to-time helper). Values >= 2^24 mark a **step** event (fired manually) when the event index is below 6000. |
+| 7-10 | Time, BE32 | Hundredths of a second [verified on fw 6.1.9; the app formats it as tenths]. Values >= 2^24 mark a **step** event (fired manually) when the event index is below 6000. |
 | 11-12 | Channel, BE16 | |
 | 13-16 | Cue mask, BE32 | Bit k = cue k+1 |
-| 17 | Group number | Only if the frame is longer than 17; else 0 |
-| 18-19 | Event count, BE16 | |
-| 18-19 | Row index, BE16 | Same bytes again, only if longer than 19; else -1 |
-| 20-23 | Fire time, BE32 | |
-| 20 onward | Description string | Parsed from the same bytes as fire time |
+| 17 | Group number | 0 when the event has no group |
+| 18-19 | Row index, BE16 | Line number of the event in the CSV file, counting the header row as line 1 |
+| 20 onward | Description string | ASCII, followed by two `00` bytes before the checksum |
 
-The overlaps (18-19 used twice; 20-23 used as both a number and the start
-of a string) mean at least one field is placed wrongly by the app. The true
-layout is [unknown]. Test T5.
-
-Earlier notes put the row index at 20-23 and said the description was
-overwritten; both were misreadings. The description is kept.
+Bytes 17 onward are [verified on fw 6.1.9] with a five-event test script:
+rows 2-6 came back as `00 02` to `00 06`, descriptions intact, cue 18 as mask
+`00 02 00 00`. The app's "event count" and "fire time" readings of bytes
+18-23 are wrong. Where a pulse time or DMX data would sit is not yet known
+(the test script had none); the two trailing `00` bytes are candidates.
 
 ### 3.13 0x76 DMX event
 

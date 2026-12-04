@@ -1,0 +1,9 @@
+# PlatformIO / ESP-IDF build output
+.pio/
+managed_components/
+sdkconfig
+sdkconfig.*
+!sdkconfig.defaults
+sdkconfig.old
+# host unit test build
+test/build/

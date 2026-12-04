@@ -1,0 +1,501 @@
+/*
+ * Host unit tests for components/cobra_proto. No ESP-IDF needed:
+ *     make -C firmware/test
+ *
+ * Inbound frames are the real session from docs/protocol/verified.md. The
+ * device-info frame there has its three device-id bytes and checksum
+ * redacted; the test fills the id with zeros and computes the checksum.
+ */
+#include "cobra_proto.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static int fails, passes;
+
+#define CHECK(cond) do { \
+    if (cond) passes++; \
+    else { fails++; printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); } \
+} while (0)
+
+/* ---------------------------------------------------- frames from verified.md */
+
+static const uint8_t NOTICE_SET[]   = { 0x30,0x09,0x01,0x01,0x01,0x01,0x00,0x20,0x5d };
+static const uint8_t NOTICE_CLEAR[] = { 0x30,0x09,0x01,0x01,0x00,0x00,0x00,0x20,0x5b };
+static uint8_t DEVINFO[] = { 0x61,0x13,0x01,0x01,0x01,0x06,0x01,0x09,0x72,0x00,0x00,0x00,0x03,
+                             0x00, 0x00,0x00,0x00, 0x00, 0x00 /* checksum filled in main() */ };
+static const uint8_t STATUS[] = { 0x41,0x10,0x01,0x01,0x00,0x00,0x09,0x01,0x00,0x00,0x00,0x00,
+                                  0x01,0x00,0x65,0xc3 };
+static const uint8_t MOD_START[] = { 0x45,0x13,0x01,0x01,0xff,0xfe,0x00,0x00,0x00,0x00,0x00,0x00,
+                                     0x00,0x00,0x00,0xff,0xff,0xa4,0xf9 };
+static const uint8_t MOD_36A[] = { 0x45,0x13,0x01,0x01,0x00,0x00,0x80,0x00,0x00,0x07,0x00,0x00,
+                                   0x99,0x0a,0x00,0x00,0x00,0xa4,0x28 };
+static const uint8_t MOD_36B[] = { 0x45,0x13,0x01,0x01,0x00,0x01,0x80,0x00,0x40,0x07,0x00,0x01,
+                                   0x99,0x0a,0x00,0x00,0x00,0xa4,0x6a };
+static const uint8_t MOD_18M[] = { 0x45,0x13,0x01,0x01,0x00,0x02,0x00,0x00,0x40,0x16,0x00,0x02,
+                                   0x88,0x0a,0x00,0x00,0x02,0xa4,0xec };
+static const uint8_t MOD_END[] = { 0x45,0x13,0x01,0x01,0xff,0xff,0x00,0x00,0x00,0x00,0x00,0x00,
+                                   0x00,0x00,0x00,0xff,0xff,0xa4,0xfa };
+
+/*
+ * Real two-fragment 0x44 reply to 48 ff 47 (request first script), captured
+ * from an 18R2. Fragment 2's checksum is chained: 0x5b + sum(44 07 02 02 00 14)
+ * = 0xbe. A second request 2 s later gave the same fragment 1 and FRAG2_B.
+ */
+static const uint8_t S44_FRAG1[] = {
+    0x44,0x2d,0x01,0x02,0x00,0x00,0xff,0x00,0x00,0x00,0x00,0xff,0x00,0xff,0xff,0x00,
+    0x00,0x05,0x00,0x00,0x01,0xf4,0x00,0x00,0xff,0x00,0x00,0x00,0x05,0x00,0x00,0x00,
+    0x00,0x00,0x42,0x72,0x69,0x64,0x67,0x65,0x54,0x65,0x73,0x74,0x5b };
+static const uint8_t S44_FRAG2_A[] = { 0x44,0x07,0x02,0x02,0x00,0x14,0xbe };
+static const uint8_t S44_FRAG2_B[] = { 0x44,0x07,0x02,0x02,0x00,0x28,0xd2 };
+
+/* ------------------------------------------------------- reader test harness */
+
+#define MAX_GOT 32
+static struct { uint8_t b[COBRA_MAX_FRAME]; size_t n; bool chained; } got[MAX_GOT];
+static size_t ngot;
+
+static void collect(const uint8_t *f, size_t n, void *ctx)
+{
+    const cobra_reader_t *r = ctx;
+    if (ngot < MAX_GOT) {
+        memcpy(got[ngot].b, f, n);
+        got[ngot].n = n;
+        got[ngot].chained = r ? r->chained : false;
+    }
+    ngot++;
+}
+
+static bool got_is(size_t i, const uint8_t *f, size_t n)
+{
+    return i < ngot && got[i].n == n && memcmp(got[i].b, f, n) == 0;
+}
+#define GOT_IS(i, arr) got_is(i, arr, sizeof(arr))
+
+static void feed(cobra_reader_t *r, const uint8_t *d, size_t n)
+{
+    cobra_reader_feed(r, d, n, collect, r);
+}
+
+static size_t append(uint8_t *dst, size_t at, const uint8_t *src, size_t n)
+{
+    memcpy(dst + at, src, n);
+    return at + n;
+}
+
+/* --------------------------------------------------------------------- tests */
+
+static void test_checksums_of_real_frames(void)
+{
+    const struct { const uint8_t *f; size_t n; } all[] = {
+        { NOTICE_SET, sizeof NOTICE_SET }, { NOTICE_CLEAR, sizeof NOTICE_CLEAR },
+        { STATUS, sizeof STATUS }, { MOD_START, sizeof MOD_START }, { MOD_36A, sizeof MOD_36A },
+        { MOD_36B, sizeof MOD_36B }, { MOD_18M, sizeof MOD_18M }, { MOD_END, sizeof MOD_END },
+    };
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        CHECK(cobra_checksum(all[i].f, all[i].n - 1) == all[i].f[all[i].n - 1]);
+        CHECK(all[i].f[1] == all[i].n);
+    }
+}
+
+static void test_reader_whole_session(void)
+{
+    /* Every inbound frame of the verified session, back to back in one buffer. */
+    uint8_t s[256];
+    size_t n = 0;
+    n = append(s, n, NOTICE_SET, sizeof NOTICE_SET);
+    n = append(s, n, DEVINFO, sizeof DEVINFO);
+    n = append(s, n, STATUS, sizeof STATUS);
+    n = append(s, n, MOD_START, sizeof MOD_START);
+    n = append(s, n, MOD_36A, sizeof MOD_36A);
+    n = append(s, n, MOD_36B, sizeof MOD_36B);
+    n = append(s, n, MOD_18M, sizeof MOD_18M);
+    n = append(s, n, MOD_END, sizeof MOD_END);
+    n = append(s, n, NOTICE_CLEAR, sizeof NOTICE_CLEAR);
+
+    cobra_reader_t r;
+    cobra_reader_init(&r);
+    ngot = 0;
+    feed(&r, s, n);
+    CHECK(ngot == 9);
+    CHECK(GOT_IS(0, NOTICE_SET) && GOT_IS(1, DEVINFO) && GOT_IS(2, STATUS));
+    CHECK(GOT_IS(3, MOD_START) && GOT_IS(7, MOD_END) && GOT_IS(8, NOTICE_CLEAR));
+    CHECK(r.junk == 0 && r.len == 0);
+
+    /* Same stream one byte at a time. */
+    cobra_reader_init(&r);
+    ngot = 0;
+    for (size_t i = 0; i < n; i++) feed(&r, s + i, 1);
+    CHECK(ngot == 9 && GOT_IS(4, MOD_36A) && GOT_IS(6, MOD_18M));
+    CHECK(r.junk == 0);
+}
+
+static void test_reader_resync(void)
+{
+    cobra_reader_t r;
+    uint8_t s[64];
+    size_t n;
+
+    /* Leading garbage, including a length byte below 5. */
+    cobra_reader_init(&r);
+    ngot = 0;
+    n = 0;
+    s[n++] = 0xaa; s[n++] = 0x02; s[n++] = 0x00;
+    n = append(s, n, NOTICE_SET, sizeof NOTICE_SET);
+    feed(&r, s, n);
+    /* "00 30" reads as a 48-byte frame, so the reader waits until the line idles. */
+    CHECK(ngot == 0);
+    cobra_reader_flush(&r, collect, NULL);
+    CHECK(ngot == 1 && GOT_IS(0, NOTICE_SET) && r.junk == 3);
+
+    /* Corrupted frame (bad checksum), then a good one: the good one survives. */
+    cobra_reader_init(&r);
+    ngot = 0;
+    n = append(s, 0, NOTICE_SET, sizeof NOTICE_SET);
+    s[n - 1] ^= 0x01;
+    n = append(s, n, NOTICE_CLEAR, sizeof NOTICE_CLEAR);
+    feed(&r, s, n);
+    cobra_reader_flush(&r, collect, NULL);
+    CHECK(ngot == 1 && GOT_IS(0, NOTICE_CLEAR));
+    CHECK(r.junk == sizeof NOTICE_SET && r.len == 0);
+
+    /* Truncated frame left in the buffer: flush discards it, later frames still parse. */
+    cobra_reader_init(&r);
+    ngot = 0;
+    feed(&r, STATUS, 7);
+    CHECK(ngot == 0 && r.len == 7);
+    cobra_reader_flush(&r, collect, NULL);
+    CHECK(r.len == 0 && r.junk == 7);
+    feed(&r, NOTICE_SET, sizeof NOTICE_SET);
+    CHECK(ngot == 1 && GOT_IS(0, NOTICE_SET));
+
+    /* Duplicates are delivered, not suppressed. */
+    cobra_reader_init(&r);
+    ngot = 0;
+    feed(&r, NOTICE_SET, sizeof NOTICE_SET);
+    feed(&r, NOTICE_SET, sizeof NOTICE_SET);
+    CHECK(ngot == 2);
+
+    /* A large burst of garbage bigger than the internal buffer, then a frame. */
+    cobra_reader_init(&r);
+    ngot = 0;
+    uint8_t big[1200];
+    memset(big, 0xee, sizeof big);
+    feed(&r, big, sizeof big);
+    feed(&r, MOD_18M, sizeof MOD_18M);
+    cobra_reader_flush(&r, collect, NULL);
+    CHECK(ngot == 1 && GOT_IS(0, MOD_18M));
+}
+
+static void test_reader_fragments(void)
+{
+    cobra_reader_t r;
+    uint8_t s[128];
+    size_t n;
+
+    /* The real exchange, both variants, contiguous on the wire. */
+    const uint8_t *frag2[] = { S44_FRAG2_A, S44_FRAG2_B };
+    for (int v = 0; v < 2; v++) {
+        n = append(s, 0, S44_FRAG1, sizeof S44_FRAG1);
+        n = append(s, n, frag2[v], 7);
+        CHECK(cobra_checksum(S44_FRAG1, sizeof S44_FRAG1 - 1) == 0x5b);
+        CHECK(cobra_checksum(frag2[v], 6) != frag2[v][6]);   /* not valid standalone */
+
+        cobra_reader_init(&r);
+        ngot = 0;
+        feed(&r, s, n);
+        CHECK(ngot == 2 && GOT_IS(0, S44_FRAG1) && got_is(1, frag2[v], 7));
+        CHECK(!got[0].chained && got[1].chained);
+        CHECK(r.junk == 0 && r.len == 0 && !r.chain_open);
+
+        /* Byte at a time. */
+        cobra_reader_init(&r);
+        ngot = 0;
+        for (size_t i = 0; i < n; i++) feed(&r, s + i, 1);
+        CHECK(ngot == 2 && got[1].chained && r.junk == 0);
+    }
+
+    /* Fragment 2 with no fragment 1 before it: rejected as junk. */
+    cobra_reader_init(&r);
+    ngot = 0;
+    feed(&r, S44_FRAG2_A, sizeof S44_FRAG2_A);
+    cobra_reader_flush(&r, collect, &r);
+    CHECK(ngot == 0 && r.junk == sizeof S44_FRAG2_A);
+
+    /* Fragment 2 after a frame of another type: the chain is broken, rejected. */
+    cobra_reader_init(&r);
+    ngot = 0;
+    n = append(s, 0, S44_FRAG1, sizeof S44_FRAG1);
+    n = append(s, n, NOTICE_SET, sizeof NOTICE_SET);
+    n = append(s, n, S44_FRAG2_A, sizeof S44_FRAG2_A);
+    feed(&r, s, n);
+    cobra_reader_flush(&r, collect, &r);
+    CHECK(ngot == 2 && GOT_IS(0, S44_FRAG1) && GOT_IS(1, NOTICE_SET));
+    CHECK(r.junk == sizeof S44_FRAG2_A);
+
+    /* Chain broken explicitly (assembler timeout): late fragment 2 rejected. */
+    cobra_reader_init(&r);
+    ngot = 0;
+    feed(&r, S44_FRAG1, sizeof S44_FRAG1);
+    cobra_reader_break_chain(&r);
+    feed(&r, S44_FRAG2_A, sizeof S44_FRAG2_A);
+    cobra_reader_flush(&r, collect, &r);
+    CHECK(ngot == 1 && r.junk == sizeof S44_FRAG2_A);
+
+    /* A continuation whose checksum is valid standalone but not chained is
+       accepted by the standalone rule only (chained flag clear). */
+    uint8_t alone[7];
+    memcpy(alone, S44_FRAG2_A, 7);
+    alone[6] = cobra_checksum(alone, 6);
+    CHECK(alone[6] != S44_FRAG2_A[6]);
+    cobra_reader_init(&r);
+    ngot = 0;
+    n = append(s, 0, S44_FRAG1, sizeof S44_FRAG1);
+    n = append(s, n, alone, sizeof alone);
+    feed(&r, s, n);
+    CHECK(ngot == 2 && got_is(1, alone, 7) && !got[1].chained && r.junk == 0);
+
+    /* Chained checksum but wrong sequence (fragment 2/3 header after 1/2): rejected. */
+    uint8_t wrongm[7];
+    memcpy(wrongm, S44_FRAG2_A, 7);
+    wrongm[3] = 3;
+    wrongm[6] = (uint8_t)(0x5b + cobra_checksum(wrongm, 6));
+    cobra_reader_init(&r);
+    ngot = 0;
+    n = append(s, 0, S44_FRAG1, sizeof S44_FRAG1);
+    n = append(s, n, wrongm, sizeof wrongm);
+    feed(&r, s, n);
+    cobra_reader_flush(&r, collect, &r);
+    CHECK(ngot == 1 && r.junk == sizeof wrongm);
+
+    /* Three fragments chained (the fragment 3+ rule is an assumption). */
+    uint8_t f1[6] = { 0x44, 6, 1, 3, 0xaa, 0 }, f2[6] = { 0x44, 6, 2, 3, 0xbb, 0 },
+            f3[6] = { 0x44, 6, 3, 3, 0xcc, 0 };
+    f1[5] = cobra_checksum(f1, 5);
+    f2[5] = (uint8_t)(f1[5] + cobra_checksum(f2, 5));
+    f3[5] = (uint8_t)(f2[5] + cobra_checksum(f3, 5));
+    cobra_reader_init(&r);
+    ngot = 0;
+    n = append(s, 0, f1, 6);
+    n = append(s, n, f2, 6);
+    n = append(s, n, f3, 6);
+    feed(&r, s, n);
+    CHECK(ngot == 3 && got[1].chained && got[2].chained && r.junk == 0);
+}
+
+static void test_assembler(void)
+{
+    static cobra_assembler_t a;
+    cobra_asm_init(&a, COBRA_ASM_TIMEOUT_MS);
+
+    /* Real two-fragment 0x44, both variants: 40 + 2 = 42 data bytes. */
+    const uint8_t *frag2[] = { S44_FRAG2_A, S44_FRAG2_B };
+    const uint8_t tail[] = { 0x14, 0x28 };
+    for (int v = 0; v < 2; v++) {
+        CHECK(cobra_asm_push(&a, S44_FRAG1, sizeof S44_FRAG1, 100) == COBRA_ASM_PARTIAL);
+        CHECK(cobra_asm_push(&a, frag2[v], 7, 110) == COBRA_ASM_COMPLETE);
+        CHECK(a.msg.type == 0x44 && a.msg.frags == 2 && a.msg.len == 42);
+        CHECK(memcmp(a.msg.data, S44_FRAG1 + 4, 40) == 0);
+        CHECK(a.msg.data[40] == 0x00 && a.msg.data[41] == tail[v]);
+        /* Script length, raw[18-21] = data[14-17]: 500 (hundredths, 5.00 s). */
+        CHECK((a.msg.data[14] << 24 | a.msg.data[15] << 16 | a.msg.data[16] << 8 | a.msg.data[17]) == 500);
+    }
+    CHECK(a.abandoned == 0);
+
+    /* Single-frame messages pass straight through. */
+    CHECK(cobra_asm_push(&a, NOTICE_SET, sizeof NOTICE_SET, 200) == COBRA_ASM_COMPLETE);
+    CHECK(a.msg.type == 0x30 && a.msg.frags == 1 && a.msg.len == 4);
+
+    /* Fragment 2 with no fragment 1: rejected, nothing abandoned. */
+    CHECK(cobra_asm_push(&a, S44_FRAG2_A, 7, 300) == COBRA_ASM_REJECTED);
+    CHECK(a.abandoned == 0);
+
+    /* Another frame between the fragments abandons the partial message. */
+    CHECK(cobra_asm_push(&a, S44_FRAG1, sizeof S44_FRAG1, 400) == COBRA_ASM_PARTIAL);
+    CHECK(cobra_asm_push(&a, NOTICE_SET, sizeof NOTICE_SET, 410) == COBRA_ASM_COMPLETE);
+    CHECK(a.abandoned == 1 && a.last_abandon == COBRA_ABANDON_MISMATCH);
+    CHECK(cobra_asm_push(&a, S44_FRAG2_A, 7, 420) == COBRA_ASM_REJECTED);
+
+    /* A new fragment 1 while one is open abandons the old one. */
+    CHECK(cobra_asm_push(&a, S44_FRAG1, sizeof S44_FRAG1, 500) == COBRA_ASM_PARTIAL);
+    CHECK(cobra_asm_push(&a, S44_FRAG1, sizeof S44_FRAG1, 510) == COBRA_ASM_PARTIAL);
+    CHECK(a.abandoned == 2);
+    CHECK(cobra_asm_push(&a, S44_FRAG2_A, 7, 520) == COBRA_ASM_COMPLETE && a.msg.len == 42);
+
+    /* Timeout: 1 s without the next fragment. */
+    CHECK(cobra_asm_push(&a, S44_FRAG1, sizeof S44_FRAG1, 1000) == COBRA_ASM_PARTIAL);
+    CHECK(!cobra_asm_expire(&a, 1999));
+    CHECK(cobra_asm_expire(&a, 2000));
+    CHECK(a.abandoned == 3 && a.last_abandon == COBRA_ABANDON_TIMEOUT && !a.open);
+    CHECK(cobra_asm_push(&a, S44_FRAG2_A, 7, 2001) == COBRA_ASM_REJECTED);
+    /* ... also when the late fragment itself triggers the expiry. */
+    CHECK(cobra_asm_push(&a, S44_FRAG1, sizeof S44_FRAG1, 3000) == COBRA_ASM_PARTIAL);
+    CHECK(cobra_asm_push(&a, S44_FRAG2_A, 7, 4500) == COBRA_ASM_REJECTED);
+    CHECK(a.abandoned == 4 && a.last_abandon == COBRA_ABANDON_TIMEOUT);
+
+    /* Wrong fragment count abandons. */
+    uint8_t wrongm[7];
+    memcpy(wrongm, S44_FRAG2_A, 7);
+    wrongm[3] = 3;
+    CHECK(cobra_asm_push(&a, S44_FRAG1, sizeof S44_FRAG1, 5000) == COBRA_ASM_PARTIAL);
+    CHECK(cobra_asm_push(&a, wrongm, 7, 5010) == COBRA_ASM_REJECTED);
+    CHECK(a.abandoned == 5 && a.last_abandon == COBRA_ABANDON_MISMATCH);
+    CHECK(strcmp(cobra_abandon_str(COBRA_ABANDON_TIMEOUT), "?") != 0);
+}
+
+static void test_decode_notice(void)
+{
+    cobra_notice_t n;
+    CHECK(cobra_decode_notice(NOTICE_SET, sizeof NOTICE_SET, &n));
+    CHECK(n.device == 1 && n.module == 1 && n.fired == 0 && n.extra == 0x20);
+    CHECK(cobra_decode_notice(NOTICE_CLEAR, sizeof NOTICE_CLEAR, &n));
+    CHECK(n.device == 0 && n.module == 0 && n.fired == 0 && n.extra == 0x20);
+    CHECK(!cobra_decode_notice(STATUS, sizeof STATUS, &n));        /* wrong type */
+    CHECK(!cobra_decode_notice(NOTICE_SET, 8, &n));                 /* length mismatch */
+}
+
+static void test_decode_devinfo(void)
+{
+    cobra_devinfo_t d;
+    CHECK(cobra_decode_devinfo(DEVINFO, sizeof DEVINFO, &d));
+    CHECK(d.device_type == 1);
+    CHECK(d.fw_major == 6 && d.fw_minor == 1 && d.fw_rev == 9 && d.fw_sub == 'r');
+}
+
+static void test_decode_status(void)
+{
+    cobra_status_t s;
+    CHECK(cobra_decode_status(STATUS, sizeof STATUS, &s));
+    CHECK(s.channel == 0 && s.battery == 9 && s.mode == 0x01);
+    CHECK(s.test && !s.armed);
+}
+
+static void test_decode_modules(void)
+{
+    cobra_module_t m;
+
+    CHECK(cobra_decode_module(MOD_START, sizeof MOD_START, &m));
+    CHECK(m.id == COBRA_MODULE_START && m.is_marker);
+    CHECK(cobra_decode_module(MOD_END, sizeof MOD_END, &m));
+    CHECK(m.id == COBRA_MODULE_END && m.is_marker);
+
+    CHECK(cobra_decode_module(MOD_36A, sizeof MOD_36A, &m));
+    CHECK(m.id == 0 && !m.is_marker && m.type == COBRA_MOD_36M);
+    CHECK(strcmp(cobra_module_type_name(m.type), "36M") == 0);
+    CHECK(m.channel == 0 && !m.armed && !m.key_arm && m.signal_dbm == 7);
+    CHECK(m.batt1 == 9 && m.batt2 == 9);
+    CHECK(m.ematch && m.volts_x10 == 148 && m.dmx == 0);
+    CHECK(m.continuity == 0);
+    CHECK(m.has_parent && m.parent_id == 0);
+
+    CHECK(cobra_decode_module(MOD_36B, sizeof MOD_36B, &m));
+    CHECK(m.id == 1 && m.type == COBRA_MOD_36M && m.channel == 1);
+    CHECK(m.signal_dbm == 7 && m.has_parent && m.parent_id == 0);
+    CHECK(m.continuity == 0);   /* 0x40 in raw[8] is a type bit, not a cue */
+
+    CHECK(cobra_decode_module(MOD_18M, sizeof MOD_18M, &m));
+    CHECK(m.id == 2 && m.type == COBRA_MOD_18M && m.channel == 2);
+    CHECK(m.signal_dbm == 22 && !m.key_arm && !m.armed);
+    CHECK(m.batt1 == 8 && m.batt2 == 8);
+    CHECK(m.ematch && m.volts_x10 == 148);
+    CHECK(m.has_parent && m.parent_id == 2);
+    CHECK(m.continuity == 0);
+
+    /* Synthetic: continuity on cues 1, 7 and 18, armed bit on channel 5, key at ARM. */
+    uint8_t x[19];
+    memcpy(x, MOD_18M, sizeof x);
+    x[6] = 0x01; x[7] = 0x01; x[8] = 0x40 | 0x20; x[9] = 0x80 | 30; x[10] = 0x08; x[11] = 0x05;
+    x[18] = cobra_checksum(x, 18);
+    CHECK(cobra_decode_module(x, sizeof x, &m));
+    CHECK(m.continuity == ((1u << 0) | (1u << 6) | (1u << 17)));
+    CHECK(m.armed && m.channel == 5 && m.key_arm && m.signal_dbm == 30);
+
+    /* A 17-byte frame (the app's demo layout) has no parent id: raw[16] is the checksum. */
+    static const uint8_t DEMO[] = { 0x45,0x11,0x01,0x01,0x00,0x25,0x00,0x00,0x40,0x86,0x00,0x0e,
+                                    0x99,0x02,0x00,0x00,0xec };
+    CHECK(cobra_decode_module(DEMO, sizeof DEMO, &m));
+    CHECK(m.id == 0x25 && m.channel == 14 && !m.has_parent && !m.ematch && m.volts_x10 == 148);
+}
+
+static void test_tx_allowed(void)
+{
+    uint8_t out[COBRA_MAX_TX];
+    size_t n;
+    static const uint8_t ACK[] = { 1, 1, 0 }, FIRST[] = { 0xff, 0xff }, NEXT[] = { 0x00, 0x02 };
+
+    CHECK(cobra_build_tx(COBRA_TX_DEVINFO, NULL, 0, out, sizeof out, &n) == COBRA_TX_OK);
+    CHECK(n == 2 && out[0] == 0x61 && out[1] == 0x61);
+    CHECK(cobra_build_tx(COBRA_TX_ACK, ACK, 3, out, sizeof out, &n) == COBRA_TX_OK);
+    CHECK(n == 5 && memcmp(out, "\x31\x01\x01\x00\x33", 5) == 0);
+    CHECK(cobra_build_tx(COBRA_TX_STATUS, NULL, 0, out, sizeof out, &n) == COBRA_TX_OK);
+    CHECK(n == 2 && out[0] == 0x66 && out[1] == 0x66);
+    CHECK(cobra_build_tx(COBRA_TX_PINGBACK, NULL, 0, out, sizeof out, &n) == COBRA_TX_OK);
+    CHECK(n == 2 && out[0] == 0x60 && out[1] == 0x60);
+    CHECK(cobra_build_tx(COBRA_TX_MODULE, FIRST, 2, out, sizeof out, &n) == COBRA_TX_OK);
+    CHECK(n == 4 && memcmp(out, "\x6c\xff\xff\x6a", 4) == 0);
+    CHECK(cobra_build_tx(COBRA_TX_MODULE, NEXT, 2, out, sizeof out, &n) == COBRA_TX_OK);
+    CHECK(n == 4 && memcmp(out, "\x6c\x00\x02\x6e", 4) == 0);
+    CHECK(cobra_build_tx(COBRA_TX_REFRESH, NULL, 0, out, sizeof out, &n) == COBRA_TX_OK);
+    CHECK(n == 2 && out[0] == 0x63 && out[1] == 0x63);
+}
+
+static void test_tx_refused(void)
+{
+    uint8_t out[COBRA_MAX_TX];
+    uint8_t pl[8] = { 0 };
+    size_t n;
+
+    /* Every opcode not on the allowlist is refused, whatever the payload length. */
+    static const uint8_t allowed[] = { 0x31, 0x60, 0x61, 0x63, 0x66, 0x6c };
+    int refused = 0, total = 0;
+    for (int op = 0; op < 256; op++) {
+        if (memchr(allowed, op, sizeof allowed)) continue;
+        for (size_t len = 0; len <= 5; len++) {
+            memset(out, 0xa5, sizeof out);
+            n = 99;
+            total++;
+            if (cobra_build_tx((uint8_t)op, pl, len, out, sizeof out, &n) == COBRA_TX_REFUSED_OPCODE
+                && n == 0 && out[0] == 0xa5)
+                refused++;
+        }
+    }
+    CHECK(refused == total && total == 250 * 6);
+    CHECK(strcmp(cobra_tx_name(0x67), "?") == 0);
+
+    /* Allowed opcodes with the wrong payload length. */
+    CHECK(cobra_build_tx(0x61, pl, 1, out, sizeof out, &n) == COBRA_TX_REFUSED_LENGTH && n == 0);
+    CHECK(cobra_build_tx(0x6c, pl, 1, out, sizeof out, &n) == COBRA_TX_REFUSED_LENGTH);
+    CHECK(cobra_build_tx(0x6c, pl, 3, out, sizeof out, &n) == COBRA_TX_REFUSED_LENGTH);
+    CHECK(cobra_build_tx(0x31, pl, 1, out, sizeof out, &n) == COBRA_TX_REFUSED_LENGTH);
+    CHECK(cobra_build_tx(0x31, pl, 4, out, sizeof out, &n) == COBRA_TX_REFUSED_LENGTH);
+    CHECK(cobra_build_tx(0x6c, NULL, 2, out, sizeof out, &n) == COBRA_TX_REFUSED_LENGTH);
+
+    /* 0x31 flags other than 0/1. */
+    static const uint8_t BAD_ACK[] = { 2, 0, 0 };
+    CHECK(cobra_build_tx(0x31, BAD_ACK, 3, out, sizeof out, &n) == COBRA_TX_REFUSED_VALUE && n == 0);
+
+    /* Buffer too small. */
+    CHECK(cobra_build_tx(0x61, NULL, 0, out, 1, &n) == COBRA_TX_NO_ROOM && n == 0);
+    CHECK(strcmp(cobra_tx_result_str(COBRA_TX_REFUSED_OPCODE), "ok") != 0);
+}
+
+int main(void)
+{
+    DEVINFO[sizeof DEVINFO - 1] = cobra_checksum(DEVINFO, sizeof DEVINFO - 1);
+
+    test_checksums_of_real_frames();
+    test_reader_whole_session();
+    test_reader_resync();
+    test_reader_fragments();
+    test_assembler();
+    test_decode_notice();
+    test_decode_devinfo();
+    test_decode_status();
+    test_decode_modules();
+    test_tx_allowed();
+    test_tx_refused();
+
+    printf("%d checks, %d failed\n", passes + fails, fails);
+    printf("%s\n", fails ? "FAILED" : "ALL PASSED");
+    return fails ? 1 : 0;
+}

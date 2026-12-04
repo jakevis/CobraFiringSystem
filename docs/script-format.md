@@ -1,8 +1,8 @@
 # COBRA script file format
 
 Summarised from COBRA's public help centre (links at the bottom). This is
-the file the 18R2 reads from a USB drive. Not yet tested against a remote
-from this project.
+the file the 18R2 reads from a USB drive. A small test file
+(`examples/cobra.csv`) has been loaded successfully on firmware 6.1.9.
 
 ## The file
 
