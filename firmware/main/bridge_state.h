@@ -13,7 +13,6 @@
 #define LOG_FRAMES      50   /* raw frames kept for the page */
 #define LOG_FRAME_BYTES 40   /* bytes kept per frame (longer ones are cut and marked) */
 #define LOG_EVENTS      16   /* watchdog / connection events kept */
-#define MAX_MODULES     40   /* module walk limit (records, banks counted separately) */
 
 typedef enum {
     USB_STARTING,       /* host stack not installed yet */
@@ -48,10 +47,13 @@ typedef struct {
     bool have_notice;
     cobra_notice_t notice;      /* last 0x30 */
 
-    uint8_t n_modules;          /* from the last complete walk */
-    cobra_module_t modules[MAX_MODULES];
-    uint32_t modules_t_ms;
+    cobra_module_table_t modules;   /* merged by id; cleared on every USB open/close */
     bool walk_running;
+    uint32_t walk_t_ms;             /* when the last walk ended, 0 = none yet */
+    cobra_walk_state_t walk_end;    /* why it ended */
+    uint8_t walk_records;           /* module records it returned */
+    uint32_t walks;                 /* walks since the device was opened */
+    uint32_t refresh_t_ms;          /* last 0x63 sent, 0 = none this session */
 
     /* counters since boot */
     uint32_t rx_frames, tx_frames, rx_junk_bytes, tx_refused, tx_errors;

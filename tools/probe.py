@@ -727,7 +727,7 @@ class Probe:
             self.note(f"no 0x{rtype:02X} reply to 0x{op:02X} (try {attempt + 1}/{tries})")
         return None
 
-    def session(self, first_listen=2.0, last_listen=5.0):
+    def session(self, first_listen=2.0, last_listen=5.0, refresh=False):
         self.note(f"listening {first_listen:g} s")
         self.pump(first_listen)
         self.request(0x61, b"", 0x61, 3, 2.0)
@@ -739,6 +739,10 @@ class Probe:
             self.note("no 0x30 notice seen yet; nothing to acknowledge")
         self.request(0x66, b"", 0x41, 3, 1.5)
         self.service()
+        if refresh:
+            self.send(0x63)
+            self.note("refresh requested; waiting 3 s")
+            self.pump(3.0)
         self.walk_modules()
         self.auto = False
         self.note(f"listening {last_listen:g} s")
@@ -873,6 +877,8 @@ def main():
     ap.add_argument("--listen-only", action="store_true", help="open read-only, transmit nothing")
     ap.add_argument("--scripts", action="store_true",
                     help="after the session, read back the stored scripts (read requests only)")
+    ap.add_argument("--refresh", action="store_true",
+                    help="send the module refresh request (0x63) before walking the module list")
     ap.add_argument("--selftest", action="store_true", help="test against a simulated remote (no device)")
     ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "..", "captures", "private"))
     args = ap.parse_args()
@@ -903,7 +909,7 @@ def main():
                 while True:
                     probe.pump(3600)
             else:
-                probe.session()
+                probe.session(refresh=args.refresh)
                 if args.scripts:
                     probe.walk_scripts()
                     probe.note("listening 2 s")

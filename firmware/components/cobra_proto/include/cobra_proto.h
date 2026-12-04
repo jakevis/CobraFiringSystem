@@ -159,8 +159,8 @@ const char *cobra_rx_name(uint8_t type); /* "?" if unknown */
 /* Each decoder checks type and minimum length and returns false otherwise. */
 
 typedef struct {
-    uint8_t device;  /* raw[4]: 1 = remote status changed */
-    uint8_t module;  /* raw[5]: 1 = module data changed */
+    uint8_t device;  /* raw[4]: 1 = remote status changed (also seen as 1 with module 2) */
+    uint8_t module;  /* raw[5]: non-zero = module data changed; reads 0, 1 or 2, not a 0/1 flag */
     uint8_t fired;   /* raw[6]: 1 = fired-cue data changed */
     uint8_t extra;   /* raw[7]: meaning unknown (0x20 so far) */
 } cobra_notice_t;
@@ -205,6 +205,87 @@ typedef struct {
 } cobra_module_t;
 bool cobra_decode_module(const uint8_t *f, size_t n, cobra_module_t *out);
 const char *cobra_module_type_name(cobra_module_type_t t);
+
+/* ---------------------------------------------------------- acknowledgement */
+
+/*
+ * The 0x30 bytes 4-6 are not plain 0/1 flags (the module byte reads 0, 1 or
+ * 2 and changes by itself). Acks have only ever been sent with 0/1 values,
+ * so: a byte that is exactly 1 is acknowledged with 1, anything else with 0.
+ * Returns false (send no ack) when no byte is exactly 1.
+ */
+bool cobra_ack_payload(const cobra_notice_t *n, uint8_t out[3]);
+
+/* ------------------------------------------------------------- module table */
+
+/*
+ * Merge-by-id store of module records. Walks with 0x6C do not reliably return
+ * every module (verified.md, "Continuity and module list behaviour"), so a
+ * walk only updates the entries it returned; the rest keep their last record
+ * and age. Markers (FFFE/FFFF) are never stored.
+ */
+#define COBRA_TABLE_MAX         40       /* records (banks counted separately) */
+#define COBRA_MODULE_STALE_MS   30000u   /* not heard this long: shown as "not heard recently" */
+#define COBRA_MODULE_DROP_MS    300000u  /* not heard this long: removed from the table */
+
+typedef struct {
+    cobra_module_t rec;   /* latest record for this id */
+    uint32_t heard_ms;    /* when that record arrived */
+} cobra_module_entry_t;
+
+typedef struct {
+    uint8_t n;                               /* entries in use, sorted by id */
+    cobra_module_entry_t e[COBRA_TABLE_MAX];
+    uint32_t refused;                        /* new ids not stored because the table was full */
+} cobra_module_table_t;
+
+void cobra_table_clear(cobra_module_table_t *t);
+/* Insert or update by id. Markers are ignored (returns false); a new id with
+   the table full is refused (returns false, refused++). */
+bool cobra_table_merge(cobra_module_table_t *t, const cobra_module_t *m, uint32_t now_ms);
+/* Drop entries not heard for COBRA_MODULE_DROP_MS or more; returns how many. */
+unsigned cobra_table_age(cobra_module_table_t *t, uint32_t now_ms);
+bool cobra_entry_stale(const cobra_module_entry_t *e, uint32_t now_ms);
+unsigned cobra_table_stale_count(const cobra_module_table_t *t, uint32_t now_ms);
+
+/* -------------------------------------------------------------- module walk */
+
+/*
+ * One walk: ask for 0xFFFF, then send back each returned id. The walk ends on
+ * the FFFF end marker, on an id already returned in this walk, on no reply
+ * (the caller decides the timeout and calls cobra_walk_no_reply), or after
+ * COBRA_WALK_MAX_REPLIES replies. Every module record it returns is merged
+ * into the table as it arrives, including the repeated one that ends it.
+ */
+#define COBRA_WALK_MAX_REPLIES (COBRA_TABLE_MAX + 2)   /* records plus the two markers */
+
+typedef enum {
+    COBRA_WALK_IDLE = 0,
+    COBRA_WALK_RUNNING,    /* ask for `next_id` */
+    COBRA_WALK_END_MARKER, /* FFFF end marker */
+    COBRA_WALK_REPEAT,     /* an id came back twice */
+    COBRA_WALK_NO_REPLY,   /* caller's timeout */
+    COBRA_WALK_CAP,        /* COBRA_WALK_MAX_REPLIES reached */
+} cobra_walk_state_t;
+
+typedef struct {
+    cobra_walk_state_t state;
+    uint16_t next_id;                         /* id to send in the next 0x6C */
+    uint8_t n_seen;                           /* replies in this walk (markers included) */
+    uint16_t seen[COBRA_WALK_MAX_REPLIES];
+    uint8_t n_records;                        /* module records (not markers) merged */
+    bool saw_start;                           /* FFFE marker came back */
+} cobra_walk_t;
+
+/* Start a walk: the first request is for 0xFFFF (w->next_id). */
+void cobra_walk_start(cobra_walk_t *w);
+/* Feed one decoded 0x45 reply. Returns the new state; while RUNNING, send
+   0x6C with w->next_id. Replies while not RUNNING are ignored. */
+cobra_walk_state_t cobra_walk_reply(cobra_walk_t *w, cobra_module_table_t *t,
+                                    const cobra_module_t *m, uint32_t now_ms);
+void cobra_walk_no_reply(cobra_walk_t *w);
+bool cobra_walk_running(const cobra_walk_t *w);
+const char *cobra_walk_state_str(cobra_walk_state_t s);
 
 #ifdef __cplusplus
 }

@@ -20,6 +20,7 @@
 #include "bridge_state.h"
 #include "cobra_proto.h"
 #include "esp_log.h"
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
@@ -38,8 +39,14 @@ static const char *TAG = "usb";
 #define DEVINFO_RETRY_MS   2000
 #define STATUS_RETRY_MS    500
 #define STATUS_TRIES       4
-#define WALK_STALL_MS      3000
-#define WALK_RESTARTS      2
+#define WALK_REPLY_MS      1500  /* no 0x45 this long after a 0x6C: the walk ends ("no reply") */
+#define NOTICE_STATUS_MS   2000  /* at most one heartbeat-triggered status request this often */
+#define AGE_EVERY_MS       1000  /* how often the module table is aged */
+
+/* Module list timing (main/Kconfig.projbuild). */
+#define REFRESH_WAIT_MS      ((uint32_t)CONFIG_BRIDGE_REFRESH_WAIT_MS)
+#define WALK_MIN_INTERVAL_MS ((uint32_t)CONFIG_BRIDGE_WALK_MIN_INTERVAL_MS)
+#define PERIODIC_REFRESH_MS  ((uint32_t)CONFIG_BRIDGE_PERIODIC_REFRESH_S * 1000u)
 #define PORT_OFF_MS        1000  /* root port power-off time when re-enumerating */
 #define OPEN_TIMEOUT_MS    1000
 
@@ -114,11 +121,17 @@ typedef struct {
     int status_tries;
     uint32_t status_sent_ms;
 
-    bool walking;
-    int walk_restarts;
-    uint32_t walk_sent_ms;
-    uint8_t n_walk;
-    cobra_module_t walk[MAX_MODULES];
+    /* Module list: refresh at connect, wait, walk; then walk on heartbeats. */
+    cobra_walk_t walk;
+    uint32_t walk_sent_ms;       /* last 0x6C sent */
+    uint32_t walk_started_ms;    /* for the heartbeat rate limit */
+    bool first_walk_done;        /* heartbeat walks only start after the first walk */
+    bool refresh_waiting;        /* 0x63 queued or sent; walk when walk_due_ms passes */
+    bool refresh_sent;
+    uint32_t walk_due_ms;
+    uint32_t refresh_ms;         /* last 0x63 sent */
+    uint32_t notice_status_ms;   /* last heartbeat-triggered status request */
+    uint32_t aged_ms;
 } session_t;
 
 static void hex(char *out, size_t cap, const uint8_t *b, size_t n)
@@ -156,6 +169,11 @@ static void bridge_transmit(session_t *s, uint8_t op, const uint8_t *payload, si
         ESP_LOGE(TAG, "TX %s failed: %s", h, esp_err_to_name(err));
         bridge_state_lock()->tx_errors++;
         bridge_state_unlock();
+        /* A failed refresh still starts the wait: the walk after it works without one. */
+        if (op == COBRA_TX_REFRESH) {
+            s->refresh_sent = true;
+            s->walk_due_ms = s->last_tx_ms + REFRESH_WAIT_MS;
+        }
         return;
     }
     ESP_LOGI(TAG, "TX %s  (%s)", h, cobra_tx_name(op));
@@ -166,6 +184,13 @@ static void bridge_transmit(session_t *s, uint8_t op, const uint8_t *payload, si
     if (op == COBRA_TX_DEVINFO) s->devinfo_sent_ms = s->last_tx_ms;
     if (op == COBRA_TX_STATUS) s->status_sent_ms = s->last_tx_ms;
     if (op == COBRA_TX_MODULE) s->walk_sent_ms = s->last_tx_ms;
+    if (op == COBRA_TX_REFRESH) {
+        s->refresh_sent = true;
+        s->refresh_ms = s->last_tx_ms;
+        s->walk_due_ms = s->last_tx_ms + REFRESH_WAIT_MS;
+        bridge_state_lock()->refresh_t_ms = s->last_tx_ms;
+        bridge_state_unlock();
+    }
 }
 
 static bool queued(const session_t *s, uint8_t op)
@@ -203,31 +228,45 @@ static void request_module(session_t *s, uint16_t id)
     enqueue(s, COBRA_TX_MODULE, p, 2);
 }
 
-static void start_walk(session_t *s)
+static bool walking(const session_t *s)
 {
-    s->walking = true;
-    s->n_walk = 0;
-    s->walk_sent_ms = bridge_now_ms();
-    bridge_state_lock()->walk_running = true;
-    bridge_state_unlock();
-    request_module(s, COBRA_MODULE_END);   /* 0xFFFF asks for the first record */
+    return cobra_walk_running(&s->walk);
 }
 
-static void end_walk(session_t *s, bool complete)
+static void start_walk(session_t *s, const char *why)
 {
-    s->walking = false;
+    cobra_walk_start(&s->walk);
+    s->walk_sent_ms = s->walk_started_ms = bridge_now_ms();
+    bridge_state_lock()->walk_running = true;
+    bridge_state_unlock();
+    ESP_LOGI(TAG, "module walk (%s)", why);
+    request_module(s, s->walk.next_id);   /* 0xFFFF asks for the first record */
+}
+
+static void end_walk(session_t *s)
+{
+    s->first_walk_done = true;
     bridge_state_t *st = bridge_state_lock();
     st->walk_running = false;
-    if (complete) {
-        st->n_modules = s->n_walk;
-        memcpy(st->modules, s->walk, sizeof(cobra_module_t) * s->n_walk);
-        st->modules_t_ms = bridge_now_ms();
-    }
+    st->walk_t_ms = bridge_now_ms();
+    st->walk_end = s->walk.state;
+    st->walk_records = s->walk.n_records;
+    st->walks++;
+    uint8_t n = st->modules.n;
+    uint32_t refused = st->modules.refused;
     bridge_state_unlock();
-    if (complete) {
-        s->walk_restarts = 0;
-        ESP_LOGI(TAG, "module walk complete: %u record(s)", s->n_walk);
-    }
+    ESP_LOGI(TAG, "module walk ended (%s): %u record(s) returned, %u in the table",
+             cobra_walk_state_str(s->walk.state), s->walk.n_records, n);
+    if (refused) ESP_LOGW(TAG, "module table full: %" PRIu32 " record(s) not stored", refused);
+}
+
+/* Refresh (0x63), then walk once REFRESH_WAIT_MS has passed since it was sent. */
+static void request_refresh(session_t *s)
+{
+    if (s->refresh_waiting) return;
+    s->refresh_waiting = true;
+    s->refresh_sent = false;
+    enqueue(s, COBRA_TX_REFRESH, NULL, 0);
 }
 
 static void request_status(session_t *s)
@@ -241,43 +280,31 @@ static void request_status(session_t *s)
 
 static void on_notice(session_t *s, const cobra_notice_t *n)
 {
-    if (!(n->device || n->module || n->fired)) return;
-    if (n->device > 1 || n->module > 1 || n->fired > 1) {
-        ESP_LOGW(TAG, "0x30 flags %u %u %u are not 0/1; not acknowledging", n->device, n->module, n->fired);
-        return;
+    uint8_t ack[3];
+    if (cobra_ack_payload(n, ack)) enqueue(s, COBRA_TX_ACK, ack, 3);   /* only 0/1 values, see cobra_proto.h */
+    if (!s->devinfo_ok) return;          /* the connect sequence follows device info anyway */
+
+    uint32_t now = bridge_now_ms();
+    if (n->device && now - s->notice_status_ms >= NOTICE_STATUS_MS) {
+        s->notice_status_ms = now;
+        request_status(s);
     }
-    uint8_t ack[3] = { n->device, n->module, n->fired };
-    enqueue(s, COBRA_TX_ACK, ack, 3);
-    if (!s->devinfo_ok) return;          /* full read follows device info anyway */
-    if (n->device) request_status(s);
-    if (n->module && !s->walking) start_walk(s);
+    /* Module byte non-zero (it reads 1 or 2): walk again, without a refresh, rate-limited. */
+    if (n->module && s->first_walk_done && !walking(s) && !s->refresh_waiting &&
+        now - s->walk_started_ms >= WALK_MIN_INTERVAL_MS)
+        start_walk(s, "heartbeat module byte set");
     /* fired-cue flag: not handled in this milestone (0x42 retrieval is unknown) */
 }
 
 static void on_module(session_t *s, const uint8_t *f, size_t len)
 {
     cobra_module_t m;
-    if (!s->walking || !cobra_decode_module(f, len, &m)) return;
-    if (m.id == COBRA_MODULE_END) {
-        end_walk(s, true);
-        return;
-    }
-    if (m.id != COBRA_MODULE_START) {
-        for (int i = 0; i < s->n_walk; i++) {
-            if (s->walk[i].id == m.id) {
-                ESP_LOGW(TAG, "module walk: id 0x%04X repeated, stopping", m.id);
-                end_walk(s, true);
-                return;
-            }
-        }
-        if (s->n_walk == MAX_MODULES) {
-            ESP_LOGW(TAG, "module walk: %d-record limit reached, stopping", MAX_MODULES);
-            end_walk(s, true);
-            return;
-        }
-        s->walk[s->n_walk++] = m;
-    }
-    request_module(s, m.id);   /* ask for the record after this one */
+    if (!walking(s) || !cobra_decode_module(f, len, &m)) return;
+    bridge_state_t *st = bridge_state_lock();
+    cobra_walk_state_t ws = cobra_walk_reply(&s->walk, &st->modules, &m, bridge_now_ms());
+    bridge_state_unlock();
+    if (ws == COBRA_WALK_RUNNING) request_module(s, s->walk.next_id);   /* the record after this one */
+    else end_walk(s);
 }
 
 static void on_frame(const uint8_t *f, size_t len, void *ctx)
@@ -340,8 +367,8 @@ static void on_frame(const uint8_t *f, size_t len, void *ctx)
             s->devinfo_ok = true;
             ESP_LOGI(TAG, "remote: type %u, firmware %u.%u.%u%c", u.d.device_type, u.d.fw_major,
                      u.d.fw_minor, u.d.fw_rev, u.d.fw_sub >= 0x21 && u.d.fw_sub < 0x7f ? u.d.fw_sub : '?');
-            request_status(s);
-            if (!s->walking) start_walk(s);
+            request_status(s);   /* connect: device info, status, refresh, wait, walk */
+            request_refresh(s);
         }
         break;
     case 4:
@@ -366,15 +393,48 @@ static void timers(session_t *s, uint32_t now)
         }
     }
 
-    if (s->walking && !queued(s, COBRA_TX_MODULE) && now - s->walk_sent_ms >= WALK_STALL_MS) {
-        end_walk(s, false);
-        if (s->walk_restarts++ < WALK_RESTARTS) {
-            ESP_LOGW(TAG, "module walk stalled, restarting");
-            start_walk(s);
-        } else {
-            ESP_LOGW(TAG, "module walk stalled %d times, waiting for the next change notice", WALK_RESTARTS + 1);
-        }
+    if (walking(s) && !queued(s, COBRA_TX_MODULE) && now - s->walk_sent_ms >= WALK_REPLY_MS) {
+        cobra_walk_no_reply(&s->walk);
+        end_walk(s);
     }
+
+    if (s->refresh_waiting && !s->refresh_sent && !queued(s, COBRA_TX_REFRESH))
+        enqueue(s, COBRA_TX_REFRESH, NULL, 0);   /* dropped from a full queue: try again */
+
+    if (s->refresh_waiting && s->refresh_sent && !walking(s) && (int32_t)(now - s->walk_due_ms) >= 0) {
+        s->refresh_waiting = false;
+        start_walk(s, "after refresh");
+    }
+
+#if CONFIG_BRIDGE_PERIODIC_REFRESH_S > 0
+    if (s->first_walk_done && !s->refresh_waiting && !walking(s) && now - s->refresh_ms >= PERIODIC_REFRESH_MS) {
+        ESP_LOGI(TAG, "periodic module refresh");
+        request_refresh(s);
+    }
+#endif
+
+    if (now - s->aged_ms >= AGE_EVERY_MS) {
+        s->aged_ms = now;
+        unsigned dropped = cobra_table_age(&bridge_state_lock()->modules, now);
+        bridge_state_unlock();
+        if (dropped)
+            ESP_LOGW(TAG, "%u module record(s) dropped: not heard for %u s", dropped,
+                     (unsigned)(COBRA_MODULE_DROP_MS / 1000));
+    }
+}
+
+/* The module list belongs to one connection: cleared on every open and close. */
+static void reset_modules(void)
+{
+    bridge_state_t *st = bridge_state_lock();
+    cobra_table_clear(&st->modules);
+    st->walk_running = false;
+    st->walk_t_ms = 0;
+    st->walk_end = COBRA_WALK_IDLE;
+    st->walk_records = 0;
+    st->walks = 0;
+    st->refresh_t_ms = 0;
+    bridge_state_unlock();
 }
 
 typedef enum { END_DISCONNECTED, END_WATCHDOG } session_end_t;
@@ -517,6 +577,7 @@ static void cobra_task(void *arg)
         cdc_acm_host_desc_print(s.dev);
         setup_line(&s);
 
+        reset_modules();
         bridge_state_t *st = bridge_state_lock();
         st->usb = USB_OPEN;
         st->vid = vid;
@@ -533,6 +594,7 @@ static void cobra_task(void *arg)
         session_end_t end = run_session(&s);
         bool heard = s.last_frame_ms != 0;
         close_device(&s);
+        reset_modules();
         uint32_t lost = (uint32_t)atomic_exchange(&s_rx_overflow, 0);
         if (lost) ESP_LOGW(TAG, "%" PRIu32 " received byte(s) were lost (rx buffer full)", lost);
 

@@ -2,8 +2,11 @@
  * Renders the diagnostics page on the host from the verified session frames,
  * for reviewing the layout without hardware:
  *     make -C firmware/test page      -> firmware/test/build/page.html
- * The state is filled by the same decoders the firmware uses; timestamps and
- * counters are made up.
+ * The state is filled by the same decoders and module walk/merge code the
+ * firmware uses. The module table shows one fresh module (36M, continuity on
+ * cues 2 and 18 on bank A) and one stale one (18M, not heard for 42 s, wire on
+ * cue 1). Frames are the verified ones; timestamps, counters and the
+ * continuity on the 36M are made up.
  */
 #include <stdio.h>
 #include <string.h>
@@ -40,6 +43,42 @@ static void write_file(void *ctx, const char *d, size_t n)
 #define F(t, tx, ...) do { static const uint8_t b[] = { __VA_ARGS__ }; frame(t, tx, b, sizeof b); \
                            if (!(tx)) last = b, lastn = sizeof b; } while (0)
 
+/* Real module records (verified.md). A cont row overrides the low six bits of bytes 6-8
+   (continuity); a first value of 0xff keeps the record as it is. */
+static const uint8_t REC_36A[] = { 0x45,0x13,0x01,0x01,0x00,0x00,0x80,0x00,0x00,0x07,0x00,0x00,0x99,0x0a,0x00,0x00,0x00,0xa4,0x28 };
+static const uint8_t REC_36B[] = { 0x45,0x13,0x01,0x01,0x00,0x01,0x80,0x00,0x40,0x07,0x00,0x01,0x99,0x0a,0x00,0x00,0x00,0xa4,0x6a };
+static const uint8_t REC_18M[] = { 0x45,0x13,0x01,0x01,0x00,0x02,0x00,0x00,0x40,0x16,0x00,0x02,0x88,0x0a,0x00,0x00,0x02,0xa4,0xec };
+static const uint8_t REC_START[] = { 0x45,0x13,0x01,0x01,0xff,0xfe,0,0,0,0,0,0,0,0,0,0xff,0xff,0xa4,0xf9 };
+static const uint8_t REC_END[] = { 0x45,0x13,0x01,0x01,0xff,0xff,0,0,0,0,0,0,0,0,0,0xff,0xff,0xa4,0xfa };
+
+/* One walk through the same core code the firmware uses: TX 6c <id>, RX record, ... */
+static void walk(uint32_t t, const uint8_t *const *recs, const uint8_t (*cont)[3], size_t n)
+{
+    cobra_walk_t w;
+    cobra_walk_start(&w);
+    for (size_t i = 0; i < n && cobra_walk_running(&w); i++, t += 300) {
+        uint8_t tx[4] = { 0x6c, (uint8_t)(w.next_id >> 8), (uint8_t)w.next_id, 0 };
+        tx[3] = cobra_checksum(tx, 3);
+        frame(t, true, tx, sizeof tx);
+        uint8_t rx[19];
+        memcpy(rx, recs[i], sizeof rx);
+        if (cont && cont[i][0] != 0xff) {
+            rx[6] = (uint8_t)((rx[6] & 0xC0) | cont[i][0]);
+            rx[7] = (uint8_t)((rx[7] & 0xC0) | cont[i][1]);
+            rx[8] = (uint8_t)((rx[8] & 0xC0) | cont[i][2]);
+            rx[18] = cobra_checksum(rx, 18);
+        }
+        frame(t + 1, false, rx, sizeof rx);
+        cobra_module_t m;
+        cobra_decode_module(rx, sizeof rx, &m);
+        cobra_walk_reply(&w, &st.modules, &m, t + 1);
+    }
+    st.walk_t_ms = t - 299;
+    st.walk_end = w.state;
+    st.walk_records = w.n_records;
+    st.walks++;
+}
+
 int main(int argc, char **argv)
 {
     const uint8_t *last = NULL;
@@ -48,34 +87,38 @@ int main(int argc, char **argv)
     devinfo[18] = cobra_checksum(devinfo, 18);
 
     event(2100, "opened 2504:0300");
-    F(2400, true, 0x61, 0x61);
-    frame(2402, false, devinfo, sizeof devinfo);
+    event(1400000, "watchdog: no valid frame for 5 s; closing and re-opening");
+    event(1400400, "opened 2504:0300");
+
+    /* Connect: device info, ack, status, pingback, refresh, wait 5 s, walk. */
+    F(1400700, true, 0x61, 0x61);
+    frame(1400702, false, devinfo, sizeof devinfo);
     cobra_decode_devinfo(devinfo, sizeof devinfo, &st.devinfo);
     st.have_devinfo = true;
-    F(2700, true, 0x31,0x01,0x01,0x00,0x33);
-    F(3000, true, 0x66, 0x66);
-    F(3001, false, 0x41,0x10,0x01,0x01,0x00,0x00,0x09,0x01,0x00,0x00,0x00,0x00,0x01,0x00,0x65,0xc3);
+    F(1401000, true, 0x31,0x01,0x01,0x00,0x33);
+    F(1401300, true, 0x66, 0x66);
+    F(1401301, false, 0x41,0x10,0x01,0x01,0x00,0x00,0x09,0x01,0x00,0x00,0x00,0x00,0x01,0x00,0x65,0xc3);
     st.have_status = cobra_decode_status(last, lastn, &st.status);
-    st.status_t_ms = 3001;
-    F(3300, true, 0x60, 0x60);
-    F(3600, true, 0x6c,0xff,0xff,0x6a);
-    F(3601, false, 0x45,0x13,0x01,0x01,0xff,0xfe,0,0,0,0,0,0,0,0,0,0xff,0xff,0xa4,0xf9);
-    F(3900, true, 0x6c,0xff,0xfe,0x69);
-    F(3901, false, 0x45,0x13,0x01,0x01,0x00,0x00,0x80,0x00,0x00,0x07,0x00,0x00,0x99,0x0a,0x00,0x00,0x00,0xa4,0x28);
-    cobra_decode_module(last, lastn, &st.modules[st.n_modules++]);
-    F(4200, true, 0x6c,0x00,0x00,0x6c);
-    F(4201, false, 0x45,0x13,0x01,0x01,0x00,0x01,0x80,0x00,0x40,0x07,0x00,0x01,0x99,0x0a,0x00,0x00,0x00,0xa4,0x6a);
-    cobra_decode_module(last, lastn, &st.modules[st.n_modules++]);
-    F(4500, true, 0x6c,0x00,0x01,0x6d);
-    F(4501, false, 0x45,0x13,0x01,0x01,0x00,0x02,0x00,0x00,0x40,0x16,0x00,0x02,0x88,0x0a,0x00,0x00,0x02,0xa4,0xec);
-    cobra_decode_module(last, lastn, &st.modules[st.n_modules++]);
-    F(4800, true, 0x6c,0x00,0x02,0x6e);
-    F(4801, false, 0x45,0x13,0x01,0x01,0xff,0xff,0,0,0,0,0,0,0,0,0,0xff,0xff,0xa4,0xfa);
-    st.modules_t_ms = 4801;
-    F(5100, false, 0x30,0x09,0x01,0x01,0x00,0x00,0x00,0x20,0x5b);
+    st.status_t_ms = 1401301;
+    F(1401600, true, 0x60, 0x60);
+    F(1401900, true, 0x63, 0x63);
+    st.refresh_t_ms = 1401900;
+    {   /* After the refresh only the 36M is back: FFFE, 0, 1, FFFF. */
+        const uint8_t *r[] = { REC_START, REC_36A, REC_36B, REC_END };
+        walk(1406900, r, NULL, 4);
+    }
+    {   /* Heartbeat module byte 2 later: rotating queue 2, 0, 1, 2. 18M with a wire on cue 1. */
+        const uint8_t *r[] = { REC_18M, REC_36A, REC_36B, REC_18M };
+        const uint8_t c[][3] = { { 0x01, 0x00, 0x00 }, { 0x00, 0x00, 0x00 }, { 0x00, 0x00, 0x00 }, { 0x01, 0x00, 0x00 } };
+        walk(1487900, r, c, 4);
+    }
+    {   /* Latest walk: 0, 1, 0 - the 18M was left out and goes stale (42 s). 36M bank A: cues 2 and 18. */
+        const uint8_t *r[] = { REC_36A, REC_36B, REC_36A };
+        const uint8_t c[][3] = { { 0x02, 0x00, 0x20 }, { 0xff, 0, 0 }, { 0x02, 0x00, 0x20 } };
+        walk(1527800, r, c, 3);
+    }
+    F(1530000, false, 0x30,0x09,0x01,0x01,0x00,0x02,0x00,0x20,0x5d);
     st.have_notice = cobra_decode_notice(last, lastn, &st.notice);
-    event(1500000, "watchdog: no valid frame for 5 s; closing and re-opening");
-    event(1500400, "opened 2504:0300");
 
     st.usb = USB_OPEN;
     st.vid = 0x2504;
@@ -83,7 +126,7 @@ int main(int argc, char **argv)
     st.opens = 2;
     st.rx_frames = 1534; st.tx_frames = 41; st.rx_by_type_notice = 1520; st.rx_by_type_status = 3;
     st.rx_by_type_module = 10; st.rx_by_type_devinfo = 1; st.watchdog_trips = 1;
-    st.last_rx_ms = 1530100;
+    st.last_rx_ms = 1530000;
 
     FILE *f = fopen(argc > 1 ? argv[1] : "page.html", "w");
     if (!f) return 1;

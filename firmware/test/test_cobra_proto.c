@@ -479,6 +479,221 @@ static void test_tx_refused(void)
     CHECK(strcmp(cobra_tx_result_str(COBRA_TX_REFUSED_OPCODE), "ok") != 0);
 }
 
+/* ------------------------------------------------- module table, walk, ack */
+
+/* Decoded record for id 0, 1, 2 (the real frames) or a marker. */
+static cobra_module_t rec(uint16_t id)
+{
+    cobra_module_t m;
+    memset(&m, 0, sizeof m);
+    switch (id) {
+    case 0:                  cobra_decode_module(MOD_36A, sizeof MOD_36A, &m); break;
+    case 1:                  cobra_decode_module(MOD_36B, sizeof MOD_36B, &m); break;
+    case 2:                  cobra_decode_module(MOD_18M, sizeof MOD_18M, &m); break;
+    case COBRA_MODULE_START: cobra_decode_module(MOD_START, sizeof MOD_START, &m); break;
+    case COBRA_MODULE_END:   cobra_decode_module(MOD_END, sizeof MOD_END, &m); break;
+    default: {
+        uint8_t x[19];
+        memcpy(x, MOD_18M, sizeof x);
+        x[4] = (uint8_t)(id >> 8);
+        x[5] = (uint8_t)id;
+        x[18] = cobra_checksum(x, 18);
+        cobra_decode_module(x, sizeof x, &m);
+    }
+    }
+    return m;
+}
+
+/* Run one walk whose replies are ids[]; checks each request carries the last id. */
+static cobra_walk_state_t walk(cobra_module_table_t *t, const uint16_t *ids, size_t n, uint32_t now,
+                               cobra_walk_t *w)
+{
+    cobra_walk_start(w);
+    CHECK(w->next_id == 0xFFFF && cobra_walk_running(w));
+    uint16_t prev = 0xFFFF;
+    for (size_t i = 0; i < n; i++) {
+        CHECK(cobra_walk_running(w) && w->next_id == prev);
+        cobra_module_t m = rec(ids[i]);
+        cobra_walk_reply(w, t, &m, now);
+        prev = ids[i];
+    }
+    return w->state;
+}
+#define WALK(t, now, w, ...) \
+    walk(t, (const uint16_t[]){ __VA_ARGS__ }, sizeof((const uint16_t[]){ __VA_ARGS__ }) / sizeof(uint16_t), now, w)
+
+static const cobra_module_entry_t *entry(const cobra_module_table_t *t, uint16_t id)
+{
+    for (int i = 0; i < t->n; i++)
+        if (t->e[i].rec.id == id) return &t->e[i];
+    return NULL;
+}
+
+static void test_walk_merge_real_examples(void)
+{
+    /* The four walks seen on hardware without a refresh: no markers, rotating
+       start, a module left out. Merged in order they give modules 0, 1, 2. */
+    static cobra_module_table_t t;
+    cobra_walk_t w;
+    cobra_table_clear(&t);
+
+    CHECK(WALK(&t, 1000, &w, 0, 2, 0) == COBRA_WALK_REPEAT);
+    CHECK(w.n_records == 2 && !w.saw_start);
+    CHECK(t.n == 2 && t.e[0].rec.id == 0 && t.e[1].rec.id == 2);
+
+    CHECK(WALK(&t, 6000, &w, 0, 1, 0) == COBRA_WALK_REPEAT);
+    CHECK(w.n_records == 2);
+    CHECK(t.n == 3 && t.e[0].rec.id == 0 && t.e[1].rec.id == 1 && t.e[2].rec.id == 2);
+    CHECK(entry(&t, 2)->heard_ms == 1000);   /* not returned: left alone */
+    CHECK(entry(&t, 0)->heard_ms == 6000 && entry(&t, 1)->heard_ms == 6000);
+
+    CHECK(WALK(&t, 11000, &w, 2, 0, 1, 2) == COBRA_WALK_REPEAT);
+    CHECK(w.n_records == 3 && t.n == 3);
+
+    CHECK(WALK(&t, 16000, &w, 2, 2) == COBRA_WALK_REPEAT);
+    CHECK(w.n_records == 1 && t.n == 3);
+    CHECK(entry(&t, 0)->heard_ms == 11000 && entry(&t, 1)->heard_ms == 11000 &&
+          entry(&t, 2)->heard_ms == 16000);
+
+    /* The stored records are the real ones. */
+    CHECK(entry(&t, 0)->rec.type == COBRA_MOD_36M && entry(&t, 1)->rec.channel == 1);
+    CHECK(entry(&t, 2)->rec.type == COBRA_MOD_18M && entry(&t, 2)->rec.signal_dbm == 22);
+    CHECK(t.e[0].rec.id == 0 && t.e[1].rec.id == 1 && t.e[2].rec.id == 2);   /* sorted */
+
+    /* A walk updates the record itself, not only the time. */
+    uint8_t x[19];
+    memcpy(x, MOD_18M, sizeof x);
+    x[6] = 0x01;                              /* continuity on cue 1 */
+    x[18] = cobra_checksum(x, 18);
+    cobra_module_t m;
+    CHECK(cobra_decode_module(x, sizeof x, &m));
+    cobra_walk_start(&w);
+    CHECK(cobra_walk_reply(&w, &t, &m, 17000) == COBRA_WALK_RUNNING && w.next_id == 2);
+    CHECK(entry(&t, 2)->rec.continuity == 1u && entry(&t, 2)->heard_ms == 17000 && t.n == 3);
+}
+
+static void test_walk_markers(void)
+{
+    static cobra_module_table_t t;
+    cobra_walk_t w;
+    cobra_table_clear(&t);
+
+    /* After a refresh: FFFE, records, FFFF. Only the 36M had reported again. */
+    CHECK(WALK(&t, 500, &w, 0xFFFE, 0, 1, 0xFFFF) == COBRA_WALK_END_MARKER);
+    CHECK(w.saw_start && w.n_records == 2);
+    CHECK(t.n == 2 && !entry(&t, 0xFFFE) && !entry(&t, 0xFFFF));
+
+    /* The full verified session: three modules, markers never stored. */
+    CHECK(WALK(&t, 600, &w, 0xFFFE, 0, 1, 2, 0xFFFF) == COBRA_WALK_END_MARKER);
+    CHECK(t.n == 3 && w.n_records == 3);
+    for (int i = 0; i < t.n; i++) CHECK(!t.e[i].rec.is_marker && t.e[i].rec.id < 0xFFFE);
+
+    /* Merging a marker directly is refused. */
+    cobra_module_t m = rec(0xFFFF);
+    CHECK(!cobra_table_merge(&t, &m, 700) && t.n == 3);
+    m = rec(0xFFFE);
+    CHECK(!cobra_table_merge(&t, &m, 700) && t.n == 3);
+
+    /* Replies after the walk ended are ignored. */
+    m = rec(2);
+    CHECK(cobra_walk_reply(&w, &t, &m, 9999) == COBRA_WALK_END_MARKER);
+    CHECK(entry(&t, 2)->heard_ms == 600);
+
+    /* No reply ends the walk, keeping what was merged. */
+    cobra_table_clear(&t);
+    CHECK(WALK(&t, 800, &w, 1) == COBRA_WALK_RUNNING);
+    cobra_walk_no_reply(&w);
+    CHECK(w.state == COBRA_WALK_NO_REPLY && !cobra_walk_running(&w) && t.n == 1);
+    CHECK(strcmp(cobra_walk_state_str(COBRA_WALK_NO_REPLY), "?") != 0);
+}
+
+static void test_walk_repeat_and_cap(void)
+{
+    static cobra_module_table_t t;
+    cobra_walk_t w;
+    cobra_table_clear(&t);
+
+    /* A repeated id ends the walk even if it is not the first one. */
+    CHECK(WALK(&t, 100, &w, 2, 0, 1, 0) == COBRA_WALK_REPEAT);
+    CHECK(w.n_seen == 3 && w.n_records == 3);
+
+    /* A queue that never repeats and never ends stops at the reply cap. */
+    cobra_table_clear(&t);
+    cobra_walk_start(&w);
+    uint16_t id = 0;
+    while (cobra_walk_running(&w) && id < 1000) {
+        cobra_module_t m = rec(id++);
+        cobra_walk_reply(&w, &t, &m, 100);
+    }
+    CHECK(w.state == COBRA_WALK_CAP && id == COBRA_WALK_MAX_REPLIES);
+    CHECK(t.n == COBRA_TABLE_MAX && t.refused == COBRA_WALK_MAX_REPLIES - COBRA_TABLE_MAX);
+    for (int i = 1; i < t.n; i++) CHECK(t.e[i - 1].rec.id < t.e[i].rec.id);
+}
+
+static void test_table_ageing(void)
+{
+    static cobra_module_table_t t;
+    cobra_walk_t w;
+    cobra_table_clear(&t);
+    const uint32_t T0 = 4000000000u;   /* near the 32-bit wrap of the ms clock */
+
+    CHECK(WALK(&t, T0, &w, 0, 1, 0) == COBRA_WALK_REPEAT);
+    CHECK(WALK(&t, T0 + 20000, &w, 2, 2) == COBRA_WALK_REPEAT);
+
+    /* Stale at exactly 30 s, not before. */
+    CHECK(!cobra_entry_stale(entry(&t, 0), T0 + COBRA_MODULE_STALE_MS - 1));
+    CHECK(cobra_entry_stale(entry(&t, 0), T0 + COBRA_MODULE_STALE_MS));
+    CHECK(!cobra_entry_stale(entry(&t, 2), T0 + COBRA_MODULE_STALE_MS));
+    CHECK(cobra_table_stale_count(&t, T0 + COBRA_MODULE_STALE_MS) == 2);
+    CHECK(cobra_table_stale_count(&t, T0 + 20000 + COBRA_MODULE_STALE_MS) == 3);
+
+    /* Stale entries are kept until 5 minutes. */
+    CHECK(cobra_table_age(&t, T0 + COBRA_MODULE_DROP_MS - 1) == 0 && t.n == 3);
+    CHECK(cobra_table_age(&t, T0 + COBRA_MODULE_DROP_MS) == 2 && t.n == 1);   /* crosses the wrap */
+    CHECK(t.e[0].rec.id == 2);
+
+    /* Heard again: fresh. */
+    CHECK(WALK(&t, T0 + COBRA_MODULE_DROP_MS + 1000, &w, 2, 2) == COBRA_WALK_REPEAT);
+    CHECK(!cobra_entry_stale(entry(&t, 2), T0 + COBRA_MODULE_DROP_MS + 1000));
+    CHECK(cobra_table_age(&t, T0 + 20000 + COBRA_MODULE_DROP_MS) == 0 && t.n == 1);
+
+    cobra_table_clear(&t);
+    CHECK(t.n == 0);
+}
+
+static void test_ack_rule(void)
+{
+    uint8_t a[3], out[COBRA_MAX_TX];
+    size_t n;
+    cobra_notice_t x = { 0, 1, 0, 0x20 };
+    CHECK(cobra_ack_payload(&x, a) && a[0] == 0 && a[1] == 1 && a[2] == 0);
+
+    x = (cobra_notice_t){ 1, 2, 0, 0x20 };
+    CHECK(cobra_ack_payload(&x, a) && a[0] == 1 && a[1] == 0 && a[2] == 0);
+
+    x = (cobra_notice_t){ 0, 2, 0, 0x20 };
+    CHECK(!cobra_ack_payload(&x, a));
+
+    x = (cobra_notice_t){ 0, 0, 0, 0x20 };
+    CHECK(!cobra_ack_payload(&x, a));
+
+    x = (cobra_notice_t){ 1, 1, 0, 0x20 };   /* the verified session */
+    CHECK(cobra_ack_payload(&x, a) && a[0] == 1 && a[1] == 1 && a[2] == 0);
+
+    /* Every possible notice gives either no ack or one the policy accepts. */
+    int bad = 0;
+    for (int d = 0; d < 256; d++)
+        for (int m = 0; m < 256; m++)
+            for (int f = 0; f < 4; f++) {
+                x = (cobra_notice_t){ (uint8_t)d, (uint8_t)m, (uint8_t)f, 0 };
+                if (cobra_ack_payload(&x, a) &&
+                    (cobra_build_tx(COBRA_TX_ACK, a, 3, out, sizeof out, &n) != COBRA_TX_OK ||
+                     a[0] > 1 || a[1] > 1 || a[2] > 1 || (a[0] | a[1] | a[2]) == 0))
+                    bad++;
+            }
+    CHECK(bad == 0);
+}
+
 int main(void)
 {
     DEVINFO[sizeof DEVINFO - 1] = cobra_checksum(DEVINFO, sizeof DEVINFO - 1);
@@ -494,6 +709,11 @@ int main(void)
     test_decode_modules();
     test_tx_allowed();
     test_tx_refused();
+    test_walk_merge_real_examples();
+    test_walk_markers();
+    test_walk_repeat_and_cap();
+    test_table_ageing();
+    test_ack_rule();
 
     printf("%d checks, %d failed\n", passes + fails, fails);
     printf("%s\n", fails ? "FAILED" : "ALL PASSED");

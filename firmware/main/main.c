@@ -42,9 +42,9 @@ void app_main(void)
         vTaskDelay(pdMS_TO_TICKS(30000));
         bridge_state_t *s = bridge_state_lock();
         ESP_LOGI(TAG, "usb %s | rx %" PRIu32 " tx %" PRIu32 " junk %" PRIu32 " refused %" PRIu32
-                      " | modules %u | watchdog trips %" PRIu32,
+                      " | modules %u (%u not heard recently) | watchdog trips %" PRIu32,
                  usb_state_name(s->usb), s->rx_frames, s->tx_frames, s->rx_junk_bytes, s->tx_refused,
-                 s->n_modules, s->watchdog_trips);
+                 s->modules.n, cobra_table_stale_count(&s->modules, bridge_now_ms()), s->watchdog_trips);
         bridge_state_unlock();
     }
 }

@@ -10,7 +10,7 @@ listed here.
 - One 36M on channels 0 and 1, one 18M on channel 2, both keyed to TEST.
 - Nothing connected to any cue.
 - Host: a Mac, port opened at 115200 8N1. Tool: `tools/probe.py`, which can
-  only send the six read-only messages.
+  only send read-only requests.
 
 ## Session (2026-12-04)
 
@@ -146,6 +146,42 @@ RX  65 22 01 01 00 00 04 00 00 01 f4 00 02 00 02 00 00 00 00 06 ...  5.00 s ch 2
 - 0x51 (DMX) with no DMX events returns a 0x76 with index `ffff`.
 - 0x79 (alternate events) gets **no reply at all** when the script has none.
 
+## Continuity and module list behaviour (2026-12-04)
+
+A bare wire was put across one cue of the 18M (module keyed to TEST, cue
+testing green on the module), and the module record read each time.
+
+| Wire on | 18M bytes 6-8 |
+|---------|---------------|
+| nothing | `00 00 40`    |
+| cue 1   | `01 00 40`    |
+| cue 18  | `00 00 60`    |
+
+- **Continuity layout confirmed.** Each of bytes 6-8 carries six cues in its
+  low six bits, lowest bit first: byte 6 = cues 1-6, byte 7 = cues 7-12,
+  byte 8 = cues 13-18. The upper bits are type flags (`40` in byte 8 is set
+  on the 18M and on 36M bank B).
+- A wire too short to make contact showed nothing, on the module or in the
+  data, so the record follows what the module itself detects.
+
+The same runs showed the module list is less tidy than the first session
+suggested:
+
+- The module byte of the 0x30 heartbeat is not a 0/1 flag. It reads 1 or 2
+  and changes by itself between heartbeats.
+- Walking with 0x6C **without** a refresh returns a rotating queue of module
+  records with no start or end marker; it can start anywhere and leave a
+  module out. The walk has to stop when an id repeats.
+- After a refresh request (`63 63`) the walk returns a clean list with the
+  `FFFE` and `FFFF` markers, but only holds modules that have reported since
+  the refresh. The 36M was back within 3 s; the 18M was not.
+- A reliable reader should refresh, wait several seconds, then walk, and
+  treat a missing module as "not heard yet" rather than gone.
+- Byte 7 of the heartbeat read `73` instead of `20` for a single heartbeat
+  every few seconds in these runs. Meaning unknown.
+- Remote status bytes 4-5 followed the remote's channel when it was changed
+  from 0 to 2.
+
 ## Observed but not yet understood
 
 - Byte 17 of every 0x45 record is `a4`, including the markers. Not read by
@@ -166,5 +202,5 @@ and a way to re-enumerate the port.
 
 ## Not yet tested
 
-Continuity with a cue bridged, armed state, script event read-back, every
+Armed state, script event read-back, every
 config, arming and firing message.

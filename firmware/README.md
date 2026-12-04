@@ -9,8 +9,7 @@ Scope of this milestone:
 
 - USB host to the 18R2 (CDC-ACM, VID 0x2504 PID 0x0300).
 - Read-only session: acknowledge change notices, request device info and
-  status (with pingback), walk the module list, refresh when a change notice
-  has a flag set.
+  status (with pingback), keep a module table (see "Module list" below).
 - One status page on a WiFi soft-AP. Logs on the UART pads.
 - No BLE, no phone app, nothing that sets, arms or fires.
 
@@ -25,12 +24,21 @@ Exactly six messages, fixed at compile time in
 
 | Opcode | Payload | Meaning |
 |---|---|---|
-| 0x31 | 3 bytes, each 0 or 1 | acknowledge change notice |
+| 0x31 | 3 bytes, each 0 or 1 | acknowledge change notice (see "Acknowledging" below) |
 | 0x60 | none | status pingback (after each 0x41) |
 | 0x61 | none | request device info |
-| 0x63 | none | request module refresh (allowed, not used yet) |
+| 0x63 | none | request module refresh (at connect; optionally periodic) |
 | 0x66 | none | request device status |
 | 0x6C | 2 bytes (module id) | request module data |
+
+### Acknowledging
+
+The bytes of the 0x30 heartbeat are not plain 0/1 flags: the module byte reads
+0, 1 or 2 and changes by itself, and the device byte has been seen as 1 with
+module 2. Acks have only ever been sent with 0/1 values, so the bridge sends 1
+for a byte that is exactly 1 and 0 for anything else, and sends no ack at all
+when no byte is exactly 1 (`cobra_ack_payload()`): `00 01 00` gives
+`31 00 01 00`, `01 02 00` gives `31 01 00 00`, `00 02 00` gives nothing.
 
 `cobra_build_tx()` is the only way to build an outbound frame and refuses
 anything else (wrong opcode, wrong length, 0x31 flag above 1).
@@ -39,6 +47,38 @@ to the USB device; a refusal is logged on the UART, counted and shown on the
 page. The web page has one URI (`GET /`), no forms, and cannot trigger a
 transmission. Widening the table is a deliberate code change, per the
 project README.
+
+## Module list
+
+Bench tests (verified.md, "Continuity and module list behaviour") showed a
+plain walk with 0x6C cannot be trusted to list every module: without a
+refresh it returns a rotating queue with no start/end markers that can start
+anywhere and skip a module; after a refresh (`63 63`) it returns a clean
+`FFFE` ... `FFFF` list, but only of modules that have reported again since.
+
+So the module table is a **merge-by-id store**, not "the latest walk"
+(`cobra_module_table_t` and `cobra_walk_t` in `components/cobra_proto`,
+host-tested):
+
+- Each entry keeps the latest record for its id and when it was heard. A walk
+  only updates the entries it returned; the `FFFE`/`FFFF` markers are never
+  stored.
+- A walk sends 0x6C `FFFF`, then each returned id back. It ends on the `FFFF`
+  marker, on an id already returned in the same walk, on no reply within
+  1.5 s, or after 42 replies.
+- **On connect:** device info, status, refresh (0x63), wait
+  `BRIDGE_REFRESH_WAIT_MS` (default 5 s), walk.
+- **After that:** a walk (no refresh) whenever a heartbeat arrives with a
+  non-zero module byte, at most every `BRIDGE_WALK_MIN_INTERVAL_MS` (default
+  5 s). `BRIDGE_PERIODIC_REFRESH_S` adds a refresh-wait-walk cycle on a timer;
+  it defaults to 0 (never), because whether a refresh disturbs the remote is
+  not known yet.
+- An entry not heard for 30 s (`COBRA_MODULE_STALE_MS`) is shown dimmed as
+  "not heard for N s", with its last values; after 5 minutes
+  (`COBRA_MODULE_DROP_MS`) it is removed. The table is cleared whenever the
+  USB device is opened or closed (unplug, replug, watchdog re-open).
+
+The three timings are in `pio run -t menuconfig` -> Cobra bridge.
 
 ## Layout
 
@@ -57,7 +97,7 @@ firmware/
     bridge_state.c/.h       shared state for the page (mutex)
     page.c/.h               the HTML page (host-buildable)
     web.c                   soft-AP and HTTP server
-    Kconfig.projbuild       soft-AP password override
+    Kconfig.projbuild       soft-AP password override, module list timings
   test/
     test_cobra_proto.c      host unit tests (frames from verified.md)
     render_page.c           renders the page on the host for review
@@ -86,7 +126,8 @@ with a `grabRef.cmake ... head-ref` error on machines where a parent folder
 Host tests (any C compiler, no ESP-IDF):
 
 ```
-make -C test                # protocol core: framing, decoders, transmit policy
+make -C test                # protocol core: framing, decoders, transmit policy,
+                            # module table merge/ageing, walk end rules, ack rule
 make -C test page           # writes test/build/page.html from the verified session
 ```
 
@@ -157,7 +198,8 @@ pio device monitor -p /dev/cu.<adapter> -b 115200
 Join the `cobra-bridge-XXXX` network and open `http://192.168.4.1/`. It
 refreshes every 2 seconds and shows: USB state and VID:PID, remote firmware,
 channel, mode and battery, the module table (type, bank, channel, batteries,
-signal, igniter mode and voltage, key, armed, continuity), frame counters,
+signal, igniter mode and voltage, key, armed, continuity per cue, when last
+heard; modules not heard for 30 s are dimmed), frame counters,
 watchdog and connection events, and the last 50 frames in hex with direction
 and time since boot.
 
@@ -287,16 +329,24 @@ README. UART adapter connected. Log lines below are what the code prints;
    I (...) usb: TX 66 66  (request device status)
    I (...) usb: RX 41 10 01 01 ...  (device status)
    I (...) usb: TX 60 60  (status pingback)
+   I (...) usb: TX 63 63  (request module refresh)
+   ... about 5 s ...
+   I (...) usb: module walk (after refresh)
    I (...) usb: TX 6c ff ff 6a  (request module data)
    I (...) usb: RX 45 13 01 01 ff fe ...  (module data)
    ...
-   I (...) usb: module walk complete: N record(s)
+   I (...) usb: module walk ended (end marker): N record(s) returned, N in the table
    ```
+   The first walk may not list every module (only those that reported since
+   the refresh). Later walks follow heartbeats with the module byte set and
+   fill the table in.
    The exact interleaving depends on when the heartbeat arrives. The page
    should show the remote and module table matching the remote's and modules'
    own displays.
 5. **Change something** (channel on the remote, a module key OFF/TEST): a
-   0x30 with flags set, an ack, and a fresh status read or module walk.
+   0x30 with flags set, an ack if any byte is exactly 1, and a fresh status
+   read or module walk. Switch a module off: after 30 s its row is dimmed as
+   "not heard for N s", after 5 minutes it disappears.
 6. **Unplug and replug** the 18R2: `device disconnected` on the page, then a
    new open and session.
 7. **Watchdog**, if the remote goes silent on its own (or switch the remote
@@ -312,5 +362,5 @@ README. UART adapter connected. Log lines below are what the code prints;
 Every 30 s the UART also prints one summary line:
 
 ```
-I (...) main: usb open | rx 312 tx 18 junk 0 refused 0 | modules 3 | watchdog trips 0
+I (...) main: usb open | rx 312 tx 18 junk 0 refused 0 | modules 3 (0 not heard recently) | watchdog trips 0
 ```

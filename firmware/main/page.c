@@ -79,7 +79,7 @@ void page_render(const bridge_state_t *s, uint32_t now, page_write_fn write, voi
             "body{font:14px system-ui,sans-serif;margin:8px}table{border-collapse:collapse;margin:4px 0 12px;display:block;overflow-x:auto}"
             "td,th{border:1px solid #ccc;padding:2px 6px;text-align:left}th{background:#eee}"
             "code{font:12px ui-monospace,monospace;white-space:pre}h2{font-size:16px;margin:12px 0 4px}"
-            ".w{color:#b00}</style></head><body>");
+            ".w{color:#b00}tr.s td{color:#888;background:#f4f4f4}tr.s td.h{color:#b00}</style></head><body>");
     fmt_time(t, sizeof(t), now);
     outf(o, "<b>COBRA 18R2 bridge</b> &middot; milestone 1, read-only &middot; uptime %s s", t);
 
@@ -117,30 +117,42 @@ void page_render(const bridge_state_t *s, uint32_t now, page_write_fn write, voi
              s->notice.device, s->notice.module, s->notice.fired, s->notice.extra);
     outf(o, "</table>");
 
-    /* Modules */
+    /* Modules: merged by id; entries not heard for 30 s stay, dimmed, until 5 min. */
     outf(o, "<h2>Modules</h2>");
-    if (s->modules_t_ms) {
-        fmt_time(t, sizeof(t), now - s->modules_t_ms);
-        outf(o, "%u record(s), walk finished %s s ago%s", s->n_modules, t, s->walk_running ? ", refreshing" : "");
-    } else {
-        outf(o, "%s", s->walk_running ? "walk in progress" : "no module list yet");
+    unsigned stale = cobra_table_stale_count(&s->modules, now);
+    outf(o, "%u record(s)", s->modules.n);
+    if (stale) outf(o, ", %u not heard recently", stale);
+    if (s->walk_t_ms) {
+        fmt_time(t, sizeof(t), now - s->walk_t_ms);
+        outf(o, " &middot; last walk %s s ago, %u returned (%s)", t, s->walk_records, cobra_walk_state_str(s->walk_end));
     }
+    if (s->walk_running) outf(o, " &middot; walk in progress");
+    else if (!s->walk_t_ms) outf(o, " &middot; no walk yet%s", s->refresh_t_ms ? ", waiting after refresh" : "");
     outf(o, "<table><tr><th>id</th><th>type</th><th>bank</th><th>channel</th><th>batteries</th>"
-            "<th>signal dBm</th><th>igniter</th><th>key</th><th>armed</th><th>continuity</th></tr>");
-    for (int i = 0; i < s->n_modules; i++) {
-        const cobra_module_t *m = &s->modules[i];
+            "<th>signal dBm</th><th>igniter</th><th>key</th><th>armed</th><th>continuity</th><th>heard</th></tr>");
+    for (int i = 0; i < s->modules.n; i++) {
+        const cobra_module_entry_t *e = &s->modules.e[i];
+        const cobra_module_t *m = &e->rec;
+        bool old = cobra_entry_stale(e, now);
         char bank[8] = "-", cont[64];
         if (m->has_parent && m->type >= COBRA_MOD_36M && m->type <= COBRA_MOD_90M && m->id >= m->parent_id &&
             m->id - m->parent_id < 5)
             snprintf(bank, sizeof(bank), "%c", 'A' + (m->id - m->parent_id));
         continuity(cont, sizeof(cont), m->continuity);
-        outf(o, "<tr><td>%u</td><td>%s</td><td>%s</td><td>%u</td><td>%u / %u</td><td>-%u</td>"
-                "<td>%s %u.%u V</td><td>%s</td><td>%s</td><td>%s</td></tr>",
-             m->id, cobra_module_type_name(m->type), bank, m->channel, m->batt1, m->batt2, m->signal_dbm,
-             m->ematch ? "eMatch" : "clip-on", m->volts_x10 / 10, m->volts_x10 % 10,
+        outf(o, "<tr%s><td>%u</td><td>%s</td><td>%s</td><td>%u</td><td>%u / %u</td><td>-%u</td>"
+                "<td>%s %u.%u V</td><td>%s</td><td>%s</td><td>%s</td>",
+             old ? " class=s" : "", m->id, cobra_module_type_name(m->type), bank, m->channel, m->batt1, m->batt2,
+             m->signal_dbm, m->ematch ? "eMatch" : "clip-on", m->volts_x10 / 10, m->volts_x10 % 10,
              m->key_arm ? "ARM" : "TEST", m->armed ? "<b class=w>yes</b>" : "no", cont);
+        uint32_t ago = (now - e->heard_ms) / 1000;
+        if (old) outf(o, "<td class=h>not heard for %" PRIu32 " s</td></tr>", ago);
+        else outf(o, "<td>%" PRIu32 " s ago</td></tr>", ago);
     }
-    outf(o, "</table><small>Batteries are 0-9 levels. Signal is dBm; closer to 0 is stronger.</small>");
+    if (!s->modules.n) outf(o, "<tr><td colspan=11>none heard yet</td></tr>");
+    outf(o, "</table><small>Batteries are 0-9 levels. Signal is dBm; closer to 0 is stronger. "
+            "Dimmed rows have not been heard for %u s or more: they show the last values heard and are "
+            "removed after %u minutes.</small>",
+         (unsigned)(COBRA_MODULE_STALE_MS / 1000), (unsigned)(COBRA_MODULE_DROP_MS / 60000));
 
     /* Counters */
     outf(o, "<h2>Counters</h2><table><tr><th>rx frames</th><td>%" PRIu32 "</td><th>tx frames</th><td>%" PRIu32

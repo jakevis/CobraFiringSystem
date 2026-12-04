@@ -9,4 +9,31 @@ config BRIDGE_AP_PASSWORD
         characters. Set it with `pio run -t menuconfig`; the result is stored
         in the git-ignored sdkconfig.<env> file, not in the repository.
 
+config BRIDGE_REFRESH_WAIT_MS
+    int "Wait between module refresh (0x63) and the module walk, ms"
+    range 0 60000
+    default 5000
+    help
+        After a refresh request the remote only lists modules that have
+        reported again since. On the bench the 36M was back within 3 s and
+        the 18M was not, so give modules a few seconds before walking.
+
+config BRIDGE_WALK_MIN_INTERVAL_MS
+    int "Minimum time between heartbeat-triggered module walks, ms"
+    range 1000 600000
+    default 5000
+    help
+        After the first walk, a walk (without a refresh) follows a 0x30
+        heartbeat whose module byte is non-zero, at most this often.
+
+config BRIDGE_PERIODIC_REFRESH_S
+    int "Periodic module refresh interval, s (0 = never)"
+    range 0 86400
+    default 0
+    help
+        If non-zero, send a refresh request (0x63) this often, then wait
+        BRIDGE_REFRESH_WAIT_MS and walk. Off by default: whether a refresh
+        disturbs the remote is not yet known. The refresh at connect is
+        always sent.
+
 endmenu

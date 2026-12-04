@@ -324,3 +324,118 @@ const char *cobra_module_type_name(cobra_module_type_t t)
     static const char *names[] = { "18M", "36M", "54M", "72M", "90M", "6M", "WSQP", "AudioBox" };
     return (unsigned)t < sizeof(names) / sizeof(names[0]) ? names[t] : "?";
 }
+
+/* ---------------------------------------------------------- acknowledgement */
+
+bool cobra_ack_payload(const cobra_notice_t *n, uint8_t out[3])
+{
+    out[0] = n->device == 1;
+    out[1] = n->module == 1;
+    out[2] = n->fired == 1;
+    return out[0] || out[1] || out[2];
+}
+
+/* ------------------------------------------------------------- module table */
+
+void cobra_table_clear(cobra_module_table_t *t)
+{
+    memset(t, 0, sizeof(*t));
+}
+
+bool cobra_table_merge(cobra_module_table_t *t, const cobra_module_t *m, uint32_t now_ms)
+{
+    if (m->is_marker || m->id == COBRA_MODULE_START || m->id == COBRA_MODULE_END) return false;
+    size_t i = 0;
+    while (i < t->n && t->e[i].rec.id < m->id) i++;
+    if (i == t->n || t->e[i].rec.id != m->id) {      /* new id: insert at i, keeping id order */
+        if (t->n == COBRA_TABLE_MAX) {
+            t->refused++;
+            return false;
+        }
+        memmove(&t->e[i + 1], &t->e[i], sizeof(t->e[0]) * (t->n - i));
+        t->n++;
+    }
+    t->e[i].rec = *m;
+    t->e[i].heard_ms = now_ms;
+    return true;
+}
+
+unsigned cobra_table_age(cobra_module_table_t *t, uint32_t now_ms)
+{
+    unsigned dropped = 0;
+    size_t k = 0;
+    for (size_t i = 0; i < t->n; i++) {
+        if (now_ms - t->e[i].heard_ms >= COBRA_MODULE_DROP_MS) {
+            dropped++;
+            continue;
+        }
+        if (k != i) t->e[k] = t->e[i];
+        k++;
+    }
+    t->n = (uint8_t)k;
+    return dropped;
+}
+
+bool cobra_entry_stale(const cobra_module_entry_t *e, uint32_t now_ms)
+{
+    return now_ms - e->heard_ms >= COBRA_MODULE_STALE_MS;
+}
+
+unsigned cobra_table_stale_count(const cobra_module_table_t *t, uint32_t now_ms)
+{
+    unsigned c = 0;
+    for (size_t i = 0; i < t->n; i++) c += cobra_entry_stale(&t->e[i], now_ms);
+    return c;
+}
+
+/* -------------------------------------------------------------- module walk */
+
+void cobra_walk_start(cobra_walk_t *w)
+{
+    memset(w, 0, sizeof(*w));
+    w->state = COBRA_WALK_RUNNING;
+    w->next_id = COBRA_MODULE_END;   /* 0xFFFF asks for the first record */
+}
+
+bool cobra_walk_running(const cobra_walk_t *w)
+{
+    return w->state == COBRA_WALK_RUNNING;
+}
+
+cobra_walk_state_t cobra_walk_reply(cobra_walk_t *w, cobra_module_table_t *t,
+                                    const cobra_module_t *m, uint32_t now_ms)
+{
+    if (w->state != COBRA_WALK_RUNNING) return w->state;
+    if (m->id == COBRA_MODULE_END) return w->state = COBRA_WALK_END_MARKER;
+
+    bool repeat = false;
+    for (size_t i = 0; i < w->n_seen; i++)
+        if (w->seen[i] == m->id) repeat = true;
+
+    if (m->id == COBRA_MODULE_START) w->saw_start = true;
+    else if (cobra_table_merge(t, m, now_ms) && !repeat) w->n_records++;
+
+    if (repeat) return w->state = COBRA_WALK_REPEAT;
+    w->seen[w->n_seen++] = m->id;
+    if (w->n_seen >= COBRA_WALK_MAX_REPLIES) return w->state = COBRA_WALK_CAP;
+    w->next_id = m->id;              /* ask for the record after this one */
+    return w->state;
+}
+
+void cobra_walk_no_reply(cobra_walk_t *w)
+{
+    if (w->state == COBRA_WALK_RUNNING) w->state = COBRA_WALK_NO_REPLY;
+}
+
+const char *cobra_walk_state_str(cobra_walk_state_t s)
+{
+    switch (s) {
+    case COBRA_WALK_IDLE:       return "idle";
+    case COBRA_WALK_RUNNING:    return "running";
+    case COBRA_WALK_END_MARKER: return "end marker";
+    case COBRA_WALK_REPEAT:     return "id repeated";
+    case COBRA_WALK_NO_REPLY:   return "no reply";
+    case COBRA_WALK_CAP:        return "record limit";
+    }
+    return "?";
+}
