@@ -101,9 +101,22 @@ in.
 ## What this means for the bridge
 
 The phone app can generate this CSV directly. To deliver it, the bridge
-would present itself to the 18R2 as a USB drive containing the file, and the
+presents itself to the 18R2 as a USB drive containing the file, and the
 operator power-cycles the remote to load it. That uses the documented path
 and needs no undocumented serial commands.
+
+The bridge firmware has this as **drive mode** (firmware/README.md, "Drive
+mode"; `tools/drive.py`): the CSV is uploaded over WiFi and stored on the
+bridge, and on request the bridge restarts as a USB drive holding one file,
+`cobra.csv`, on a FAT32 or FAT16 disk, with or without an MBR, until a
+timeout, a stop request, or the host has read the file. It records what the
+host did (enumeration, which sectors were read).
+
+**Verified on fw 6.1.9 (2026-12-05):** with the bridge cabled straight to
+the 18R2 and the remote powered on, the remote loaded the file from the
+bridge, and the script read back correctly afterwards. Layout: FAT32 with an
+MBR and the long file name; the other layouts were not tried. Detail:
+`docs/protocol/verified.md`.
 
 Open points:
 
@@ -112,7 +125,14 @@ Open points:
   it once booted (device role, the Control Panel link). So a bridge posing as
   a drive is powered by the remote at boot, but must bring its own 5 V to
   act as host afterwards. How the remote decides the role is still unknown.
-- Whether an ESP32-S3 presenting as a drive is accepted by the 18R2.
+- The load does not work through the USB hub used for bridge operation
+  (bridge on the hub's host connector, remote on a device port): the remote
+  must be the host, so the bridge has to be cabled straight to it. A load
+  therefore means moving the cable and power-cycling the remote by hand.
+- Whether the remote's port can power the bridge with WiFi on from the
+  start (the verified load held WiFi off for two minutes).
+- Whether the 18R2 also accepts FAT16, no MBR, or an 8.3-only file name
+  (not needed).
 
 ## Sources
 

@@ -11,6 +11,7 @@
 
 #include "ble_link.h"
 #include "bridge_state.h"
+#include "drive.h"
 #include "control_slot.h"
 #include "sdkconfig.h"
 #include "esp_chip_info.h"
@@ -50,6 +51,9 @@ void app_main(void)
 
     bridge_state_init();
     ctl_slot_init();
+    /* Drive mode (README "Drive mode"): only if POST /api/drive/start armed it. The arm record is erased
+       before drive mode starts, so any reset in drive mode comes back here as the normal bridge. */
+    if (drive_boot_take()) drive_mode_run();   /* never returns */
 #if CONFIG_BRIDGE_CONTROL_SETTINGS || CONFIG_BRIDGE_CONTROL_FIRING || CONFIG_BRIDGE_CONTROL_MAINT
     {   /* unauthenticated bench control over HTTP (README "Control") */
         bridge_state_t *st = bridge_state_lock();

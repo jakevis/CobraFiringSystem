@@ -40,10 +40,9 @@ Pairing and authentication belong in the final phone control channel.
 
 ## Never do
 
-- Send the remote reboot opcode **0x24**. The one time it was sent the
-  remote dropped off USB and needed hands on it. Its batteries were found
-  dead afterwards, so the cause is unproven; test it only on purpose, with
-  fresh batteries and the owner at the remote.
+- Send the remote reboot opcode **0x24**. Confirmed twice: the remote
+  restarts but stays off USB until someone power-cycles it at its own
+  power button. Bridge restarts and replugging the cable do not help.
 - Send unknown or random bytes to the remote.
 - Send clear-scripts (**0x77**) unless the owner asks.
 - Flash or probe the wrong serial port. The ESP32 is USB `303A:1001`, the
@@ -135,8 +134,9 @@ hard way:
 - Continuity: bytes 6-8 of the module record, six cues each in the low bits,
   lowest first. Needs a real igniter; a wire short reads open.
 - Battery level is relative to the module's voltage setting.
-- The remote's own battery level read 9 right up to its batteries dying.
-  If the remote vanishes from USB, suspect its batteries first.
+- The remote's own battery level read 9 right up to its batteries dying
+  (lithium cells, which hold voltage until almost empty). If the remote
+  vanishes from USB, suspect its batteries first.
 - Reading a module's igniter setting at the module means pressing a button
   that changes it. Read it from the record (byte 13).
 - 0x23 (remote channel) and 0x27 (module mode) work on 6.1.9; 0x80/0x81
@@ -147,7 +147,9 @@ hard way:
 - Fired-cue reads use a 1-byte channel on 6.1.9; the layout of a non-empty
   0x42 reply is still unconfirmed.
 - Scripts reach the remote only as a CSV on a USB drive at the remote's
-  power-on (`docs/script-format.md`).
+  power-on (`docs/script-format.md`). The bridge can be that drive
+  (`tools/drive.py`, verified on 6.1.9), but only cabled straight to the
+  remote, not through the hub.
 
 ## App development
 

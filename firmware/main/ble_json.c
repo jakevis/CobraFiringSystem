@@ -117,6 +117,8 @@ static const char *led_code(led_state_t st)
     case LED_NOT_ANSWERING: return "not_answering";
     case LED_ANSWERING:     return "answering";
     case LED_MODULES_STALE: return "modules_stale";
+    case LED_DRIVE_WAITING: return "drive_waiting";
+    case LED_DRIVE_READ:    return "drive_read";
     case LED_STATE_COUNT:   break;
     }
     return "?";

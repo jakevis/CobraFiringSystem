@@ -222,6 +222,12 @@ typedef struct {
     uint32_t tx_fail_ends;          /* sessions ended because a USB write failed */
     uint32_t first_rx_ms;           /* boot to the first valid frame, 0 = none yet */
 
+    /* Drive mode (drive.c): this boot presents the USB drive instead of the host session. */
+    struct {
+        bool active;
+        bool file_read;             /* the host has read every sector of cobra.csv */
+    } drive;
+
     ble_status_t ble;
     net_status_t net;
     fw_status_t fw;

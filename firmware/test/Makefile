@@ -44,6 +44,11 @@ build/test_ble_json: test_ble_json.c json_check.h ../main/ble_json.c ../main/ble
 	$(CC) $(CFLAGS) -I$(PROTO)/include -I../main -o $@ test_ble_json.c ../main/ble_json.c ../main/status_led_logic.c $(PROTO)/cobra_proto.c
 
 NET_API_SRCS := ../main/net_api.c ../main/ble_json.c ../main/status_led_logic.c $(PROTO)/cobra_proto.c
+VDISK_SRCS := ../main/vdisk.c ../main/drive_logic.c
+build/test_vdisk: test_vdisk.c json_check.h $(VDISK_SRCS) ../main/vdisk.h ../main/drive_logic.h
+	@mkdir -p build/vdisk
+	$(CC) $(CFLAGS) -I$(PROTO)/include -I../main -o $@ test_vdisk.c $(VDISK_SRCS)
+
 build/test_net_api: test_net_api.c json_check.h $(NET_API_SRCS) ../main/net_api.h ../main/ble_json.h ../main/bridge_state.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -I$(PROTO)/include -I../main -o $@ test_net_api.c $(NET_API_SRCS)
@@ -67,11 +72,11 @@ else
 OTA_TEST :=
 endif
 
-.PHONY: test clean
+.PHONY: test clean vdisk-mount
 test: build/test_cobra_proto build/test_cobra_proto_settings_only build/test_cobra_proto_firing_only \
       build/test_cobra_proto_maint_only \
       build/test_cobra_proto_nosettings build/test_control build/test_status_led \
-      build/test_ble_json build/test_net_api $(OTA_TEST)
+      build/test_ble_json build/test_net_api build/test_vdisk $(OTA_TEST)
 	./build/test_cobra_proto
 	./build/test_cobra_proto_settings_only
 	./build/test_cobra_proto_firing_only
@@ -81,6 +86,8 @@ test: build/test_cobra_proto build/test_cobra_proto_settings_only build/test_cob
 	./build/test_status_led
 	./build/test_ble_json
 	./build/test_net_api
+	./build/test_vdisk
+	python3 vdisk_check.py build/vdisk/manifest.txt
 ifneq ($(OTA_TEST),)
 	./build/test_ota_verify
 else
@@ -101,3 +108,9 @@ build/render_page: render_page.c ../main/page.c ../main/page.h ../main/net_api.h
 page: build/render_page
 	./build/render_page build/page.html build/wifi.html build/wifi_lan.html
 	@echo "wrote test/build/page.html, wifi.html (over the soft-AP) and wifi_lan.html (over the LAN)"
+
+# macOS only: attach every image test_vdisk wrote, run fsck_msdos -n on it, mount it read-only and
+# compare cobra.csv byte for byte (hdiutil / diskutil; no root needed).
+vdisk-mount: build/test_vdisk
+	./build/test_vdisk > /dev/null
+	./vdisk_mount.sh build/vdisk/manifest.txt

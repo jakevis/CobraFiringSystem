@@ -3,3 +3,4 @@ dependencies:
   espressif/usb_host_cdc_acm: "^2.4.1"
   espressif/led_strip: "^3.0.1"
   espressif/mdns: "^1.8.0"
+  espressif/tinyusb: "0.21.0~6"

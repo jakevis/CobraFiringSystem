@@ -265,17 +265,56 @@ All with the remote in TEST, sent through the bridge.
   does not create a fired record. On 6.1.9 the 0x6B request takes a
   **one-byte** channel: `6b 00 02` was answered for channel 0. The layout of
   a non-empty reply is still to be confirmed after a real fire.
-- **Reboot (`24 24`): effect not established.** After it was sent the
-  remote stopped enumerating and stayed absent for over 20 minutes, through
-  a clean restart and a full reset of the bridge. The owner then found the
-  remote's batteries dead; with fresh batteries it answered again at once.
-  So the one test cannot tell "the reboot opcode keeps the remote off USB"
-  from "the batteries died about then". Do not send it again except as a
-  deliberate test with fresh batteries and the owner at the remote, and do
-  not use it as a way to clear fired cues.
+- **Clear all scripts (`77 77`) works on 6.1.9.** With one script stored,
+  one `77 77` left the script list empty: the next read returned only the
+  end marker. There is no dedicated reply; one 0x30 heartbeat shortly after
+  carried `41` in byte 7 instead of the usual `20`. No power cycle needed.
+- **Reboot (`24 24`) restarts the remote, and it then stays off USB until
+  it is power-cycled by hand.** Sent twice. The second time, on fresh
+  batteries with the owner watching, the remote visibly restarted and came
+  up, but never enumerated again behind the powered hub. A clean restart
+  and full resets of the bridge did not help, and neither did replugging
+  the cable. A power cycle at the remote's own power button brought it
+  back, and the bridge reopened it without being restarted. The first time, the remote's
+  batteries were also found dead afterwards, which hid this. The cleared
+  script list stayed empty across the reboot and the power cycles. Both
+  tests were behind the self-powered hub, which keeps power on the
+  remote's port whatever the bridge does. With the remote cabled straight
+  to a bridge that can switch port power itself, the result may differ;
+  untested. Behind the hub, 0x24 always ends with hands on the remote.
 - **The remote's battery level gave no warning.** It read 9 (P9) in the
-  last status before the remote died, and 9 again on fresh batteries. Do
-  not rely on it to show a low battery; what it measures is unknown.
+  last status before the remote died, and 9 again on fresh batteries. The
+  dead set were lithium cells, which hold their voltage until almost empty,
+  so a voltage-based level would behave this way. Do not rely on it to show
+  a low battery with lithium cells; its behaviour with other cells is
+  untested.
+
+## Script load from the bridge as a USB drive (2026-12-05)
+
+The bridge in drive mode (firmware/README.md, "Drive mode") was cabled
+straight to the 18R2, with no hub, and the remote was powered on. The remote
+had no scripts before (cleared with `77 77`).
+
+- **The 18R2 loads `cobra.csv` from the bridge.** Read back afterwards over
+  the normal link: one script, "BridgeTest", five events, 5.00 s, matching
+  `examples/cobra.csv` row for row.
+- Layout used: FAT32 with an MBR, 64 MB, 512-byte clusters, the file as
+  `COBRA.CSV` with the long name `cobra.csv`. The other layouts were not
+  tried.
+- What the remote did, from the bridge's record (times from the bridge's
+  own start): first bus reset at 0.23 s, drive mounted at 0.34 s, first
+  sector read at 0.85 s, the file read at 13.6 s. One INQUIRY, one READ
+  CAPACITY, no TEST UNIT READY. It read five sectors in all: one MBR, two
+  boot area, one directory, one file; none from the FAT. It also wrote one
+  sector, which the bridge keeps in RAM only.
+- The remote's port powered the bridge board through the load, with the
+  bridge's WiFi held off for the first two minutes. With WiFi on from the
+  start is untested.
+- **It does not work through the hub** as cabled for bridge use (bridge on
+  the hub's host connector, remote on a device port): the bridge saw no bus
+  reset at all. The remote looks for a drive as a host, and a hub's device
+  port cannot be a host. So a load currently means moving the cable and
+  power-cycling the remote by hand.
 
 ## The remote and a restarting host
 

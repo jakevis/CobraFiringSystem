@@ -18,6 +18,7 @@
 #define LED_SLOW_BLINK_MS    1000u   /* red: period, on for the first half */
 #define LED_OFF_BLINK_EVERY  3000u   /* green with stale modules: period ... */
 #define LED_OFF_BLINK_MS     200u    /* ... of which this long at the start is off */
+#define LED_ALT_MS           2000u   /* drive mode: period of the blue / white alternation */
 #define LED_NO_FRAME         UINT32_MAX   /* ms_since_frame: no valid frame since the device was opened */
 
 typedef enum {
@@ -26,6 +27,8 @@ typedef enum {
     LED_NOT_ANSWERING,   /* yellow, solid */
     LED_ANSWERING,       /* green, solid */
     LED_MODULES_STALE,   /* green, short off-blink every 3 s */
+    LED_DRIVE_WAITING,   /* drive mode: blue and white, 1 s each, alternating */
+    LED_DRIVE_READ,      /* drive mode, the host has read all of cobra.csv: white, solid */
     LED_STATE_COUNT,
 } led_state_t;
 
@@ -34,6 +37,7 @@ typedef struct {
 } led_rgb_t;
 
 typedef struct {
+    uint8_t drive;             /* 0 normal bridge, 1 drive mode, 2 drive mode and the file was read */
     bool started;              /* WiFi soft-AP and USB host are up */
     bool usb_open;             /* a CDC-ACM device is open */
     uint32_t ms_since_frame;   /* since the last valid frame on this connection, LED_NO_FRAME if none */

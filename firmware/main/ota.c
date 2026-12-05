@@ -202,6 +202,8 @@ static bool do_upload(httpd_req_t *req)
     }
 
     esp_ota_handle_t h = 0;
+    /* Sequential writes erase only as far as the image reaches: drive mode keeps cobra.csv in the last
+       256 KB of an app slot (drive.c), and that survives an update as long as the image ends before it. */
     esp_err_t err = esp_ota_begin(next, OTA_WITH_SEQUENTIAL_WRITES, &h);
     if (err == ESP_ERR_OTA_ROLLBACK_INVALID_STATE) {
         reply(req, "503 Service Unavailable", false, "running image not verified yet",
@@ -344,6 +346,7 @@ static void hard_reset_task(void *arg)
 {
     (void)arg;
     usb_bridge_shutdown();
+    vTaskDelay(pdMS_TO_TICKS(200));   /* let the HTTP reply out: in drive mode the shutdown above is instant */
     wdt_hal_context_t rtc = RWDT_HAL_CONTEXT_DEFAULT();
     wdt_hal_init(&rtc, WDT_RWDT, 0, false);
     wdt_hal_write_protect_disable(&rtc);

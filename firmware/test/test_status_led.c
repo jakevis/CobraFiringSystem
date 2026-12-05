@@ -176,6 +176,41 @@ static void test_from_state(void)
     CHECK(led_classify(&in) == LED_MODULES_STALE);
 }
 
+static void test_drive(void)
+{
+    led_inputs_t in;
+    memset(&in, 0, sizeof in);
+    in.usb_open = true;
+    in.started = true;
+    in.drive = 1;
+    CHECK(led_classify(&in) == LED_DRIVE_WAITING);
+    /* blue for the first second of every 2 s, white for the second */
+    CHECK(is(led_colour(&in, 0), 0, 0, L));
+    CHECK(is(led_colour(&in, 999), 0, 0, L));
+    CHECK(is(led_colour(&in, 1000), L, L, L));
+    CHECK(is(led_colour(&in, 1999), L, L, L));
+    CHECK(is(led_colour(&in, 2000), 0, 0, L));
+    in.drive = 2;
+    CHECK(led_classify(&in) == LED_DRIVE_READ);
+    CHECK(is(led_colour(&in, 0), L, L, L));
+    CHECK(is(led_colour(&in, 1500), L, L, L));
+    /* drive mode wins over "starting" */
+    in.started = false;
+    CHECK(led_classify(&in) == LED_DRIVE_READ);
+    CHECK(strncmp(led_state_words(LED_DRIVE_WAITING), "blue/white", 10) == 0);
+    CHECK(strncmp(led_state_words(LED_DRIVE_READ), "white", 5) == 0);
+
+    static bridge_state_t s;
+    memset(&s, 0, sizeof s);
+    s.started = true;
+    s.drive.active = true;
+    led_inputs_from_state(&s, 1000, &in);
+    CHECK(in.drive == 1 && led_classify(&in) == LED_DRIVE_WAITING);
+    s.drive.file_read = true;
+    led_inputs_from_state(&s, 1000, &in);
+    CHECK(in.drive == 2 && led_classify(&in) == LED_DRIVE_READ);
+}
+
 int main(void)
 {
     test_starting();
@@ -185,6 +220,7 @@ int main(void)
     test_modules_stale();
     test_words();
     test_from_state();
+    test_drive();
 
     printf("status LED: %d checks, %d failed\n", passes + fails, fails);
     printf("%s\n", fails ? "FAILED" : "ALL PASSED");

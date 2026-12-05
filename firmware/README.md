@@ -29,6 +29,11 @@ What it does:
   a person at the remote always arms it (see "Control").
 - Fired cues (0x42) and the scripts stored on the remote (0x44/0x65/0x50)
   are read and shown (status page, `/api/status`, `/api/scripts`).
+- **Drive mode** (see "Drive mode"): on request the bridge restarts as a USB
+  drive holding one file, `cobra.csv`, uploaded over WiFi, so the remote can
+  load a script from it at power-on. Driven with `tools/drive.py`. Verified
+  with the 18R2 on firmware 6.1.9, cabled straight to it (not through the
+  hub).
 
 **Status: runs on hardware.** On an ESP32-S3 Super Mini (HW-747) with the
 remote on a self-powered USB-C hub, against an 18R2 on remote firmware
@@ -376,6 +381,12 @@ authentication:
 | `POST /api/control/send` | one control message, see "Control" (404 in a build with no control class) |
 | `POST /api/restart` | restart the bridge: USB taken down cleanly (as before an OTA reboot), restart 1 s later; `{"ok":true,"restarting_in_ms":1000}` |
 | `POST /api/restart?hard=1` | full chip reset through the RTC watchdog (USB PHY and pads too, as the RESET button); `{"ok":true,"hard":true}` |
+| `GET /api/drive` | drive mode state and the session record, see "Drive mode" |
+| `GET /api/drive/csv` | the stored `cobra.csv` (`text/csv`); 404 if none |
+| `POST /api/drive/csv` | store the request body as `cobra.csv` |
+| `POST /api/drive/start` | restart into drive mode (or arm it for the next boot) |
+| `POST /api/drive/stop` | leave drive mode (restart), or disarm a pending start |
+| `GET /api/drive/image?lba=N&count=M` | raw sectors of the virtual disk, for checking it over WiFi |
 | `OPTIONS /api/...` | CORS preflight: 204 with `Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Content-Type` (not for `/api/ota`) |
 
 **CORS.** Every `/api/*` response except `/api/ota` (errors included, e.g. a
@@ -714,6 +725,237 @@ the send that is not 0x30/0x41/0x45 (0x42 replies and unknown types
 included), and the 0x30 heartbeat bytes seen. Exit status: 0 sent, 1 bad arguments / not confirmed, 2 bridge
 unreachable or without that control class, 3 refused or not sent.
 
+## Drive mode
+
+The 18R2 loads scripts only from a CSV on a USB drive at power-on
+([../docs/script-format.md](../docs/script-format.md)). In drive mode the
+bridge is that drive: it restarts as a USB mass-storage device holding one
+file, `cobra.csv`, whose contents were uploaded over WiFi. Code:
+`main/drive.c` (role switch, storage, USB, API), `main/vdisk.c` (the FAT
+disk, made up on the fly) and `main/drive_logic.c` (options, CSV checks,
+session record); the last two are host-tested in `test/test_vdisk.c`.
+
+**Verified with the 18R2 (fw 6.1.9, 2026-12-05).** With the bridge cabled
+straight to the remote and the remote powered on, it loaded `cobra.csv`
+from the default layout (FAT32 with an MBR, long file name); the other
+layouts were not tried. It does not work through the hub used for bridge
+operation, because the remote has to be the USB host. The verified load
+used `--wifi-delay 120`, so the remote's port did not have to power WiFi.
+Detail: [../docs/protocol/verified.md](../docs/protocol/verified.md).
+Nothing in drive mode sends anything to the remote.
+
+### How it works
+
+- **Entering is boot-only.** `POST /api/drive/start` stores a one-shot "arm"
+  record in NVS and restarts. At boot, before anything else, the bridge
+  reads the record, erases it, commits the erase and checks it is gone; only
+  then does it start drive mode. So whatever happens in drive mode (crash,
+  watchdog, brown-out, power cut), the next boot is the normal bridge. If
+  the erase cannot be confirmed it stays the normal bridge. An arm record is
+  also not used (and the reason recorded) if the running image is not yet
+  verified after an update, if no valid CSV is stored, or if the layout
+  cannot be built.
+- **Leaving is a restart**, into the normal bridge: on `POST /api/drive/stop`,
+  when the timeout runs out (default 300 s), when the host has read the
+  whole file and gone away (option `leave_when_done`, on by default: every
+  sector of the file read, then the host suspended the bus, unconfigured the
+  device or ejected it, for `done_grace_s`), or on any other restart (OTA
+  update, `POST /api/restart`). By default the exit is a full chip reset
+  through the RTC watchdog (as the RESET button), so the next boot reports
+  reset reason `wdt`; option `exit: soft` uses a software restart instead.
+  Before restarting, the bridge drops off USB so the host sees the drive go.
+- **What runs in drive mode:** the USB drive (TinyUSB, device role), the LED,
+  WiFi (soft-AP and home network), the HTTP API and OTA updates. Not
+  started: the USB host stack and the 18R2 session, and Bluetooth LE.
+- **Arm only.** With `"restart": false` the start request only stores the
+  arm record; drive mode begins at the next boot, whatever causes it (a
+  power cycle, `POST /api/restart`). This is for the case where the remote's
+  own USB power starts the bridge: arm it, power the bridge down, connect
+  it to the remote, power the remote on.
+- **Timing.** The USB device is up about 0.1 s after the app starts (before
+  WiFi), since a host that powers the bridge looks for a drive soon after
+  power-on. Over WiFi, the bridge answers in drive mode about 8 s after the
+  start request. `wifi_delay_s` holds WiFi back if its start-up current is
+  a problem on a weak supply.
+
+### Where the CSV is kept
+
+The partition table cannot change over OTA, so there is no partition for
+it. The CSV lives in the **last 256 KB of an OTA app slot**: a 4 KB header
+(magic, length, CRC-32, sequence number, header CRC) and up to 258048 bytes
+of file. An upload goes to the slot that is not running, and only if the
+image in that slot ends before the store (it is checked); the header is
+written last, after the data has been read back and checked. On reading,
+the valid copy with the highest sequence number in either slot is used.
+
+An OTA update writes the slot that is not running, which may hold the CSV.
+`ota.c` uses sequential writes, which erase only as far as the new image
+reaches, so the CSV survives as long as the image stays under 1728 KB (it is
+about 1220 KB now). A bigger image would overwrite the CSV; the bridge then
+reports no CSV, and it has to be uploaded again.
+
+**Checks on upload:** an empty file, a file with NUL bytes, or one with only
+blank lines is refused. Things the format document is unsure about come
+back as warnings, and the file is stored anyway: non-ASCII bytes, no `end`
+line, `end` not on the last line, more than one `end` line, LF-only line
+endings (the examples use CRLF), no final line ending, a line over 600
+bytes.
+
+### The disk
+
+| Option | Values | Default |
+|---|---|---|
+| `layout` | `fat32_mbr`, `fat32`, `fat16_mbr`, `fat16` (FAT32 or FAT16, with an MBR partition table or a bare volume) | `fat32_mbr` |
+| `size_mb` | 8..32768 (FAT16 up to its cluster limit) | 64 |
+| `cluster` | bytes, 0 = the Windows default for the size and FAT type | 0 (512 B for FAT32 64 MB, 1 KB for FAT16 64 MB) |
+| `names` | `lfn`: 8.3 entry `COBRA.CSV` plus a long name `cobra.csv`; `short`: `COBRA.CSV` only; `lower`: 8.3 entry with the lower-case flags, shows as `cobra.csv`, no long name | `lfn` |
+| `readonly` | true: the drive refuses writes | false |
+
+The disk is made up sector by sector as the host reads it; only the CSV is
+stored. Volume label `COBRA`; the volume serial comes from the board's MAC
+and the file's CRC. With an MBR the partition starts at sector 2048 (type
+0x0C for FAT32, 0x06 for FAT16). The file is in the root directory, dated
+2026-01-01. Host writes (some hosts update metadata) go to a RAM overlay of
+up to 128 sectors, so the host reads back what it wrote; beyond that they
+are dropped and counted, and all of it is gone after drive mode. The CSV in
+flash never changes through USB.
+
+USB identity: VID 0x303A (Espressif) PID 0x4002, strings "Generic" / "USB
+Flash Disk", serial from the MAC; full speed; one SCSI LUN answering INQUIRY
+as "Generic" "Flash Disk" "1.00".
+
+### API
+
+All replies are newline-delimited JSON with CORS like the rest of `/api/*`,
+and there is no authentication.
+
+`POST /api/drive/csv` with the raw file as the body:
+
+```
+{"ok":true,"bytes":158,"crc":"d9bba795","seq":1,"slot":"ota_1","lines":7,"end_line":true,"warnings":[]}
+```
+
+Refused (409) in drive mode, during an OTA upload, or while another drive
+request runs; 400 for a refused file (`"error":"empty"` for an empty body,
+`"bad_csv"` with the reason otherwise).
+
+`POST /api/drive/start` with a JSON object; every key is optional, unknown
+keys are refused:
+
+| Key | Meaning | Default |
+|---|---|---|
+| `layout`, `size_mb`, `cluster`, `names`, `readonly` | the disk, see above | |
+| `timeout_s` | leave after this many seconds, 10..3600 | 300 |
+| `leave_when_done` | leave once the host has read the file and gone away | true |
+| `done_grace_s` | how long "gone away" must last | 5 |
+| `wifi_delay_s` | start WiFi this many seconds after USB (WiFi also starts once the file is read) | 0 |
+| `exit` | `hard` (chip reset) or `soft` (software restart) | `hard` |
+| `restart` | false: only arm, for the next boot | true |
+
+```
+{"ok":true,"armed":true,"restarting":true,"cfg":{"layout":"fat32_mbr","size_mb":64,"cluster":512,"names":"lfn","readonly":false,"timeout_s":600,"leave_when_done":false,"done_grace_s":5,"wifi_delay_s":0,"exit":"hard"},"csv_bytes":158}
+```
+
+Refused with 409 when no CSV is stored or the bridge is already in drive
+mode, 503 in the 20 s before a new image is verified, 400 for a bad option.
+
+`POST /api/drive/stop`: in drive mode `{"ok":true,"leaving":true}` and a
+restart; otherwise it clears a pending arm record (`{"ok":true,"disarmed":true}`).
+
+`GET /api/drive`: a `drive` line, then the session record: `drive_session`
+(live, in drive mode) or `drive_last` (the last session, otherwise).
+
+```
+{"t":"drive","mode":"drive","armed":false,"arm":null,"csv":{"bytes":158,"crc":"d9bba795","seq":3,"slot":"ota_0"},"csv_max":258048,"cfg":{...},"remaining_s":112,"disk_sectors":131072,"usb_task_loops":83,"usb_events_waiting":false,"reset":"software","up_ms":8000,"heap_free":182168}
+{"t":"drive_session","live":true,"session":15,"reset":"software","exit":"running",...}
+```
+
+The session record says what the host did. It is kept in NVS, so it is
+still there after drive mode ends:
+
+- `exit`: `running` (never left cleanly: power was cut or the chip was reset
+  in drive mode), `api`, `timeout`, `host_gone`, `restart`, or
+  `skipped: <reason>` (an arm record was not used).
+- Bus level, before enumeration finishes: `bus_resets`, `setups` (SETUP
+  packets on endpoint 0), `get_descriptor` (`device`, `config`, `string`
+  requests answered), `first_bus_reset_ms`, `last_setup_ms`. These tell "the
+  host saw the drive but never configured it" from "nothing happened".
+- `enumerated` / `mounts` (the host configured the device), `umounts`,
+  `suspends`, `resumes`, `mounted`, `suspended`.
+- SCSI: `inquiries`, `capacity`, `tur`, `reads`, `read_sectors`,
+  `sectors_by_area` (`mbr`, `boot`, `fat`, `dir`, `file`, `unused`),
+  `unsupported` (commands answered "invalid").
+- The file: `file_read` (every sector of it read at least once),
+  `file_sectors_read` / `file_sectors`, `first_read_ms`,
+  `first_file_read_ms`, `file_done_ms`, `last_activity_ms` (times are ms
+  since that boot).
+- `writes`, `write_sectors`, `writes_dropped`, `ejects`.
+
+The record is written when the session starts, at milestones (enumerated,
+first read, first file sector, file complete), every 2 s while it changes,
+and at the exit. A flash write stalls the CPU for tens of ms, and during
+enumeration that is enough to make a host give up, so every write after
+the start waits until the bus has been quiet for 500 ms; the exit drops off
+USB before writing.
+
+`GET /api/drive/image?lba=N&count=M` (count 1..64) returns raw sectors of the
+virtual disk: in drive mode the disk the USB host sees, otherwise the disk
+drive mode would build from the stored CSV, with `layout`, `names`,
+`size_mb` and `cluster` taken from the query. `tools/drive.py image` uses it
+to check the disk with an ordinary FAT reader without a USB host.
+
+### Tool
+
+```
+python3 tools/drive.py --host <ip> upload examples/cobra.csv   # store, read back
+python3 tools/drive.py --host <ip> start --wait                # default layout, 300 s
+python3 tools/drive.py --host <ip> start --layout fat16 --names short --timeout 600 --stay --wait
+python3 tools/drive.py --host <ip> start --no-restart          # drive mode at the next boot
+python3 tools/drive.py --host <ip> status                      # live or last session, in words
+python3 tools/drive.py --host <ip> stop --wait
+python3 tools/drive.py --host <ip> image disk.img --check --layout fat16_mbr
+python3 tools/drive.py --selftest
+```
+
+`image --check` fetches the parts of the disk that hold data (about 1 MB for
+the default layout, a minute over WiFi) into a sparse image file and runs
+the independent FAT reader `test/vdisk_check.py` on it. The image also
+mounts on a Mac (`hdiutil attach -readonly -imagekey diskimage-class=CRawDiskImage disk.img`).
+
+### What has been tested
+
+- Host tests (`make -C test`): every layout, with a tiny file, the example
+  file, a 64 KB file and a 250 KB file, plus the other name forms, sizes and
+  cluster sizes. Each image is checked by an independent FAT reader
+  (`test/vdisk_check.py`) and, with `make -C test vdisk-mount` on a Mac, by
+  `fsck_msdos` and a real mount with a byte-for-byte compare.
+- On the board: upload and read-back; the disk built on the board, fetched
+  over WiFi, for all four layouts with the example file and two layouts
+  with a 64 KB file, passing the independent reader and `fsck_msdos`, and
+  mounting on macOS with the file identical. Leaving by API, by timeout, by
+  an OTA update in drive mode, and by a full chip reset in drive mode
+  (record left at `running`); arm only, then a restart; each time back to
+  the normal bridge (USB waiting, no crash). The CSV survived several OTA
+  updates.
+- A Mac as the USB host: the Mac read the drive's descriptors, but that Mac
+  was locked and did not configure the device (macOS on Apple silicon holds
+  new accessories until it is unlocked and they are allowed). So the full
+  USB path (SCSI reads of the file) has not yet run against a real host.
+  `leave_when_done` therefore has not run either.
+
+### Limits and open points
+
+- The remote's acceptance, its preferred layout, and whether it needs the
+  long name or the 8.3 name: untested.
+- Power: when the remote powers the bridge at boot, the bridge must start
+  drive mode from that power-on (arm it first with `--no-restart`), and
+  WiFi's start-up current may be too much for the remote's port
+  (`wifi_delay_s`).
+- After leaving drive mode the normal bridge needs the remote in device
+  role, with the bridge supplying 5 V (see "Wiring for host mode").
+- One file only, in the root directory; the drive's contents cannot be
+  changed through USB.
+
 ## Over-the-air updates
 
 After the one cable flash above, updates go over WiFi:
@@ -852,6 +1094,11 @@ the modules themselves.
 | Yellow, solid | USB device open, but no valid frame from it since it was opened, or the last one is more than 3 s old |
 | Green, solid | Remote answering (valid frame within 3 s) and every module in the table heard within 30 s |
 | Green with a short off-blink every 3 s | Remote answering, but the module table is empty or at least one module has not been heard for 30 s |
+| Blue and white alternating, 1 s each | Drive mode: the bridge is a USB drive and the host has not yet read all of `cobra.csv` |
+| White, solid | Drive mode: the host has read every sector of `cobra.csv` |
+
+In drive mode the remote is not on the bridge's USB at all (the bridge is
+the drive), so the two drive-mode patterns replace the others.
 
 The table and timings are in `main/status_led_logic.c` / `.h` (a pure
 function, host-tested in `test/test_status_led.c`). The LED runs dim (level
@@ -952,7 +1199,8 @@ itself is read-only either way.
 
 **bridge**: `up_ms`; `usb` (`starting`, `waiting`, `open`, `reenumerating`,
 `error`); `vid`, `pid` of the open device (hex strings, or null); `led`
-(`starting`, `no_remote`, `not_answering`, `answering`, `modules_stale`) and
+(`starting`, `no_remote`, `not_answering`, `answering`, `modules_stale`;
+`drive_waiting`, `drive_read` in drive mode) and
 `led_words` (as on the page; the LED says nothing about armed/safe);
 `opens`; `first_rx_ms` (boot to the first valid frame, null until then);
 `rx`, `tx` (valid frames), `junk` (bytes); `last_rx_ago_ms`;

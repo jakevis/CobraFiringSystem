@@ -16,6 +16,7 @@
  *   POST /api/ota       signed firmware update (ota.c)
  *   POST /api/restart   restart the bridge; ?hard=1 full chip reset (ota.c)
  *   POST /api/control/send   one control message (only with BRIDGE_CONTROL_SETTINGS or _FIRING)
+ *   GET  /api/drive, GET/POST /api/drive/csv, POST /api/drive/start, /api/drive/stop   drive mode (drive.c)
  *   OPTIONS /api/...    CORS preflight (204), every /api path except /api/ota
  *
  * CORS: every /api/... response except /api/ota (errors included) carries
@@ -39,6 +40,7 @@
 #include "ble_json.h"
 #include "control.h"
 #include "control_slot.h"
+#include "drive.h"
 #include "esp_app_desc.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
@@ -532,7 +534,7 @@ void web_start(void)
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;          /* ECDSA verify in POST /api/ota */
-    cfg.max_uri_handlers = 16;      /* 12 used: 9 here (OPTIONS /api/... and control/send included), 3 in ota.c */
+    cfg.max_uri_handlers = 24;      /* 18 used: 9 here (OPTIONS /api/... and control/send included), 3 in ota.c, 6 in drive.c */
     cfg.uri_match_fn = httpd_uri_match_wildcard;   /* for OPTIONS /api/...; the other URIs have no wildcard */
     cfg.lru_purge_enable = true;    /* a stale browser socket must not lock deploy.py out */
     cfg.recv_wait_timeout = 10;
@@ -555,6 +557,7 @@ void web_start(void)
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++)
         ESP_ERROR_CHECK(httpd_register_uri_handler(server, &uris[i]));
     ota_register(server);           /* POST /api/ota, GET /api/version, POST /api/restart */
+    drive_register(server);         /* /api/drive, /api/drive/csv, /api/drive/start, /api/drive/stop */
     ESP_ERROR_CHECK(httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, api_err));
     ESP_ERROR_CHECK(httpd_register_err_handler(server, HTTPD_405_METHOD_NOT_ALLOWED, api_err));
 }
