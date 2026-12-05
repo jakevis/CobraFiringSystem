@@ -44,6 +44,16 @@ config BRIDGE_PERIODIC_REFRESH_S
         disturbs the remote is not yet known. The refresh at connect is
         always sent.
 
+config BRIDGE_USB_PORT_OFF_MS
+    int "USB root port off time, ms (boot hold-off, recovery power cycle, shutdown)"
+    range 200 10000
+    default 1500
+    help
+        How long the USB root port is held unpowered: at every boot before
+        the first enumeration, in each recovery power cycle, and before a
+        planned restart (OTA). Long enough for a hub to suspend its
+        downstream ports, so the remote sees the host go away.
+
 config BRIDGE_LED_GPIO
     int "Status LED (WS2812) GPIO"
     range 0 48
@@ -58,5 +68,17 @@ config BRIDGE_LED_RG_SWAPPED
         A normal WS2812 takes green, red, blue. The LED on this board takes
         red first, so without this "green" shows red and "red" shows green.
         Turn it off for a board with a normal WS2812.
+
+config BRIDGE_CONTROL_SETTINGS
+    bool "Settings control over HTTP (POST /api/control/send), unauthenticated"
+    default y
+    help
+        Lets POST /api/control/send ask the bridge to send ONE of four settings
+        messages to the remote: 0x81 flash cues, 0x23 remote channel, 0x80
+        module channel, 0x27 module mode. Nothing that arms, fires, clears,
+        uploads or reboots. There is NO authentication: anyone who can reach
+        the bridge over HTTP (home LAN or soft-AP) can send these. For bench
+        testing on a trusted network only. When off, the endpoint answers 404
+        and the protocol policy refuses the four opcodes.
 
 endmenu

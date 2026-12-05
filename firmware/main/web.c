@@ -14,10 +14,14 @@
  *   GET  /api/frames    raw frame log as newline-delimited JSON
  *   GET  /api/version   running firmware (ota.c)
  *   POST /api/ota       signed firmware update (ota.c)
+ *   POST /api/control/send   one settings message (only with BRIDGE_CONTROL_SETTINGS)
  *
- * Nothing here includes usb_bridge.h: no request can transmit to the remote.
- * The status data is unauthenticated and readable by anyone on the LAN; see
- * README. Any future endpoint that controls anything needs authentication.
+ * Nothing here includes usb_bridge.h and nothing here transmits.
+ * POST /api/control/send parses the request (control.c) and hands it to the
+ * USB task through the single slot in control_slot.c; the USB task sends it.
+ * It is UNAUTHENTICATED: a bench control path for settings on a trusted
+ * network only (README, "Control (settings)"). The status data is readable by
+ * anyone on the LAN as well.
  */
 #include "web.h"
 
@@ -27,6 +31,8 @@
 
 #include "bridge_state.h"
 #include "ble_json.h"
+#include "control.h"
+#include "control_slot.h"
 #include "esp_app_desc.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
@@ -336,13 +342,106 @@ static esp_err_t api_frames_get(httpd_req_t *req)
     return end_chunks(req, &c);
 }
 
+/* --------------------------------------------------------- settings control */
+
+#if CONFIG_BRIDGE_CONTROL_SETTINGS
+static esp_err_t control_reply(httpd_req_t *req, const char *status, const api_ctl_reply_t *r)
+{
+    char body[512];
+    size_t n = api_control_json(body, sizeof(body), r);
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, body, (ssize_t)n);
+}
+
+/* A request refused before it reached the USB task: log it and reply. */
+static esp_err_t control_refuse(httpd_req_t *req, const uint8_t src[4], const char *status, const char *cmd_text,
+                                const char *cmd, const char *code, const char *detail)
+{
+    char result[128];
+    snprintf(result, sizeof(result), "%s: %s", code, detail);
+    ctl_record(src, cmd_text, false, result, "");
+    api_ctl_reply_t r = { .ok = false, .code = code, .detail = detail, .cmd = cmd };
+    return control_reply(req, status, &r);
+}
+
+static esp_err_t control_send_post(httpd_req_t *req)
+{
+    uint8_t src[4] = { 0 };
+    int fd = httpd_req_to_sockfd(req);
+    if (fd >= 0) sock_ipv4(fd, true, src);
+
+    size_t len = req->content_len;
+    if (len == 0 || len > CTL_BODY_MAX)
+        return control_refuse(req, src, "400 Bad Request", "(unparsed)", NULL, ctl_parse_code(CTL_PARSE_TOO_LONG),
+                              len ? "request body too long" : "empty request body");
+    char body[CTL_BODY_MAX + 1];
+    size_t got = 0;
+    int timeouts = 0;
+    while (got < len) {
+        int n = httpd_req_recv(req, body + got, len - got);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 3) continue;
+        if (n <= 0) return ESP_FAIL;
+        got += (size_t)n;
+    }
+    body[got] = 0;
+
+    ctl_request_t cr = { 0 };
+    memcpy(cr.src, src, 4);
+    ctl_parse_t pe = ctl_parse(body, got, &cr.cmd);
+    if (pe != CTL_PARSE_OK)
+        return control_refuse(req, src, "400 Bad Request", "(unparsed)", NULL, ctl_parse_code(pe), ctl_parse_text(pe));
+
+    char cmd_text[40];
+    ctl_cmd_describe(&cr.cmd, cmd_text, sizeof(cmd_text));
+    const char *cmd = ctl_cmd_name(cr.cmd.kind);
+    ctl_result_t res;
+    ctl_slot_rc_t rc = ctl_slot_submit(&cr, &res);
+    if (rc == CTL_SLOT_BUSY)
+        return control_refuse(req, src, "409 Conflict", cmd_text, cmd, "busy", "another request is being sent");
+    if (rc == CTL_SLOT_NOT_TAKEN)
+        return control_refuse(req, src, "504 Gateway Timeout", cmd_text, cmd, "not_taken",
+                              "the USB task did not take the request in time; nothing was sent");
+    if (rc == CTL_SLOT_TIMEOUT) {
+        api_ctl_reply_t r = { .ok = false, .code = "timeout", .cmd = cmd,
+                              .detail = "no result in time; it may have been sent: see the event log" };
+        return control_reply(req, "504 Gateway Timeout", &r);   /* the USB task records the outcome itself */
+    }
+
+    /* The USB task has recorded it (ctl_record) already. */
+    char frame[3 * COBRA_MAX_TX + 1] = "";
+    for (size_t i = 0, k = 0; i < res.frame_len && k + 4 <= sizeof(frame); i++)
+        k += (size_t)snprintf(frame + k, sizeof(frame) - k, i ? " %02x" : "%02x", res.frame[i]);
+    bool has_mod = ctl_cmd_has_module(cr.cmd.kind);
+    api_ctl_reply_t r = {
+        .ok = res.code == CTL_RES_SENT,
+        .code = ctl_res_code(res.code),
+        .detail = res.detail[0] ? res.detail : NULL,
+        .cmd = cmd,
+        .has_module = has_mod,
+        .module = cr.cmd.module,
+        .has_address = has_mod,
+        .address = res.address,
+        .address_rule = !has_mod ? NULL : res.rule == CTL_ADDR_PARENT ? "parent"
+                        : res.rule == CTL_ADDR_OWN ? "own" : "not_in_table",
+        .frame = frame[0] && res.sends ? frame : NULL,
+        .sends = res.sends,
+    };
+    const char *status = res.code == CTL_RES_SENT ? "200 OK"
+                         : res.code == CTL_RES_USB_DOWN ? "503 Service Unavailable"
+                         : res.code == CTL_RES_TX_FAILED ? "502 Bad Gateway" : "500 Internal Server Error";
+    return control_reply(req, status, &r);
+}
+#endif
+
 void web_start(void)
 {
     start_wifi();
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;          /* ECDSA verify in POST /api/ota */
-    cfg.max_uri_handlers = 10;
+    cfg.max_uri_handlers = 12;
     cfg.lru_purge_enable = true;    /* a stale browser socket must not lock deploy.py out */
     cfg.recv_wait_timeout = 10;
     httpd_handle_t server = NULL;
@@ -354,6 +453,10 @@ void web_start(void)
         { .uri = "/wifi/forget", .method = HTTP_POST, .handler = wifi_forget_post },
         { .uri = "/api/status", .method = HTTP_GET, .handler = api_status_get },
         { .uri = "/api/frames", .method = HTTP_GET, .handler = api_frames_get },
+#if CONFIG_BRIDGE_CONTROL_SETTINGS
+        /* Not registered when the option is off: the server answers 404. */
+        { .uri = "/api/control/send", .method = HTTP_POST, .handler = control_send_post },
+#endif
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++)
         ESP_ERROR_CHECK(httpd_register_uri_handler(server, &uris[i]));

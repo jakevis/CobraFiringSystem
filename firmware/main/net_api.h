@@ -3,8 +3,9 @@
  * can be host-tested (firmware/test/test_net_api.c). Plain C, no ESP-IDF
  * headers. The ESP side is web.c, wifi_sta.c and ota.c.
  *
- * Nothing here (or in those files) includes usb_bridge.h: the API is
- * read-only toward the remote.
+ * Nothing here (or in those files) includes usb_bridge.h. The one path that
+ * can make the remote send is POST /api/control/send (web.c), which hands a
+ * parsed settings request to the USB task through control_slot.h.
  */
 #pragma once
 
@@ -68,17 +69,36 @@ typedef void (*api_write_fn)(void *ctx, const char *data, size_t len);
 
 /*
  * GET /api/status: newline-delimited JSON, the same lines as the Bluetooth
- * link (ble_json.c) in this order: hello, net, bridge, remote, module...,
- * modules_end, usbdev... `line` is scratch space of at least BLEJ_LINE_MAX + 1
+ * link (ble_json.c) in this order: hello, net, control, bridge, remote, module...,
+ * modules_end, usbdev... (net and control are HTTP-only) `line` is scratch space of at least BLEJ_LINE_MAX + 1
  * bytes. Lines that do not fit are skipped (cannot happen with the limits).
  */
 void api_status_lines(const bridge_state_t *s, uint32_t now_ms, const char *fw_name, const char *fw_version,
                       char *line, size_t cap, api_write_fn write, void *ctx);
 
+/* The "control" line: {"t":"control","enabled":...,"auth":"none","accepted":...,"refused":...,"last":{...}|null} */
+size_t api_control_line(char *out, size_t cap, const control_status_t *c, uint32_t now_ms);
+
+/* Reply to POST /api/control/send. Strings may be NULL (written as null). */
+typedef struct {
+    bool ok;
+    const char *code;         /* "sent" or an error code ("usb_down", "bad_json", "busy", ...) */
+    const char *detail;       /* human text, or a note on success; NULL = none */
+    const char *cmd;          /* "flash", ... ; NULL if the request did not parse */
+    bool has_module;
+    uint16_t module;          /* id as requested */
+    bool has_address;
+    uint16_t address;         /* address actually used */
+    const char *address_rule; /* "own", "parent", "not_in_table" */
+    const char *frame;        /* hex of the frame sent ("81 00 02 00 83"), NULL if none */
+    unsigned sends;
+} api_ctl_reply_t;
+size_t api_control_json(char *out, size_t cap, const api_ctl_reply_t *r);
+
 /* GET /api/frames: frame lines oldest first, then frames_end. */
 void api_frames_lines(const bridge_state_t *s, char *line, size_t cap, api_write_fn write, void *ctx);
 
-/* The "net" line: {"t":"net","sta":"connected","ssid":...,"ip":...,"rssi":...,"hostname":...,"ap_ssid":...} */
+/* The "net" line: {"t":"net","sta":"connected","ssid":...,"ip":...,"rssi":...,"bssid":...,"channel":...,"hostname":...,"ap_ssid":...} */
 size_t api_net_line(char *out, size_t cap, const net_status_t *n);
 
 typedef struct {

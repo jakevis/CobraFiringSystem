@@ -445,21 +445,24 @@ static void test_tx_refused(void)
     uint8_t pl[8] = { 0 };
     size_t n;
 
-    /* Every opcode not on the allowlist is refused, whatever the payload length. */
-    static const uint8_t allowed[] = { 0x31, 0x60, 0x61, 0x63, 0x66, 0x6c };
+    /* Every opcode in neither class is refused, whatever the payload length, with or without
+       the settings flag. */
+    static const uint8_t allowed[] = { 0x31, 0x60, 0x61, 0x63, 0x66, 0x6c, 0x23, 0x27, 0x80, 0x81 };
     int refused = 0, total = 0;
     for (int op = 0; op < 256; op++) {
         if (memchr(allowed, op, sizeof allowed)) continue;
-        for (size_t len = 0; len <= 5; len++) {
-            memset(out, 0xa5, sizeof out);
-            n = 99;
-            total++;
-            if (cobra_build_tx((uint8_t)op, pl, len, out, sizeof out, &n) == COBRA_TX_REFUSED_OPCODE
-                && n == 0 && out[0] == 0xa5)
-                refused++;
+        for (size_t len = 0; len <= 6; len++) {
+            for (unsigned fl = 0; fl <= COBRA_TX_AUTH_SETTINGS; fl++) {
+                memset(out, 0xa5, sizeof out);
+                n = 99;
+                total++;
+                if (cobra_build_tx_auth((uint8_t)op, pl, len, fl, out, sizeof out, &n) == COBRA_TX_REFUSED_OPCODE
+                    && n == 0 && out[0] == 0xa5 && cobra_tx_class((uint8_t)op) == COBRA_CLASS_NONE)
+                    refused++;
+            }
         }
     }
-    CHECK(refused == total && total == 250 * 6);
+    CHECK(refused == total && total == 246 * 7 * 2);
     CHECK(strcmp(cobra_tx_name(0x67), "?") == 0);
 
     /* Allowed opcodes with the wrong payload length. */
@@ -477,6 +480,95 @@ static void test_tx_refused(void)
     /* Buffer too small. */
     CHECK(cobra_build_tx(0x61, NULL, 0, out, 1, &n) == COBRA_TX_NO_ROOM && n == 0);
     CHECK(strcmp(cobra_tx_result_str(COBRA_TX_REFUSED_OPCODE), "ok") != 0);
+}
+
+/* ------------------------------------------------------- settings policy */
+
+static cobra_tx_result_t set_tx(uint8_t op, const uint8_t *p, size_t len, uint8_t *out, size_t *n)
+{
+    return cobra_build_tx_auth(op, p, len, COBRA_TX_AUTH_SETTINGS, out, COBRA_MAX_TX, n);
+}
+
+/* Payload with one field changed: check the settings flag lets exactly the in-range values through. */
+static bool set_ok(uint8_t op, const uint8_t *p, size_t len)
+{
+    uint8_t out[COBRA_MAX_TX];
+    size_t n;
+    return set_tx(op, p, len, out, &n) == COBRA_TX_OK && n == len + 2;
+}
+
+static void test_settings_policy(void)
+{
+    uint8_t out[COBRA_MAX_TX];
+    size_t n;
+    static const uint8_t FLASH[] = { 0x00, 0x12, 0x01 }, CHAN[] = { 0x00, 0x05 },
+                         MCHAN[] = { 0x00, 0x12, 0x00, 0x05, 0x00 }, MODE[] = { 0x00, 0x12, 0x09 };
+    static const struct { uint8_t op; const uint8_t *p; size_t len; const char *frame; size_t flen; } DOC[] = {
+        { 0x81, FLASH, 3, "\x81\x00\x12\x01\x94", 5 },          /* host-to-remote.md examples */
+        { 0x23, CHAN, 2, "\x23\x00\x05\x28", 4 },
+        { 0x80, MCHAN, 5, "\x80\x00\x12\x00\x05\x00\x97", 7 },
+        { 0x27, MODE, 3, "\x27\x00\x12\x09\x42", 5 },
+    };
+
+    for (size_t i = 0; i < 4; i++) {
+        CHECK(cobra_tx_class(DOC[i].op) == COBRA_CLASS_SETTINGS);
+        CHECK(strncmp(cobra_tx_name(DOC[i].op), "SET ", 4) == 0);
+        /* The read-only entry point never builds a settings message. */
+        memset(out, 0xa5, sizeof out);
+        cobra_tx_result_t r = cobra_build_tx(DOC[i].op, DOC[i].p, DOC[i].len, out, sizeof out, &n);
+        CHECK(r == (cobra_settings_enabled() ? COBRA_TX_REFUSED_UNAUTHORISED : COBRA_TX_REFUSED_DISABLED));
+        CHECK(n == 0 && out[0] == 0xa5);
+        r = cobra_build_tx_auth(DOC[i].op, DOC[i].p, DOC[i].len, COBRA_TX_AUTH_NONE, out, sizeof out, &n);
+        CHECK(r != COBRA_TX_OK && n == 0);
+        /* With the flag: exactly the documented bytes (or refused if compiled out). */
+        r = set_tx(DOC[i].op, DOC[i].p, DOC[i].len, out, &n);
+        if (cobra_settings_enabled())
+            CHECK(r == COBRA_TX_OK && n == DOC[i].flen && memcmp(out, DOC[i].frame, n) == 0);
+        else
+            CHECK(r == COBRA_TX_REFUSED_DISABLED && n == 0);
+    }
+    for (size_t i = 0; i < 6; i++)   /* read class still works with the flag */
+        CHECK(cobra_tx_class((const uint8_t[]){ 0x31, 0x60, 0x61, 0x63, 0x66, 0x6c }[i]) == COBRA_CLASS_READ);
+    CHECK(cobra_build_tx_auth(0x61, NULL, 0, COBRA_TX_AUTH_SETTINGS, out, sizeof out, &n) == COBRA_TX_OK && n == 2);
+
+    /* Arming, firing, script and destructive opcodes: refused even with the flag. */
+    static const uint8_t DANGER[] = { 0x21, 0x22, 0x24, 0x25, 0x26, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x32, 0x46,
+                                      0x48, 0x49, 0x50, 0x51, 0x62, 0x64, 0x65, 0x67, 0x68, 0x69, 0x6A, 0x6B,
+                                      0x6D, 0x6E, 0x6F, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x77, 0x78, 0x79 };
+    uint8_t pl[8] = { 0 };
+    for (size_t i = 0; i < sizeof DANGER; i++)
+        for (size_t len = 0; len <= 6; len++)
+            CHECK(cobra_build_tx_auth(DANGER[i], pl, len, COBRA_TX_AUTH_SETTINGS, out, sizeof out, &n) ==
+                      COBRA_TX_REFUSED_OPCODE && n == 0);
+
+    if (!cobra_settings_enabled()) return;
+
+    /* Lengths. */
+    CHECK(set_tx(0x81, FLASH, 2, out, &n) == COBRA_TX_REFUSED_LENGTH && n == 0);
+    CHECK(set_tx(0x23, CHAN, 1, out, &n) == COBRA_TX_REFUSED_LENGTH);   /* the 5.x one-byte form */
+    CHECK(set_tx(0x80, MCHAN, 4, out, &n) == COBRA_TX_REFUSED_LENGTH);
+    CHECK(set_tx(0x27, MODE, 4, out, &n) == COBRA_TX_REFUSED_LENGTH);
+    CHECK(set_tx(0x27, NULL, 3, out, &n) == COBRA_TX_REFUSED_LENGTH);
+
+    /* Ranges, as tools/probe.py SETTINGS. */
+    CHECK(set_ok(0x81, (const uint8_t[]){ 0xff, 0xfd, 0 }, 3));
+    CHECK(!set_ok(0x81, (const uint8_t[]){ 0xff, 0xfe, 0 }, 3) && !set_ok(0x81, (const uint8_t[]){ 0xff, 0xff, 1 }, 3));
+    CHECK(!set_ok(0x81, (const uint8_t[]){ 0, 2, 2 }, 3));
+    CHECK(set_tx(0x81, (const uint8_t[]){ 0, 2, 2 }, 3, out, &n) == COBRA_TX_REFUSED_VALUE && n == 0);
+    CHECK(set_ok(0x23, (const uint8_t[]){ 0, 0 }, 2) && set_ok(0x23, (const uint8_t[]){ 0, 199 }, 2));
+    CHECK(!set_ok(0x23, (const uint8_t[]){ 0, 200 }, 2) && !set_ok(0x23, (const uint8_t[]){ 1, 0 }, 2));
+    CHECK(set_ok(0x80, (const uint8_t[]){ 0, 2, 0, 199, 4 }, 5));
+    CHECK(!set_ok(0x80, (const uint8_t[]){ 0, 2, 0, 200, 0 }, 5) && !set_ok(0x80, (const uint8_t[]){ 0, 2, 0, 5, 5 }, 5));
+    CHECK(!set_ok(0x80, (const uint8_t[]){ 0xff, 0xff, 0, 5, 0 }, 5));
+    int modes_ok = 0;
+    for (int m = 0; m < 256; m++) {
+        bool ok = set_ok(0x27, (const uint8_t[]){ 0, 2, (uint8_t)m }, 3);
+        bool want = (m >= 0 && m <= 4) || (m >= 8 && m <= 12);
+        CHECK(ok == want);
+        modes_ok += ok;
+    }
+    CHECK(modes_ok == 10);
+    CHECK(!set_ok(0x27, (const uint8_t[]){ 0xff, 0xfe, 9 }, 3));
 }
 
 /* ------------------------------------------------- module table, walk, ack */
@@ -709,13 +801,15 @@ int main(void)
     test_decode_modules();
     test_tx_allowed();
     test_tx_refused();
+    test_settings_policy();
     test_walk_merge_real_examples();
     test_walk_markers();
     test_walk_repeat_and_cap();
     test_table_ageing();
     test_ack_rule();
 
-    printf("%d checks, %d failed\n", passes + fails, fails);
+    printf("%d checks, %d failed (settings %s)\n", passes + fails, fails,
+           cobra_settings_enabled() ? "compiled in" : "compiled out");
     printf("%s\n", fails ? "FAILED" : "ALL PASSED");
     return fails ? 1 : 0;
 }

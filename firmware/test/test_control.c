@@ -1,0 +1,227 @@
+/*
+ * Host unit tests for main/control.c (settings control path):
+ *   - the strict JSON request parser: every command, ranges, unknown keys,
+ *     wrong types, missing fields, duplicates, extra data;
+ *   - the module address rule (parent for a bank of a multi-bank module);
+ *   - payloads, end to end through cobra_build_tx_auth(): the doc examples.
+ *     make -C firmware/test
+ */
+#include "control.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static int fails, passes;
+
+#define CHECK(cond) do { \
+    if (cond) passes++; \
+    else { fails++; printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); } \
+} while (0)
+
+static ctl_cmd_t cmd;
+
+static ctl_parse_t P(const char *body)
+{
+    memset(&cmd, 0x5a, sizeof cmd);   /* garbage: outputs are always written */
+    return ctl_parse(body, strlen(body), &cmd);
+}
+
+static bool zeroed(void)
+{
+    const uint8_t *p = (const uint8_t *)&cmd;
+    for (size_t i = 0; i < sizeof cmd; i++)
+        if (p[i]) return false;
+    return true;
+}
+
+static void test_parse_ok(void)
+{
+    CHECK(P("{\"cmd\":\"flash\",\"module\":2,\"on\":true}") == CTL_PARSE_OK);
+    CHECK(cmd.kind == CTL_CMD_FLASH && cmd.module == 2 && cmd.on);
+    CHECK(P(" { \"on\" : false , \"cmd\" : \"flash\" , \"module\" : 0 } \n") == CTL_PARSE_OK);   /* order, spaces */
+    CHECK(cmd.kind == CTL_CMD_FLASH && cmd.module == 0 && !cmd.on);
+    CHECK(P("{\"cmd\":\"remote_channel\",\"channel\":5}") == CTL_PARSE_OK);
+    CHECK(cmd.kind == CTL_CMD_REMOTE_CHANNEL && cmd.channel == 5);
+    CHECK(P("{\"cmd\":\"module_channel\",\"module\":2,\"channel\":5,\"bank\":0}") == CTL_PARSE_OK);
+    CHECK(cmd.kind == CTL_CMD_MODULE_CHANNEL && cmd.module == 2 && cmd.channel == 5 && cmd.bank == 0);
+    CHECK(P("{\"cmd\":\"module_mode\",\"module\":2,\"ematch\":true,\"volts\":\"14.8\"}") == CTL_PARSE_OK);
+    CHECK(cmd.kind == CTL_CMD_MODULE_MODE && cmd.module == 2 && cmd.ematch && cmd.volts == 2);
+    static const char *const V[] = { "9", "12", "14.8", "18", "24" };
+    for (unsigned v = 0; v < 5; v++) {
+        char b[96];
+        snprintf(b, sizeof b, "{\"cmd\":\"module_mode\",\"module\":7,\"ematch\":false,\"volts\":\"%s\"}", V[v]);
+        CHECK(P(b) == CTL_PARSE_OK && cmd.volts == v && !cmd.ematch);
+    }
+    /* Range edges. */
+    CHECK(P("{\"cmd\":\"remote_channel\",\"channel\":199}") == CTL_PARSE_OK && cmd.channel == 199);
+    CHECK(P("{\"cmd\":\"module_channel\",\"module\":65533,\"channel\":0,\"bank\":4}") == CTL_PARSE_OK);
+    CHECK(cmd.module == 65533 && cmd.bank == 4);
+}
+
+static void test_parse_refused(void)
+{
+    /* Ranges. */
+    CHECK(P("{\"cmd\":\"remote_channel\",\"channel\":200}") == CTL_PARSE_RANGE && zeroed());
+    CHECK(P("{\"cmd\":\"remote_channel\",\"channel\":99999999999999999999}") == CTL_PARSE_RANGE);
+    CHECK(P("{\"cmd\":\"module_channel\",\"module\":2,\"channel\":5,\"bank\":5}") == CTL_PARSE_RANGE && zeroed());
+    CHECK(P("{\"cmd\":\"module_channel\",\"module\":2,\"channel\":200,\"bank\":0}") == CTL_PARSE_RANGE);
+    CHECK(P("{\"cmd\":\"flash\",\"module\":65534,\"on\":true}") == CTL_PARSE_RANGE);
+    CHECK(P("{\"cmd\":\"flash\",\"module\":65535,\"on\":true}") == CTL_PARSE_RANGE);
+    CHECK(P("{\"cmd\":\"module_mode\",\"module\":2,\"ematch\":true,\"volts\":\"13\"}") == CTL_PARSE_RANGE);
+    CHECK(P("{\"cmd\":\"module_mode\",\"module\":2,\"ematch\":true,\"volts\":\"14.80\"}") == CTL_PARSE_RANGE);
+
+    /* Unknown command / keys. */
+    CHECK(P("{\"cmd\":\"fire\",\"module\":2}") == CTL_PARSE_UNKNOWN_CMD && zeroed());
+    CHECK(P("{\"cmd\":\"arm\"}") == CTL_PARSE_UNKNOWN_CMD);
+    CHECK(P("{\"cmd\":\"FLASH\",\"module\":2,\"on\":true}") == CTL_PARSE_UNKNOWN_CMD);
+    CHECK(P("{\"cmd\":\"flash\",\"module\":2,\"on\":true,\"x\":1}") == CTL_PARSE_UNKNOWN_KEY && zeroed());
+    CHECK(P("{\"cmd\":\"remote_channel\",\"channel\":5,\"module\":2}") == CTL_PARSE_UNKNOWN_KEY);
+    CHECK(P("{\"cmd\":\"flash\",\"module\":2,\"on\":true,\"a\":1,\"b\":2,\"c\":3,\"d\":4}") == CTL_PARSE_UNKNOWN_KEY);
+
+    /* Missing fields. */
+    CHECK(P("{\"module\":2,\"on\":true}") == CTL_PARSE_MISSING);
+    CHECK(P("{\"cmd\":\"flash\",\"module\":2}") == CTL_PARSE_MISSING && zeroed());
+    CHECK(P("{\"cmd\":\"flash\",\"on\":true}") == CTL_PARSE_MISSING);
+    CHECK(P("{\"cmd\":\"module_channel\",\"module\":2,\"channel\":5}") == CTL_PARSE_MISSING);
+    CHECK(P("{\"cmd\":\"module_mode\",\"module\":2,\"ematch\":true}") == CTL_PARSE_MISSING);
+    CHECK(P("{}") == CTL_PARSE_MISSING);
+
+    /* Wrong types. */
+    CHECK(P("{\"cmd\":1}") == CTL_PARSE_TYPE);
+    CHECK(P("{\"cmd\":\"flash\",\"module\":\"2\",\"on\":true}") == CTL_PARSE_TYPE && zeroed());
+    CHECK(P("{\"cmd\":\"flash\",\"module\":2,\"on\":1}") == CTL_PARSE_TYPE);
+    CHECK(P("{\"cmd\":\"flash\",\"module\":2,\"on\":\"true\"}") == CTL_PARSE_TYPE);
+    CHECK(P("{\"cmd\":\"module_mode\",\"module\":2,\"ematch\":true,\"volts\":14.8}") == CTL_PARSE_SYNTAX);
+    CHECK(P("{\"cmd\":\"module_mode\",\"module\":2,\"ematch\":true,\"volts\":12}") == CTL_PARSE_TYPE);
+    CHECK(P("{\"cmd\":\"remote_channel\",\"channel\":true}") == CTL_PARSE_TYPE);
+
+    /* Duplicates. */
+    CHECK(P("{\"cmd\":\"flash\",\"module\":2,\"on\":true,\"on\":false}") == CTL_PARSE_DUPLICATE && zeroed());
+    CHECK(P("{\"cmd\":\"flash\",\"cmd\":\"flash\",\"module\":2,\"on\":true}") == CTL_PARSE_DUPLICATE);
+
+    /* Syntax: not a flat object of strings, integers, booleans; extra data. */
+    static const char *const BAD[] = {
+        "", " ", "[]", "null", "{", "}", "{\"cmd\"}", "{\"cmd\":}", "{\"cmd\":\"flash\",}",
+        "{\"cmd\":\"flash\" \"module\":2}", "{'cmd':'flash'}", "{cmd:\"flash\"}",
+        "{\"cmd\":\"remote_channel\",\"channel\":-1}", "{\"cmd\":\"remote_channel\",\"channel\":05}",
+        "{\"cmd\":\"remote_channel\",\"channel\":5.0}", "{\"cmd\":\"remote_channel\",\"channel\":5e0}",
+        "{\"cmd\":\"remote_channel\",\"channel\":null}", "{\"cmd\":\"remote_channel\",\"channel\":[5]}",
+        "{\"cmd\":\"remote_channel\",\"channel\":{\"a\":5}}", "{\"cmd\":\"flash\",\"module\":2,\"on\":tru}",
+        "{\"cmd\":\"flash\",\"module\":2,\"on\":truex}", "{\"cmd\":\"fl\\u0061sh\",\"module\":2,\"on\":true}",
+        "{\"cmd\":\"remote_channel\",\"channel\":5}{}", "{\"cmd\":\"remote_channel\",\"channel\":5} x",
+        "{\"cmd\":\"remote_channel\",\"channel\":5}}", "{\"cmd\":\"remote\tchannel\",\"channel\":5}",
+        "{\"cmd\":\"remote_channel\",\"channel\":5", "{\"cmd\":\"a_string_much_longer_than_any_value\"}",
+    };
+    for (size_t i = 0; i < sizeof BAD / sizeof BAD[0]; i++) {
+        ctl_parse_t e = P(BAD[i]);
+        if (e != CTL_PARSE_SYNTAX) printf("  (case %zu: %s -> %s)\n", i, BAD[i], ctl_parse_code(e));
+        CHECK(e == CTL_PARSE_SYNTAX && zeroed());
+    }
+    /* An embedded NUL is extra data, not the end. */
+    const char nul[] = "{\"cmd\":\"remote_channel\",\"channel\":5}\0x";
+    memset(&cmd, 0x5a, sizeof cmd);
+    CHECK(ctl_parse(nul, sizeof nul - 1, &cmd) == CTL_PARSE_SYNTAX && zeroed());
+    CHECK(ctl_parse(NULL, 0, &cmd) == CTL_PARSE_SYNTAX);
+
+    /* Too long. */
+    char big[CTL_BODY_MAX + 2];
+    memset(big, ' ', sizeof big);
+    const char *small_body = "{\"cmd\":\"remote_channel\",\"channel\":5}";
+    memcpy(big, small_body, strlen(small_body));
+    CHECK(ctl_parse(big, CTL_BODY_MAX, &cmd) == CTL_PARSE_OK);       /* trailing spaces up to the limit */
+    CHECK(ctl_parse(big, CTL_BODY_MAX + 1, &cmd) == CTL_PARSE_TOO_LONG);
+
+    for (int e = CTL_PARSE_OK; e <= CTL_PARSE_RANGE; e++) {
+        CHECK(strcmp(ctl_parse_code((ctl_parse_t)e), "?") != 0);
+        CHECK(strcmp(ctl_parse_text((ctl_parse_t)e), "?") != 0);
+    }
+}
+
+/* ------------------------------------------------------------ address rule */
+
+static cobra_module_t module(uint16_t id, cobra_module_type_t t, bool has_parent, uint16_t parent)
+{
+    cobra_module_t m;
+    memset(&m, 0, sizeof m);
+    m.id = id;
+    m.type = t;
+    m.has_parent = has_parent;
+    m.parent_id = parent;
+    return m;
+}
+
+static void test_address(void)
+{
+    ctl_addr_rule_t rule;
+    uint8_t bank;
+    cobra_module_t m;
+
+    m = module(1, COBRA_MOD_36M, true, 0);   /* bank B of a 36M at 0 (verified.md) */
+    CHECK(ctl_module_address(1, &m, &rule, &bank) == 0 && rule == CTL_ADDR_PARENT && bank == 1);
+    m = module(0, COBRA_MOD_36M, true, 0);   /* bank A: the parent itself */
+    CHECK(ctl_module_address(0, &m, &rule, &bank) == 0 && rule == CTL_ADDR_OWN && bank == 0);
+    m = module(24, COBRA_MOD_90M, true, 20);  /* bank E */
+    CHECK(ctl_module_address(24, &m, &rule, &bank) == 20 && rule == CTL_ADDR_PARENT && bank == 4);
+    m = module(25, COBRA_MOD_90M, true, 20);  /* too far from the parent: not a bank */
+    CHECK(ctl_module_address(25, &m, &rule, &bank) == 25 && rule == CTL_ADDR_OWN && bank == 0xFF);
+    m = module(2, COBRA_MOD_18M, true, 2);    /* 18M, its own parent */
+    CHECK(ctl_module_address(2, &m, &rule, &bank) == 2 && rule == CTL_ADDR_OWN && bank == 0xFF);
+    m = module(3, COBRA_MOD_18M, true, 2);    /* single-bank type with another parent: own address */
+    CHECK(ctl_module_address(3, &m, &rule, &bank) == 3 && rule == CTL_ADDR_OWN);
+    m = module(1, COBRA_MOD_36M, false, 0);   /* short record, no parent bytes */
+    CHECK(ctl_module_address(1, &m, &rule, &bank) == 1 && rule == CTL_ADDR_OWN);
+    CHECK(ctl_module_address(9, NULL, &rule, &bank) == 9 && rule == CTL_ADDR_NOT_IN_TABLE && bank == 0xFF);
+}
+
+/* ---------------------------------------------------- payloads, end to end */
+
+static void frame_for(const char *json, uint16_t addr, const char *want, size_t want_n)
+{
+    CHECK(P(json) == CTL_PARSE_OK);
+    uint8_t p[8], out[COBRA_MAX_TX];
+    size_t n = ctl_payload(&cmd, addr, p, sizeof p), fn = 0;
+    CHECK(n + 2 == want_n);
+    cobra_tx_result_t r = cobra_build_tx_auth(ctl_cmd_opcode(cmd.kind), p, n, COBRA_TX_AUTH_SETTINGS, out,
+                                              sizeof out, &fn);
+    CHECK(r == COBRA_TX_OK && fn == want_n && memcmp(out, want, want_n) == 0);
+}
+
+static void test_payloads(void)
+{
+    /* host-to-remote.md examples, module 0x0012 = 18. */
+    frame_for("{\"cmd\":\"flash\",\"module\":18,\"on\":true}", 18, "\x81\x00\x12\x01\x94", 5);
+    frame_for("{\"cmd\":\"remote_channel\",\"channel\":5}", 0, "\x23\x00\x05\x28", 4);
+    frame_for("{\"cmd\":\"module_channel\",\"module\":18,\"channel\":5,\"bank\":0}", 18,
+              "\x80\x00\x12\x00\x05\x00\x97", 7);
+    frame_for("{\"cmd\":\"module_mode\",\"module\":18,\"ematch\":true,\"volts\":\"12\"}", 18, "\x27\x00\x12\x09\x42", 5);
+    /* The address argument is what goes on the wire (parent rule applied by the caller). */
+    frame_for("{\"cmd\":\"flash\",\"module\":1,\"on\":false}", 0, "\x81\x00\x00\x00\x81", 5);
+    frame_for("{\"cmd\":\"module_mode\",\"module\":2,\"ematch\":false,\"volts\":\"24\"}", 2, "\x27\x00\x02\x04\x2d", 5);
+
+    CHECK(P("{\"cmd\":\"flash\",\"module\":1,\"on\":false}") == CTL_PARSE_OK && ctl_cmd_sends(&cmd) == 3);
+    CHECK(P("{\"cmd\":\"flash\",\"module\":1,\"on\":true}") == CTL_PARSE_OK && ctl_cmd_sends(&cmd) == 1);
+    CHECK(P("{\"cmd\":\"remote_channel\",\"channel\":1}") == CTL_PARSE_OK && ctl_cmd_sends(&cmd) == 1);
+    CHECK(!ctl_cmd_has_module(cmd.kind) && ctl_cmd_has_module(CTL_CMD_FLASH));
+
+    char d[40];
+    CHECK(P("{\"cmd\":\"module_channel\",\"module\":2,\"channel\":5,\"bank\":1}") == CTL_PARSE_OK);
+    ctl_cmd_describe(&cmd, d, sizeof d);
+    CHECK(!strcmp(d, "module 2 bank B channel 5") && !strcmp(ctl_cmd_name(cmd.kind), "module_channel"));
+    CHECK(P("{\"cmd\":\"module_mode\",\"module\":2,\"ematch\":true,\"volts\":\"14.8\"}") == CTL_PARSE_OK);
+    ctl_cmd_describe(&cmd, d, sizeof d);
+    CHECK(!strcmp(d, "module 2 mode ematch 14.8 V"));
+    uint8_t small[2];
+    CHECK(ctl_payload(&cmd, 2, small, sizeof small) == 0);
+}
+
+int main(void)
+{
+    test_parse_ok();
+    test_parse_refused();
+    test_address();
+    test_payloads();
+    printf("%d checks, %d failed (settings %s)\n", passes + fails, fails,
+           cobra_settings_enabled() ? "compiled in" : "compiled out");
+    printf("%s\n", fails ? "FAILED" : "ALL PASSED");
+    return fails ? 1 : 0;
+}

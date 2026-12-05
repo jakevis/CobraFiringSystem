@@ -22,6 +22,7 @@
 #include "mbedtls/sha256.h"
 #include "net_api.h"
 #include "ota_verify.h"
+#include "usb_bridge.h"   /* usb_bridge_shutdown() only: sends no data to the remote */
 #include "version.h"
 
 static const char *TAG = "ota";
@@ -141,11 +142,20 @@ static void invalidate_slot(const esp_partition_t *p)
     if (err != ESP_OK) ESP_LOGE(TAG, "erasing the start of %s: %s", p->label, esp_err_to_name(err));
 }
 
+/* Take USB down cleanly (bounded, about 2 s + the port off time), then restart. */
+static void reboot_task(void *arg)
+{
+    (void)arg;
+    usb_bridge_shutdown();
+    ESP_LOGW(TAG, "rebooting into the new image");
+    esp_restart();
+}
+
 static void reboot_cb(void *arg)
 {
     (void)arg;
-    ESP_LOGW(TAG, "rebooting into the new image");
-    esp_restart();
+    /* Not in the esp_timer task: the USB shutdown blocks for a couple of seconds. */
+    if (xTaskCreate(reboot_task, "ota_reboot", 3072, NULL, 10, NULL) != pdPASS) reboot_task(NULL);
 }
 
 static void progress(uint32_t done, uint32_t total, bool running)

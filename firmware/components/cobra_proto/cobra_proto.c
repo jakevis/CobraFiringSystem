@@ -157,44 +157,99 @@ const char *cobra_abandon_str(cobra_abandon_t why)
 
 /* ------------------------------------------------------- transmit policy */
 
+#ifndef COBRA_SETTINGS_ENABLED
+#define COBRA_SETTINGS_ENABLED 0   /* fail closed: the firmware build turns it on from Kconfig */
+#endif
+
 /*
  * Compile-time policy table: the complete list of messages this firmware can
- * ever send. All six are read-only queries or acknowledgements, confirmed on
- * hardware (docs/protocol/verified.md). Adding a row here is a deliberate,
+ * ever send. The read class are read-only queries or acknowledgements,
+ * confirmed on hardware (docs/protocol/verified.md). The settings class are
+ * the four configuration messages the owner chose to bench-test; they need
+ * COBRA_TX_AUTH_SETTINGS and pass a per-field range check. Nothing that arms,
+ * fires, clears, uploads or reboots is here. Adding a row is a deliberate,
  * reviewed decision (see README "Approach to scope").
  */
 static const struct {
     uint8_t op;
     uint8_t payload_len;
+    cobra_tx_class_t cls;
     const char *name;
 } POLICY[] = {
-    { COBRA_TX_ACK,      3, "ack status change" },     /* device, module, fired flags (0/1) */
-    { COBRA_TX_PINGBACK, 0, "status pingback" },       /* after each 0x41 */
-    { COBRA_TX_DEVINFO,  0, "request device info" },   /* -> 0x61 */
-    { COBRA_TX_REFRESH,  0, "request module refresh" },
-    { COBRA_TX_STATUS,   0, "request device status" }, /* -> 0x41 */
-    { COBRA_TX_MODULE,   2, "request module data" },   /* module id BE16 -> 0x45 */
+    { COBRA_TX_ACK,      3, COBRA_CLASS_READ, "ack status change" },     /* device, module, fired flags (0/1) */
+    { COBRA_TX_PINGBACK, 0, COBRA_CLASS_READ, "status pingback" },       /* after each 0x41 */
+    { COBRA_TX_DEVINFO,  0, COBRA_CLASS_READ, "request device info" },   /* -> 0x61 */
+    { COBRA_TX_REFRESH,  0, COBRA_CLASS_READ, "request module refresh" },
+    { COBRA_TX_STATUS,   0, COBRA_CLASS_READ, "request device status" }, /* -> 0x41 */
+    { COBRA_TX_MODULE,   2, COBRA_CLASS_READ, "request module data" },   /* module id BE16 -> 0x45 */
+    { COBRA_TX_SET_FLASH_CUES,     3, COBRA_CLASS_SETTINGS, "SET module flash cues" },
+    { COBRA_TX_SET_REMOTE_CHANNEL, 2, COBRA_CLASS_SETTINGS, "SET remote channel" },
+    { COBRA_TX_SET_MODULE_CHANNEL, 5, COBRA_CLASS_SETTINGS, "SET module channel" },
+    { COBRA_TX_SET_MODULE_MODE,    3, COBRA_CLASS_SETTINGS, "SET module mode" },
 };
+#define POLICY_N (sizeof(POLICY) / sizeof(POLICY[0]))
+
+static size_t policy_index(uint8_t op)
+{
+    size_t i = 0;
+    while (i < POLICY_N && POLICY[i].op != op) i++;
+    return i;
+}
 
 const char *cobra_tx_name(uint8_t op)
 {
-    for (size_t i = 0; i < sizeof(POLICY) / sizeof(POLICY[0]); i++)
-        if (POLICY[i].op == op) return POLICY[i].name;
-    return "?";
+    size_t i = policy_index(op);
+    return i < POLICY_N ? POLICY[i].name : "?";
 }
 
-cobra_tx_result_t cobra_build_tx(uint8_t op, const uint8_t *payload, size_t len,
-                                 uint8_t *out, size_t cap, size_t *out_len)
+cobra_tx_class_t cobra_tx_class(uint8_t op)
+{
+    size_t i = policy_index(op);
+    return i < POLICY_N ? POLICY[i].cls : COBRA_CLASS_NONE;
+}
+
+bool cobra_settings_enabled(void)
+{
+    return COBRA_SETTINGS_ENABLED != 0;
+}
+
+static uint16_t be16(const uint8_t *p)
+{
+    return (uint16_t)(p[0] << 8 | p[1]);
+}
+
+/* Field ranges, as tools/probe.py SETTINGS. len has been checked already. */
+static bool settings_values_ok(uint8_t op, const uint8_t *p)
+{
+    switch (op) {
+    case COBRA_TX_SET_FLASH_CUES:
+        return be16(p) <= COBRA_SET_ADDR_MAX && p[2] <= 1;
+    case COBRA_TX_SET_REMOTE_CHANNEL:
+        return be16(p) <= COBRA_SET_CHANNEL_MAX;
+    case COBRA_TX_SET_MODULE_CHANNEL:
+        return be16(p) <= COBRA_SET_ADDR_MAX && be16(p + 2) <= COBRA_SET_CHANNEL_MAX && p[4] <= COBRA_SET_BANK_MAX;
+    case COBRA_TX_SET_MODULE_MODE:
+        return be16(p) <= COBRA_SET_ADDR_MAX && (p[2] & ~8u) <= 4u;   /* voltage code 0-4, +8 for e-match */
+    }
+    return false;
+}
+
+cobra_tx_result_t cobra_build_tx_auth(uint8_t op, const uint8_t *payload, size_t len, unsigned flags,
+                                      uint8_t *out, size_t cap, size_t *out_len)
 {
     *out_len = 0;
-    size_t i = 0;
-    while (i < sizeof(POLICY) / sizeof(POLICY[0]) && POLICY[i].op != op) i++;
-    if (i == sizeof(POLICY) / sizeof(POLICY[0])) return COBRA_TX_REFUSED_OPCODE;
+    size_t i = policy_index(op);
+    if (i == POLICY_N) return COBRA_TX_REFUSED_OPCODE;
+    if (POLICY[i].cls == COBRA_CLASS_SETTINGS) {
+        if (!COBRA_SETTINGS_ENABLED) return COBRA_TX_REFUSED_DISABLED;
+        if (!(flags & COBRA_TX_AUTH_SETTINGS)) return COBRA_TX_REFUSED_UNAUTHORISED;
+    }
     if (len != POLICY[i].payload_len) return COBRA_TX_REFUSED_LENGTH;
     if (len && !payload) return COBRA_TX_REFUSED_LENGTH;
     if (op == COBRA_TX_ACK)
         for (size_t k = 0; k < len; k++)
             if (payload[k] > 1) return COBRA_TX_REFUSED_VALUE;
+    if (POLICY[i].cls == COBRA_CLASS_SETTINGS && !settings_values_ok(op, payload)) return COBRA_TX_REFUSED_VALUE;
     if (cap < len + 2) return COBRA_TX_NO_ROOM;
     out[0] = op;
     if (len) memcpy(out + 1, payload, len);
@@ -203,14 +258,22 @@ cobra_tx_result_t cobra_build_tx(uint8_t op, const uint8_t *payload, size_t len,
     return COBRA_TX_OK;
 }
 
+cobra_tx_result_t cobra_build_tx(uint8_t op, const uint8_t *payload, size_t len,
+                                 uint8_t *out, size_t cap, size_t *out_len)
+{
+    return cobra_build_tx_auth(op, payload, len, COBRA_TX_AUTH_NONE, out, cap, out_len);
+}
+
 const char *cobra_tx_result_str(cobra_tx_result_t r)
 {
     switch (r) {
-    case COBRA_TX_OK:             return "ok";
-    case COBRA_TX_REFUSED_OPCODE: return "opcode not on the read-only allowlist";
-    case COBRA_TX_REFUSED_LENGTH: return "wrong payload length for this opcode";
-    case COBRA_TX_REFUSED_VALUE:  return "0x31 flags must each be 0 or 1";
-    case COBRA_TX_NO_ROOM:        return "output buffer too small";
+    case COBRA_TX_OK:                   return "ok";
+    case COBRA_TX_REFUSED_OPCODE:       return "opcode not in the policy table";
+    case COBRA_TX_REFUSED_LENGTH:       return "wrong payload length for this opcode";
+    case COBRA_TX_REFUSED_VALUE:        return "a field is out of range";
+    case COBRA_TX_NO_ROOM:              return "output buffer too small";
+    case COBRA_TX_REFUSED_UNAUTHORISED: return "settings message outside the settings control path";
+    case COBRA_TX_REFUSED_DISABLED:     return "settings messages are disabled in this build";
     }
     return "?";
 }

@@ -1,6 +1,7 @@
 /*
  * ESP32-S3 bridge to a COBRA 18R2 remote, milestone 1:
- * USB host to the remote, read-only status session, diagnostics page on a
+ * USB host to the remote, read-only status session (plus, if built with
+ * BRIDGE_CONTROL_SETTINGS, four settings messages on request), diagnostics page on a
  * WiFi soft-AP (and optionally the home LAN), read-only status over
  * Bluetooth LE and HTTP, signed OTA updates with rollback, logs on UART0.
  * See firmware/README.md.
@@ -9,6 +10,8 @@
 
 #include "ble_link.h"
 #include "bridge_state.h"
+#include "control_slot.h"
+#include "sdkconfig.h"
 #include "esp_chip_info.h"
 #include "esp_flash.h"
 #include "esp_log.h"
@@ -22,14 +25,20 @@
 
 static const char *TAG = "main";
 
+#if CONFIG_BRIDGE_CONTROL_SETTINGS
+#define CTL_WORD "read-only status, settings control on"
+#else
+#define CTL_WORD "read-only"
+#endif
+
 void app_main(void)
 {
     esp_chip_info_t chip;
     esp_chip_info(&chip);
     uint32_t flash = 0;
     esp_flash_get_size(NULL, &flash);
-    ESP_LOGI(TAG, "cobra bridge milestone 1 (read-only); chip rev %d.%d, %d core(s), flash %" PRIu32 " MB",
-             chip.revision / 100, chip.revision % 100, chip.cores, flash / (1024 * 1024));
+    ESP_LOGI(TAG, "cobra bridge milestone 1 (%s); chip rev %d.%d, %d core(s), flash %" PRIu32 " MB",
+             CTL_WORD, chip.revision / 100, chip.revision % 100, chip.cores, flash / (1024 * 1024));
 
     esp_err_t err = nvs_flash_init();          /* PHY calibration, saved home network */
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -39,6 +48,12 @@ void app_main(void)
     ESP_ERROR_CHECK(err);
 
     bridge_state_init();
+    ctl_slot_init();
+#if CONFIG_BRIDGE_CONTROL_SETTINGS
+    bridge_state_lock()->ctl.enabled = true;   /* unauthenticated settings control over HTTP (README) */
+    bridge_state_unlock();
+    ESP_LOGW(TAG, "settings control enabled: POST /api/control/send, UNAUTHENTICATED (trusted network only)");
+#endif
     ota_start();                               /* new OTA image: marked valid 20 s after `started` */
     status_led_start();                        /* blue until the two below are up */
     web_start();

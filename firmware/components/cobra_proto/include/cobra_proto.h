@@ -28,7 +28,7 @@ extern "C" {
 
 #define COBRA_MIN_FRAME 5    /* type, len, frag, count, checksum */
 #define COBRA_MAX_FRAME 255  /* the length byte is 8 bits */
-#define COBRA_MAX_TX    8    /* longest allowed outbound frame (0x31: 1 + 3 + 1) */
+#define COBRA_MAX_TX    8    /* longest allowed outbound frame (0x80: 1 + 5 + 1) */
 
 /* Inbound message types handled here. */
 #define COBRA_RX_NOTICE  0x30
@@ -36,13 +36,29 @@ extern "C" {
 #define COBRA_RX_MODULE  0x45
 #define COBRA_RX_DEVINFO 0x61
 
-/* Outbound opcodes on the read-only allowlist (the only ones that exist here). */
+/* Outbound opcodes on the read-only allowlist. */
 #define COBRA_TX_ACK      0x31
 #define COBRA_TX_PINGBACK 0x60
 #define COBRA_TX_DEVINFO  0x61
 #define COBRA_TX_REFRESH  0x63
 #define COBRA_TX_STATUS   0x66
 #define COBRA_TX_MODULE   0x6C
+
+/*
+ * Settings messages (host-to-remote.md section 4, payloads for firmware
+ * 6.1.9). Second class of policy entry: only built when the caller passes
+ * COBRA_TX_AUTH_SETTINGS, and only when the firmware was built with
+ * COBRA_SETTINGS_ENABLED=1 (Kconfig BRIDGE_CONTROL_SETTINGS). Every field is
+ * range-checked (same ranges as tools/probe.py SETTINGS).
+ */
+#define COBRA_TX_SET_REMOTE_CHANNEL 0x23   /* channel BE16 0-199 */
+#define COBRA_TX_SET_MODULE_MODE    0x27   /* module address BE16, mode 0-4 or 8-12 */
+#define COBRA_TX_SET_MODULE_CHANNEL 0x80   /* module address BE16, channel BE16 0-199, bank 0-4 */
+#define COBRA_TX_SET_FLASH_CUES     0x81   /* module address BE16, enabled 0/1 */
+
+#define COBRA_SET_CHANNEL_MAX  199
+#define COBRA_SET_BANK_MAX     4
+#define COBRA_SET_ADDR_MAX     0xFFFD     /* 0xFFFE/0xFFFF are the walk markers */
 
 #define COBRA_MODULE_START 0xFFFE
 #define COBRA_MODULE_END   0xFFFF
@@ -138,21 +154,39 @@ const char *cobra_abandon_str(cobra_abandon_t why);
 
 typedef enum {
     COBRA_TX_OK = 0,
-    COBRA_TX_REFUSED_OPCODE,   /* not on the allowlist */
+    COBRA_TX_REFUSED_OPCODE,   /* not in the policy table */
     COBRA_TX_REFUSED_LENGTH,   /* wrong payload length for this opcode */
-    COBRA_TX_REFUSED_VALUE,    /* 0x31 flag other than 0 or 1 */
+    COBRA_TX_REFUSED_VALUE,    /* a field out of range (0x31 flag > 1, settings fields) */
     COBRA_TX_NO_ROOM,          /* output buffer too small */
+    COBRA_TX_REFUSED_UNAUTHORISED, /* settings opcode without COBRA_TX_AUTH_SETTINGS */
+    COBRA_TX_REFUSED_DISABLED, /* settings opcode, but settings are compiled out */
 } cobra_tx_result_t;
+
+typedef enum {
+    COBRA_CLASS_NONE = 0,      /* not in the table: never sent */
+    COBRA_CLASS_READ,          /* read-only queries and acknowledgements */
+    COBRA_CLASS_SETTINGS,      /* the four settings messages above */
+} cobra_tx_class_t;
+
+/* Flags for cobra_build_tx_auth(). */
+#define COBRA_TX_AUTH_NONE     0u
+#define COBRA_TX_AUTH_SETTINGS 1u   /* the caller is the settings control path */
 
 /*
  * The only way to produce an outbound frame. Checks the compile-time policy
- * table (opcode + exact payload length) and builds [op][payload][checksum]
- * into out. On refusal nothing is written to out and *out_len is 0.
+ * table (opcode, exact payload length, field values) and builds
+ * [op][payload][checksum] into out. On refusal nothing is written to out and
+ * *out_len is 0. cobra_build_tx() never passes COBRA_TX_AUTH_SETTINGS, so it
+ * can only build read-class messages.
  */
 cobra_tx_result_t cobra_build_tx(uint8_t op, const uint8_t *payload, size_t len,
                                  uint8_t *out, size_t cap, size_t *out_len);
+cobra_tx_result_t cobra_build_tx_auth(uint8_t op, const uint8_t *payload, size_t len, unsigned flags,
+                                      uint8_t *out, size_t cap, size_t *out_len);
+cobra_tx_class_t cobra_tx_class(uint8_t op);
+bool cobra_settings_enabled(void);       /* built with COBRA_SETTINGS_ENABLED=1 */
 const char *cobra_tx_result_str(cobra_tx_result_t r);
-const char *cobra_tx_name(uint8_t op);   /* "?" if not on the allowlist */
+const char *cobra_tx_name(uint8_t op);   /* "?" if not in the policy table */
 const char *cobra_rx_name(uint8_t type); /* "?" if unknown */
 
 /* ---------------------------------------------------------------- decoders */

@@ -37,6 +37,8 @@ static void set_state(sta_state_t st)
     if (st != STA_CONNECTED) {
         memset(s->net.sta_ip, 0, sizeof(s->net.sta_ip));
         s->net.rssi = 0;
+        memset(s->net.bssid, 0, sizeof(s->net.bssid));
+        s->net.channel = 0;
     }
     bridge_state_unlock();
 }
@@ -134,6 +136,8 @@ static void schedule_retry(uint8_t reason)
     s->net.sta = STA_RETRY_WAIT;
     memset(s->net.sta_ip, 0, sizeof(s->net.sta_ip));
     s->net.rssi = 0;
+    memset(s->net.bssid, 0, sizeof(s->net.bssid));
+    s->net.channel = 0;
     bridge_state_unlock();
     ESP_LOGI(TAG, "disconnected (reason %u); attempt %lu failed, retrying in %lu s", reason, (unsigned long)n,
              (unsigned long)(delay / 1000));
@@ -254,6 +258,10 @@ void wifi_sta_refresh(void)
     wifi_ap_record_t ap;
     bool ok = esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
     bridge_state_t *s = bridge_state_lock();
-    if (s->net.sta == STA_CONNECTED && ok) s->net.rssi = ap.rssi ? ap.rssi : -1;
+    if (s->net.sta == STA_CONNECTED && ok) {
+        s->net.rssi = ap.rssi ? ap.rssi : -1;
+        memcpy(s->net.bssid, ap.bssid, sizeof(s->net.bssid));
+        s->net.channel = ap.primary;
+    }
     bridge_state_unlock();
 }

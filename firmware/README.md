@@ -17,7 +17,11 @@ Scope of this milestone:
   a read-only JSON API on `http://cobra-bridge.local/` (see "HTTP API").
 - Signed over-the-air updates with rollback (see "Over-the-air updates"),
   pushed from a Mac with `tools/deploy.py`.
-- No phone app yet, nothing that sets, arms or fires.
+- Bench settings control (Kconfig `BRIDGE_CONTROL_SETTINGS`, on by default):
+  `POST /api/control/send` sends one of four settings messages, driven from a
+  Mac with `tools/bridge_ctl.py`. **Unauthenticated, trusted network only**
+  (see "Control (settings)").
+- No phone app yet, nothing that arms or fires.
 
 **Status: builds, host unit tests pass. Not yet run on hardware.** Nothing
 below about the USB wiring has been tried; the open questions are listed as
@@ -25,8 +29,9 @@ questions.
 
 ## What it can send
 
-Exactly six messages, fixed at compile time in
-`components/cobra_proto/cobra_proto.c` (`POLICY[]`):
+Exactly ten messages, fixed at compile time in
+`components/cobra_proto/cobra_proto.c` (`POLICY[]`), in two classes. The
+read class, which the status session sends by itself:
 
 | Opcode | Payload | Meaning |
 |---|---|---|
@@ -37,6 +42,19 @@ Exactly six messages, fixed at compile time in
 | 0x66 | none | request device status |
 | 0x6C | 2 bytes (module id) | request module data |
 
+The settings class, sent only on request through "Control (settings)" below,
+and only in a build with `BRIDGE_CONTROL_SETTINGS` (payloads for remote
+firmware 6.1.9, same ranges as `tools/probe.py`):
+
+| Opcode | Payload | Meaning |
+|---|---|---|
+| 0x81 | module address BE16 (0-0xFFFD), enabled 0/1 | flash a module's cue LEDs (identify) |
+| 0x23 | channel BE16, 0-199 | set the remote's radio channel |
+| 0x80 | module address BE16, channel BE16 0-199, bank 0-4 | move a module (bank) to a channel |
+| 0x27 | module address BE16, mode 0-4 or 8-12 (voltage code, +8 e-match) | module output type and voltage |
+
+Every other opcode (arming, firing, scripts, clear, reboot, ...) is refused.
+
 ### Acknowledging
 
 The bytes of the 0x30 heartbeat are not plain 0/1 flags: the module byte reads
@@ -46,14 +64,17 @@ for a byte that is exactly 1 and 0 for anything else, and sends no ack at all
 when no byte is exactly 1 (`cobra_ack_payload()`): `00 01 00` gives
 `31 00 01 00`, `01 02 00` gives `31 01 00 00`, `00 02 00` gives nothing.
 
-`cobra_build_tx()` is the only way to build an outbound frame and refuses
-anything else (wrong opcode, wrong length, 0x31 flag above 1).
+`cobra_build_tx_auth()` is the only way to build an outbound frame and
+refuses anything else (wrong opcode, wrong length, a field out of range).
+A settings opcode is refused unless the caller passes
+`COBRA_TX_AUTH_SETTINGS`; `cobra_build_tx()`, which the status session uses,
+never does. In a build without `BRIDGE_CONTROL_SETTINGS` the settings
+opcodes are refused whatever the caller passes.
 `bridge_transmit()` in `main/usb_bridge.c` is the only function that writes
 to the USB device; a refusal is logged on the UART, counted and shown on the
-page. The web page has one URI (`GET /`), no forms, and cannot trigger a
-transmission. The Bluetooth LE link is read-only in the same way: it reads
-the shared state and never calls into the USB transmit path. Widening the
-table is a deliberate code change, per the project README.
+page. The status page cannot trigger a transmission. The Bluetooth LE link is
+read-only: it reads the shared state and never calls into the USB transmit
+path. Widening the table is a deliberate code change, per the project README.
 
 ## Module list
 
@@ -291,19 +312,35 @@ authentication:
 | `GET /api/frames` | the raw frame log, oldest first: `frame` lines, then `frames_end` |
 | `GET /api/version` | one JSON object, see below |
 | `POST /api/ota` | signed firmware update, see "Over-the-air updates" |
+| `POST /api/control/send` | one settings message, see "Control (settings)" (404 in a build without it) |
 
 The status lines are exactly the Bluetooth LE ones (see "Messages" below),
 made by the same code (`ble_json.c`), so `tools/ble_status.py`'s parsing
-applies. `hello.fw_ver` is the build version. One extra line type, only here:
+applies. `hello.fw_ver` is the build version. Line order: `hello`, `net`,
+`control`, `bridge`, `remote`, `module`..., `modules_end`, `usbdev`... Two
+extra line types, only here:
 
 ```
-{"t":"net","sta":"connected","ssid":"Home","ip":"192.168.1.50","rssi":-61,"retries":0,"reason":0,
+{"t":"net","sta":"connected","ssid":"Home","ip":"192.168.1.50","rssi":-61,
+ "bssid":"a4:2b:b0:01:fe:0c","channel":6,"retries":0,"reason":0,
  "hostname":"cobra-bridge","mdns":true,"ap_ssid":"cobra-bridge-1A2B"}
 ```
 
 `sta` is `not_configured`, `connecting`, `connected` or `retry_wait`;
 `ssid` is null when none is saved; `ip`/`rssi` null unless connected;
-`reason` is the last disconnect reason (`wifi_err_reason_t`).
+`bssid`/`channel` are the access point joined and its channel (null unless
+connected); `reason` is the last disconnect reason (`wifi_err_reason_t`).
+
+```
+{"t":"control","enabled":true,"auth":"none","accepted":2,"refused":1,
+ "last":{"cmd":"flash module 1 off","result":"sent 3x to address 0 (parent)",
+         "frame":"81 00 00 00 81","src":"192.168.1.20","ago_ms":30000}}
+```
+
+`enabled` is whether the firmware was built with settings control;
+`accepted`/`refused` count requests since boot; `last` is the latest request
+(null if none): what it was, the result, the frame sent (null if nothing was
+sent), who sent it and when.
 
 `/api/version`:
 
@@ -330,13 +367,108 @@ python3 tools/deploy.py --status --host 192.168.1.50   # if .local does not reso
 
 **Security note.** `/api/status`, `/api/frames` and `/api/version` are
 unauthenticated, read-only data: anyone on the home LAN (or on the soft-AP)
-can read the remote's state, module list and raw frames. Nothing in the API
-can transmit to the remote (`web.c`, `ota.c` and `wifi_sta.c` do not include
-`usb_bridge.h`). **Any future endpoint that controls anything (arming, firing,
-settings) must require authentication first**, and should not rely on being
-"only on the LAN". The only write endpoints today are the WiFi form (soft-AP
-only) and `POST /api/ota` (accepts only images signed with the OTA key; see
-below for what that does and does not protect against).
+can read the remote's state, module list and raw frames. **`POST
+/api/control/send` is unauthenticated too**: anyone who can reach the bridge
+can make it send the four settings messages (see "Control (settings)"). It is
+a bench tool for a trusted network; build with `BRIDGE_CONTROL_SETTINGS`
+off for anything else. **Arming or firing must never be added to this path**;
+real control (and any settings control beyond the bench) needs proper
+pairing and authentication, planned with the phone control channel. The
+other write endpoints are the WiFi form (soft-AP only) and `POST /api/ota`
+(accepts only images signed with the OTA key; see below for what that does
+and does not protect against).
+
+## Control (settings)
+
+An **unauthenticated bench control path** for four settings messages, for
+testing on a trusted home network. On by default
+(`BRIDGE_CONTROL_SETTINGS` in `main/Kconfig.projbuild`, `pio run -t
+menuconfig` -> "Cobra bridge"). With it off, `POST /api/control/send` answers
+404 and the policy refuses the four opcodes.
+
+**Enabled:** 0x81 flash cues, 0x23 remote channel, 0x80 module channel,
+0x27 module mode (table in "What it can send"). **Not enabled, ever, on this
+path:** arming and TEST/ARM mode (0x21, 0x22, 0x25, 0x28, 0x29, 0x32),
+firing and script playback (0x64, 0x67, 0x68, 0x69, 0x70-0x75, 0x78),
+script upload/clear (0x26, 0x2A, 0x2B, 0x77), reboot (0x24) and everything
+else in host-to-remote.md.
+
+**Request:** `POST /api/control/send`, body one flat JSON object, one of:
+
+```
+{"cmd":"flash","module":2,"on":true}
+{"cmd":"remote_channel","channel":5}
+{"cmd":"module_channel","module":2,"channel":5,"bank":0}
+{"cmd":"module_mode","module":2,"ematch":true,"volts":"14.8"}
+```
+
+The parser (`main/control.c`) is strict: unknown keys, duplicate keys, wrong
+types, missing fields, non-integer or out-of-range numbers (module 0-65533,
+channel 0-199, bank 0-4, volts `9` `12` `14.8` `18` `24`) and anything after
+the object are refused with 400 and nothing is sent.
+
+**What happens:** the web handler never transmits. It parses the request and
+places it in a single slot (`main/control_slot.c`) owned by the USB task,
+then waits. The USB task takes it, checks the 18R2 is open over USB
+(otherwise `usb_down`, 503), resolves the module address, and sends the
+message **exactly once** through `bridge_transmit()` with
+`COBRA_TX_AUTH_SETTINGS`, where the policy checks it again. No retries;
+the one exception is "flash off", sent three times 500 ms apart as COBRA's
+app does. A second request while one is waiting or running gets `busy`
+(409). After a send the bridge asks for a status (0x66), so a channel change
+shows sooner.
+
+**Module address:** for a bank of a multi-bank module (36M-90M, banks B-E)
+the parent's address from the record (bytes 15-16) is sent, as COBRA's app
+does. A module id that is not in the bridge's module table is sent as given.
+The reply says which (`address`, `address_rule`: `own`, `parent`,
+`not_in_table`). For 0x80 the bank is sent as given; if it differs from the
+bank the module id is, the reply's `detail` says so.
+
+**Reply:** JSON, e.g.
+
+```
+{"ok":true,"result":"sent","detail":null,"cmd":"flash","module":1,"address":0,
+ "address_rule":"parent","frame":"81 00 00 00 81","sends":3}
+{"ok":false,"error":"usb_down","detail":"the 18R2 is not open over USB","cmd":"flash",...}
+```
+
+Errors: `bad_json`, `unknown_key`, `duplicate_key`, `missing_field`,
+`wrong_type`, `out_of_range`, `unknown_cmd`, `too_long` (400); `busy` (409);
+`usb_down` (503); `policy_refused` (500); `tx_failed` (502); `not_taken`,
+`timeout` (504; after `timeout` the outcome is in the event log).
+
+**Visibility:** every request, sent or refused, goes to the event log
+(`ctl <source address> <command>: <result>`), the page's "Control" table
+(enabled, counts, last command, result, frame sent) and the `control` status
+line. The `hello` line says `"read_only":false,"control":"settings"` when
+this is built in (`"read_only":true,"control":"none"` otherwise), over HTTP
+and Bluetooth alike; the Bluetooth link itself stays read-only.
+
+**Limits:** no authentication. Anyone on the LAN or the soft-AP can send
+these four messages, and plain HTTP means requests are visible on the
+network. A module channel change alters which modules later firing commands
+reach, so check the module table afterwards. Proper pairing and
+authentication come with the real phone control channel.
+
+**From a Mac:** `tools/bridge_ctl.py` (standard library only):
+
+```
+python3 tools/bridge_ctl.py flash 2 on                 # identify blink
+python3 tools/bridge_ctl.py flash 2 off                # sent 3x, 500 ms apart
+python3 tools/bridge_ctl.py remote-channel 5
+python3 tools/bridge_ctl.py module-channel 2 5 A       # bank A-E or 0-4
+python3 tools/bridge_ctl.py module-mode 2 ematch 14.8  # or clip; volts 9/12/14.8/18/24
+python3 tools/bridge_ctl.py --confirm --host 192.168.1.50 remote-channel 5
+python3 tools/bridge_ctl.py --selftest                 # offline, against a fake bridge
+```
+
+It reads `/api/status` (before), prints the frame and the expected effect,
+sends immediately (`--confirm` asks for a typed `yes` first), prints the
+bridge's reply (frame sent, address used), waits 8 s (`--wait`), reads the
+status again and prints the changed fields of the remote line and each
+module line. Exit status: 0 sent, 1 bad arguments / not confirmed, 2 bridge
+unreachable or without settings control, 3 refused or not sent.
 
 ## Over-the-air updates
 
@@ -442,9 +574,12 @@ Batteries are the remote's 0-9 levels.
 
 A "Bluetooth" table shows the advertised name, whether a client is
 connected (with its MTU), and how many lines were sent and commands received.
-A "Network" table shows the soft-AP and the home-network station (state,
-SSID, IP address, RSSI, hostname) with a link to the WiFi settings, and a
-"Firmware" table the running version and OTA state. Over the home network
+A "Control" table shows whether settings control is built in, how many
+requests were sent and refused, and the last command, its result and the
+frame sent. A "Network" table shows the soft-AP and the home-network station
+(state, SSID, IP address, RSSI, the access point's BSSID and channel,
+hostname) with a link to the WiFi settings, and a "Firmware" table the
+running version and OTA state. Over the home network
 the same page is at `http://cobra-bridge.local/`.
 
 The top of the page also shows the status LED's current state in words
@@ -552,23 +687,27 @@ milliseconds; `up_ms` is the bridge's uptime, fields ending `_ago_ms` /
 same state as the page rendered by `make -C test page`.
 
 **hello**: `v` protocol version (1), `fw` firmware (project) name, `fw_ver`
-firmware version (git describe), `up_ms`, `read_only` (always true).
+firmware version (git describe), `up_ms`, `read_only` and `control`: false
+and `"settings"` when the firmware has the HTTP settings control path (see
+"Control (settings)"), true and `"none"` otherwise. The Bluetooth link
+itself is read-only either way.
 
 ```
-{"t":"hello","v":1,"fw":"cobra_bridge","fw_ver":"d8d8ed6-dirty","up_ms":1530900,"read_only":true}
+{"t":"hello","v":1,"fw":"cobra_bridge","fw_ver":"d8d8ed6-dirty","up_ms":1530900,"read_only":false,"control":"settings"}
 ```
 
 **bridge**: `up_ms`; `usb` (`starting`, `waiting`, `open`, `reenumerating`,
 `error`); `vid`, `pid` of the open device (hex strings, or null); `led`
 (`starting`, `no_remote`, `not_answering`, `answering`, `modules_stale`) and
 `led_words` (as on the page; the LED says nothing about armed/safe);
-`opens`; `rx`, `tx` (valid frames), `junk` (bytes); `last_rx_ago_ms`;
+`opens`; `first_rx_ms` (boot to the first valid frame, null until then);
+`rx`, `tx` (valid frames), `junk` (bytes); `last_rx_ago_ms`;
 `refused` (transmissions refused by the policy table), `tx_err`, `watchdog`
 (trips); `modules`, `stale` (entries in the table, of which not heard for
 30 s); `open_err` (last USB open error name or null) and `open_err_ago_ms`.
 
 ```
-{"t":"bridge","up_ms":1530900,"usb":"open","vid":"2504","pid":"0300","led":"modules_stale","led_words":"green, off-blink every 3 s (remote answering; no modules listed or a module not heard for 30 s)","opens":2,"rx":1534,"tx":41,"junk":0,"last_rx_ago_ms":900,"refused":0,"tx_err":0,"watchdog":1,"modules":2,"stale":1,"open_err":"ESP_ERR_NOT_FOUND","open_err_ago_ms":130900}
+{"t":"bridge","up_ms":1530900,"usb":"open","vid":"2504","pid":"0300","led":"modules_stale","led_words":"green, off-blink every 3 s (remote answering; no modules listed or a module not heard for 30 s)","opens":2,"first_rx_ms":2350,"rx":1534,"tx":41,"junk":0,"last_rx_ago_ms":900,"refused":0,"tx_err":0,"watchdog":1,"modules":2,"stale":1,"open_err":"ESP_ERR_NOT_FOUND","open_err_ago_ms":130900}
 ```
 
 **remote**: `type` (raw device type, 1 = 18R2), `type_name`, `fw`
@@ -734,19 +873,38 @@ pins only matter to whatever is on the other end:
 ### 5. Recovering a silent remote
 
 verified.md records the 18R2 going silent while still enumerated, and only a
-physical unplug/replug brought it back. The firmware's watchdog:
+physical unplug/replug brought it back. On the bench (18R2 behind a
+self-powered hub) the same happened after a software restart: the remote
+enumerated and opened but sent nothing and every write failed, while a cold
+power-up worked at once. Closing and re-opening the CDC device did not help;
+root port power cycles did. So the firmware:
 
-1. No valid frame for 5 s while open: log it, close the CDC device, open it
-   again (DTR/RTS and line coding are set again).
-2. Still nothing after that: power the root port off for 1 s and on again with
-   `usb_host_lib_set_root_port_power()`. This makes the USB Host Library drop
-   the device and enumerate it again, with a bus reset.
-3. This repeats (re-open, then port power cycle) for as long as the remote
-   stays silent, and every step is listed on the page.
-4. Behind a hub, a root port power cycle resets the hub and everything on
-   it, so when the latest USB scan shows a hub the watchdog closes and
-   re-opens up to 5 times (watchdog trips or failed re-opens in a row)
-   before it power-cycles the root port.
+1. **At every boot** installs the USB host with the root port unpowered and
+   holds it off for `BRIDGE_USB_PORT_OFF_MS` (menuconfig -> Cobra bridge,
+   default 1500 ms) before powering it on. This covers crashes, panics and
+   watchdog resets.
+2. **Before a planned restart** (after an OTA upload) `usb_bridge_shutdown()`
+   drops DTR/RTS, closes the CDC device, powers the root port off and waits
+   the same time, so the remote sees the host leave. It is bounded: if the
+   USB task does not answer within 2 s the port is powered off anyway and
+   the restart goes ahead.
+3. **While open**, no valid frame for 5 s (watchdog) or any failed USB write
+   ends the session at once (no more writes to a dead link) and the root
+   port is power cycled straight away: off for `BRIDGE_USB_PORT_OFF_MS`
+   with `usb_host_lib_set_root_port_power()`, then on. The USB Host Library
+   drops the hub and everything behind it and enumerates them again, with a
+   bus reset. After power-on the hub gets 3 s to enumerate before the next
+   open; failed opens meanwhile are not counted as failures.
+4. If the remote is still silent after that, further cycles in the same
+   recovery wait 5 s, 10 s, 20 s, then 30 s (repeating) after the previous
+   one. If the 18R2 has not come back at all 20 s after a cycle, that counts
+   as silent too. The first valid frame ends the recovery; an unplug
+   (`device disconnected`) also resets it.
+
+The page's "USB host" table shows the recovery state (power cycles so far,
+when the last one was, when the next is allowed), root port power cycles
+since boot, sessions ended by a failed write, and "first frame after boot"
+(also `first_rx_ms` in the `bridge` status line).
 
 While the 18R2 is not open, the firmware tries `cdc_acm_host_open()` for
 2504:0300, at any address, every 2 s, whatever else enumerates. It does not
@@ -759,11 +917,10 @@ in use (1 per device, +1 per hub, +3 for the open 18R2).
 
 What the stack can **not** do: remove 5 V from VBUS. The root port power state
 is internal to the USB controller; this board has no VBUS switch for it to
-drive. Whether a bus reset is enough to wake the remote, or whether it needs
-VBUS to drop the way an unplug does, is unknown. If it needs VBUS to drop, the
-fix is external hardware: a high-side load switch (or P-MOSFET) between the
-5 V supply and the port's VBUS, controlled by a spare GPIO, switched off for
-about a second in `reenumerate()`.
+drive. With a self-powered hub the remote keeps its 5 V regardless. If a
+port power cycle ever proves not enough, the fix is external hardware: a
+high-side load switch (or P-MOSFET) between the 5 V supply and the port's
+VBUS, controlled by a spare GPIO, switched off in `recover_power_cycle()`.
 
 ## Bring-up checklist
 
@@ -825,8 +982,8 @@ README. UART adapter connected. Log lines below are what the code prints;
 7. **Watchdog**, if the remote goes silent on its own (or switch the remote
    off while plugged in, which may instead look like a disconnect):
    ```
-   W (...) state: event: watchdog: no valid frame for 5 s; close and re-open (1 of 2)
-   W (...) state: event: watchdog: no valid frame for 5 s; port power cycle (2 fails)
+   W (...) state: event: watchdog: no valid frame for 5 s; root port power cycle 1 (off 1500 ms)
+   W (...) state: event: remote answering again after 1 root port power cycle(s)
    ```
    Note whether the remote comes back after the port power cycle. That
    answers whether a VBUS switch is needed (section 5).

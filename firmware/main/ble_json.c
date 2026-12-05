@@ -93,15 +93,19 @@ static size_t jb_end(jb_t *b)
 
 /* ---------------------------------------------------------------- messages */
 
-size_t blej_hello(char *out, size_t cap, const char *fw_name, const char *fw_version, uint32_t now_ms)
+size_t blej_hello(char *out, size_t cap, const char *fw_name, const char *fw_version, uint32_t now_ms,
+                  const char *control)
 {
+    bool none = !control || !strcmp(control, "none");
     jb_t b;
     jb_init(&b, out, cap);
     jb_fmt(&b, "{\"t\":\"hello\",\"v\":%d,\"fw\":", BLEJ_PROTO_VERSION);
     jb_str_n(&b, fw_name, 32);
     jb_fmt(&b, ",\"fw_ver\":");
     jb_str_n(&b, fw_version, 32);
-    jb_fmt(&b, ",\"up_ms\":%" PRIu32 ",\"read_only\":true}", now_ms);
+    jb_fmt(&b, ",\"up_ms\":%" PRIu32 ",\"read_only\":%s,\"control\":", now_ms, none ? "true" : "false");
+    jb_str_n(&b, none ? "none" : control, 16);
+    jb_ch(&b, '}');
     return jb_end(&b);
 }
 
@@ -146,6 +150,8 @@ size_t blej_bridge(char *out, size_t cap, const bridge_state_t *s, uint32_t now_
     jb_fmt(&b, ",\"led\":\"%s\",\"led_words\":", led_code(led));
     jb_str(&b, led_state_words(led));
     jb_fmt(&b, ",\"opens\":%" PRIu32, s->opens);
+    if (s->first_rx_ms) jb_fmt(&b, ",\"first_rx_ms\":%" PRIu32, s->first_rx_ms);   /* boot to first valid frame */
+    else jb_fmt(&b, ",\"first_rx_ms\":null");
     if (!cmp) {
         jb_fmt(&b, ",\"rx\":%" PRIu32 ",\"tx\":%" PRIu32 ",\"junk\":%" PRIu32, s->rx_frames, s->tx_frames,
                s->rx_junk_bytes);

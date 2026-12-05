@@ -113,8 +113,8 @@ The **Gen 2 sent?** column means:
 | 119 | 0x77 | VCOM_REQ_CLEAR_SCRIPT | 0 | Erase all scripts on the remote | destructive | yes |
 | 120 | 0x78 | VCOM_REQ_PLAY_SCRIPT_JUMP | 5 | Start a script at a row | firing | yes (fw >= 610) |
 | 121 | 0x79 | VCOM_REQ_ALTERNATE_EVENT | 3 | Walk alternate events | read | yes |
-| 128 | 0x80 | VCOM_UPDATE_MODULE_CHANNEL | 5 | Move a module to a channel/bank | config | yes |
-| 129 | 0x81 | VCOM_SET_MODULE_FLASH_CUES | 3 | Blink a module's cue LEDs | config | yes |
+| 128 | 0x80 | VCOM_UPDATE_MODULE_CHANNEL | 5 | Move a module to a channel/bank | config | yes (fw >= 7.2) |
+| 129 | 0x81 | VCOM_SET_MODULE_FLASH_CUES | 3 | Blink a module's cue LEDs | config | yes (fw >= 7.2) |
 
 There are 45 opcodes in total. 101 is the only one that neither app can
 build.
@@ -402,6 +402,7 @@ what later firing commands reach.
   | 5 | bank index | 0-4 = banks A-E |
 
 - **Retry:** rechecks every 4 s, up to 5 tries.
+- **Precondition:** remote firmware 7.2 or later, remote in TEST. No effect on 6.1.9 (verified).
 - **Example:** module 0x0012 to channel 5, bank A:
   `80 00 12 00 05 00 97`.
 - **Gen 1:** not present.
@@ -417,7 +418,8 @@ what later firing commands reach.
   | 3 | enabled | 1 = start blinking, 0 = stop |
 
 - **Purpose:** an "identify" blink.
-- **Retry:** "stop" is sent 3 times, 500 ms apart. "Start" is sent once.
+- **Retry:** start and stop are each sent 3 times, 500 ms apart.
+- **Precondition:** remote firmware 7.2 or later, remote in TEST. No effect on 6.1.9 (verified).
 - **Example:** `81 00 12 01 94`.
 - **Gen 1:** not present.
 - **Confidence:** code, bytecode. How the address applies to multi-bank

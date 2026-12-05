@@ -1,4 +1,5 @@
-# Host unit tests for the protocol core, the status LED logic, the BLE JSON lines, the WiFi form /
+# Host unit tests for the protocol core (with and without the settings messages), the settings
+# control parser, the status LED logic, the BLE JSON lines, the WiFi form /
 # HTTP API helpers and the OTA signature check. Needs only a C compiler:
 #     make -C firmware/test
 # test_ota_verify builds ESP-IDF's own mbedtls sources from PlatformIO's framework-espidf package
@@ -7,9 +8,19 @@ CC ?= cc
 CFLAGS ?= -std=c99 -Wall -Wextra -Werror -Wconversion -O1 -g -fsanitize=address,undefined
 PROTO := ../components/cobra_proto
 
+# The protocol core twice: settings compiled in (as the firmware with BRIDGE_CONTROL_SETTINGS=y)
+# and compiled out (=n; the source's own default).
 build/test_cobra_proto: test_cobra_proto.c $(PROTO)/cobra_proto.c $(PROTO)/include/cobra_proto.h
 	@mkdir -p build
+	$(CC) $(CFLAGS) -DCOBRA_SETTINGS_ENABLED=1 -I$(PROTO)/include -o $@ test_cobra_proto.c $(PROTO)/cobra_proto.c
+
+build/test_cobra_proto_nosettings: test_cobra_proto.c $(PROTO)/cobra_proto.c $(PROTO)/include/cobra_proto.h
+	@mkdir -p build
 	$(CC) $(CFLAGS) -I$(PROTO)/include -o $@ test_cobra_proto.c $(PROTO)/cobra_proto.c
+
+build/test_control: test_control.c ../main/control.c ../main/control.h $(PROTO)/cobra_proto.c $(PROTO)/include/cobra_proto.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -DCOBRA_SETTINGS_ENABLED=1 -I$(PROTO)/include -I../main -o $@ test_control.c ../main/control.c $(PROTO)/cobra_proto.c
 
 build/test_status_led: test_status_led.c ../main/status_led_logic.c ../main/status_led_logic.h ../main/bridge_state.h $(PROTO)/cobra_proto.c
 	@mkdir -p build
@@ -44,8 +55,11 @@ OTA_TEST :=
 endif
 
 .PHONY: test clean
-test: build/test_cobra_proto build/test_status_led build/test_ble_json build/test_net_api $(OTA_TEST)
+test: build/test_cobra_proto build/test_cobra_proto_nosettings build/test_control build/test_status_led \
+      build/test_ble_json build/test_net_api $(OTA_TEST)
 	./build/test_cobra_proto
+	./build/test_cobra_proto_nosettings
+	./build/test_control
 	./build/test_status_led
 	./build/test_ble_json
 	./build/test_net_api

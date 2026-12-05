@@ -30,7 +30,9 @@
  * all the time (uptime, ages, frame counters), for change detection: compare
  * the cmp form, send the full form.
  */
-size_t blej_hello(char *out, size_t cap, const char *fw_name, const char *fw_version, uint32_t now_ms);
+/* control: "settings" (the settings control path is built in: read_only false) or "none" (read_only true). */
+size_t blej_hello(char *out, size_t cap, const char *fw_name, const char *fw_version, uint32_t now_ms,
+                  const char *control);
 size_t blej_bridge(char *out, size_t cap, const bridge_state_t *s, uint32_t now_ms, bool cmp);
 size_t blej_remote(char *out, size_t cap, const bridge_state_t *s, uint32_t now_ms, bool cmp);
 size_t blej_module(char *out, size_t cap, const cobra_module_entry_t *e, uint32_t now_ms, bool cmp);

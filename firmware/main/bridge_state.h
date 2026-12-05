@@ -1,7 +1,7 @@
 /*
  * Shared state between the USB tasks (writers), the web page and the
  * Bluetooth LE link (readers; ble_link.c writes only its own `ble` field,
- * wifi_sta.c only `net`, ota.c only `fw`). All access goes through bridge_state_lock()/unlock(); the
+ * wifi_sta.c only `net`, ota.c only `fw`, web.c and usb_bridge.c `ctl`). All access goes through bridge_state_lock()/unlock(); the
  * web handler takes a private copy with bridge_state_snapshot().
  */
 #pragma once
@@ -32,7 +32,7 @@ typedef struct {
 
 typedef struct {
     uint32_t t_ms;
-    char text[72];
+    char text[112];
 } event_log_t;
 
 /* USB devices seen by the host library (the "USB devices seen" table). */
@@ -85,10 +85,25 @@ typedef struct {
     bool sta_pass_set;          /* false = open network */
     uint8_t sta_ip[4];          /* valid when STA_CONNECTED */
     int8_t rssi;                /* dBm, valid when STA_CONNECTED; 0 = not read yet */
+    uint8_t bssid[6];           /* access point joined, valid when STA_CONNECTED and channel != 0 */
+    uint8_t channel;            /* its primary channel, 0 = not read yet */
     uint8_t last_reason;        /* last disconnect reason (wifi_err_reason_t), 0 = none */
     uint32_t retries;           /* failed attempts since the last connection */
     uint32_t retry_at_ms;
 } net_status_t;
+
+/* Settings control path (web.c and usb_bridge.c write; see control.h and README "Control (settings)"). */
+typedef struct {
+    bool enabled;               /* built with BRIDGE_CONTROL_SETTINGS */
+    uint32_t accepted;          /* requests sent to the remote, since boot */
+    uint32_t refused;           /* requests not sent (bad request, busy, USB down, policy, tx error) */
+    bool have_last;
+    uint32_t last_t_ms;
+    uint8_t last_src[4];        /* IPv4 address of the requester */
+    char last_cmd[40];          /* "flash module 2 off" */
+    char last_result[128];      /* "sent 3x to address 2 (own)" / "refused: usb_down" */
+    char last_frame[24];        /* "81 00 02 00 83", "" if nothing was sent */
+} control_status_t;
 
 /* The running firmware image and over-the-air updates (ota.c writes). */
 typedef struct {
@@ -159,12 +174,17 @@ typedef struct {
     uint32_t lib_flag_events;       /* usb_host_lib_handle_events() returns with any flag set */
     uint32_t lib_no_clients, lib_all_free;
     uint32_t lib_flags_seen;        /* OR of all flags seen */
-    uint32_t root_power_cycles;     /* re-enumerations by root port power cycle */
-    uint32_t recover_failures;      /* failed recoveries in a row (watchdog trips / failed re-opens) */
+    uint32_t root_power_cycles;     /* re-enumerations by root port power cycle, since boot */
+    uint32_t recover_cycles;        /* power cycles in the current recovery, 0 = not recovering */
+    uint32_t recover_cycle_t_ms;    /* when the last recovery power cycle ended (port back on) */
+    uint32_t recover_next_ms;       /* earliest time for the next recovery power cycle (backoff) */
+    uint32_t tx_fail_ends;          /* sessions ended because a USB write failed */
+    uint32_t first_rx_ms;           /* boot to the first valid frame, 0 = none yet */
 
     ble_status_t ble;
     net_status_t net;
     fw_status_t fw;
+    control_status_t ctl;
 } bridge_state_t;
 
 static inline const char *sta_state_name(sta_state_t s)

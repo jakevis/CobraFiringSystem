@@ -75,6 +75,7 @@ static void full_state(void)
     st.last_rx_ms = 4000000000u;
     st.rx_frames = st.tx_frames = st.rx_junk_bytes = st.tx_refused = st.tx_errors = UINT32_MAX;
     st.watchdog_trips = UINT32_MAX;
+    st.first_rx_ms = UINT32_MAX;
     snprintf(st.open_err, sizeof(st.open_err), "ESP_ERR_NOT_SUPPORTED_\"x\\");
     st.open_err_t_ms = 5;
     st.have_devinfo = true;
@@ -98,10 +99,13 @@ static void test_messages(void)
     full_state();
     size_t n;
 
-    n = blej_hello(line, sizeof(line), "cobra_bridge", "d8d8ed6-dirty", NOW);
+    n = blej_hello(line, sizeof(line), "cobra_bridge", "d8d8ed6-dirty", NOW, "none");
     CHECK(valid_line(line, n));
-    CHECK(has(line, "{\"t\":\"hello\",\"v\":1,") && has(line, "\"fw\":\"cobra_bridge\"") && has(line, "\"read_only\":true"));
-    n = blej_hello(line, sizeof(line), "a\"b\\c\x01\xff", NULL, 0);   /* escaped, sanitised, NULL ok */
+    CHECK(has(line, "{\"t\":\"hello\",\"v\":1,") && has(line, "\"fw\":\"cobra_bridge\"") &&
+          has(line, "\"read_only\":true,\"control\":\"none\"}"));
+    n = blej_hello(line, sizeof(line), "cobra_bridge", "x", NOW, "settings");   /* settings control built in */
+    CHECK(valid_line(line, n) && has(line, "\"read_only\":false,\"control\":\"settings\"}"));
+    n = blej_hello(line, sizeof(line), "a\"b\\c\x01\xff", NULL, 0, NULL);   /* escaped, sanitised, NULL ok */
     CHECK(valid_line(line, n));
     CHECK(has(line, "\"fw\":\"a\\\"b\\\\c??\"") && has(line, "\"fw_ver\":\"\""));
 
@@ -110,6 +114,7 @@ static void test_messages(void)
     CHECK(has(line, "{\"t\":\"bridge\",\"up_ms\":4000000000,\"usb\":\"open\",\"vid\":\"2504\",\"pid\":\"0300\""));
     CHECK(has(line, "\"led\":\"modules_stale\"") && has(line, "\"led_words\":\"green, off-blink"));
     CHECK(has(line, "\"rx\":4294967295") && has(line, "\"modules\":40,\"stale\":20"));
+    CHECK(has(line, "\"opens\":4294967295,\"first_rx_ms\":4294967295,"));
     CHECK(has(line, "\"open_err\":\"ESP_ERR_NOT_SUPPORTED_\\\"x\\\\\""));
     size_t full = n;
     n = blej_bridge(line, sizeof(line), &st, NOW, true);
@@ -241,7 +246,8 @@ static void test_full_snapshot_sizes(void)
     size_t n, worst = 0;
     unsigned lines = 0;
 #define ONE(expr) do { n = (expr); CHECK(valid_line(line, n)); if (n > worst) worst = n; lines++; } while (0)
-    ONE(blej_hello(line, sizeof(line), "cobra_bridge_with_a_long_name_xx", "v1.2.3-45-gabcdef0-dirty-and-more", NOW));
+    ONE(blej_hello(line, sizeof(line), "cobra_bridge_with_a_long_name_xx", "v1.2.3-45-gabcdef0-dirty-and-more", NOW,
+                   "settings"));
     ONE(blej_bridge(line, sizeof(line), &st, NOW, false));
     ONE(blej_remote(line, sizeof(line), &st, NOW, false));
     for (unsigned i = 0; i < st.usb_dev_n; i++) ONE(blej_usbdev(line, sizeof(line), &st.usb_devs[i]));
@@ -288,7 +294,7 @@ static void test_chunks(void)
     static char lines[64][BLEJ_LINE_MAX + 1];
     size_t lens[64];
     unsigned nl = 0;
-    lens[nl] = blej_hello(lines[nl], sizeof(lines[0]), "cobra_bridge", "x", 5); nl++;
+    lens[nl] = blej_hello(lines[nl], sizeof(lines[0]), "cobra_bridge", "x", 5, "none"); nl++;
     lens[nl] = blej_bridge(lines[nl], sizeof(lines[0]), &st, NOW, false); nl++;
     lens[nl] = blej_remote(lines[nl], sizeof(lines[0]), &st, NOW, false); nl++;
     for (unsigned i = 0; i < 40; i++, nl++) lens[nl] = blej_module(lines[nl], sizeof(lines[0]), &st.modules.e[i], NOW, false);

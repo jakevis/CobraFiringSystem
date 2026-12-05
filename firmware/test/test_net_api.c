@@ -232,7 +232,10 @@ static void test_status_lines(void)
     memset(&out, 0, sizeof(out));
     api_status_lines(&st, 5000, "cobra_bridge", "d8d8ed6-dirty+20261204.153012", line, sizeof(line), sink, &out);
     CHECK(lines_ok(&out, types, sizeof(types)));
-    CHECK(!strcmp(types, "hello,net,bridge,remote,modules_end"));
+    CHECK(!strcmp(types, "hello,net,control,bridge,remote,modules_end"));
+    CHECK(strstr(out.text, "\"read_only\":true,\"control\":\"none\"") != NULL);
+    CHECK(strstr(out.text, "{\"t\":\"control\",\"enabled\":false,\"auth\":\"none\",\"accepted\":0,\"refused\":0,"
+                           "\"last\":null}\n") != NULL);
     CHECK(strstr(out.text, "\"fw_ver\":\"d8d8ed6-dirty+20261204.153012\"") != NULL);
     CHECK(strstr(out.text, "\"sta\":\"not_configured\",\"ssid\":null,\"ip\":null") != NULL);
 
@@ -253,7 +256,8 @@ static void test_status_lines(void)
     memset(&out, 0, sizeof(out));
     api_status_lines(&st, 5000, "cobra_bridge", "v1", line, sizeof(line), sink, &out);
     CHECK(lines_ok(&out, types, sizeof(types)));
-    CHECK(!strcmp(types, "hello,net,bridge,remote,module,module,modules_end,usbdev,usbdev"));
+    CHECK(!strcmp(types, "hello,net,control,bridge,remote,module,module,modules_end,usbdev,usbdev"));
+    CHECK(strstr(out.text, "\"bssid\":null,\"channel\":null") != NULL);   /* connected, AP not read yet */
     CHECK(strstr(out.text, "\"ssid\":\"Home \\\"5G\\\"\\\\\"") != NULL);
     CHECK(strstr(out.text, "\"ip\":\"192.168.1.50\",\"rssi\":-61") != NULL);
     CHECK(strstr(out.text, "\"hostname\":\"cobra-bridge\",\"mdns\":false,\"ap_ssid\":\"cobra-bridge-1A2B\"") != NULL);
@@ -266,11 +270,61 @@ static void test_status_lines(void)
     st.net.retries = 3;
     st.net.last_reason = 201;
     CHECK(valid_line(line, api_net_line(line, sizeof(line), &st.net)));
-    CHECK(strstr(line, "\"sta\":\"retry_wait\",\"ssid\":\"Home") && strstr(line, "\"ip\":null,\"rssi\":null,\"retries\":3,\"reason\":201"));
+    CHECK(strstr(line, "\"sta\":\"retry_wait\",\"ssid\":\"Home") &&
+          strstr(line, "\"ip\":null,\"rssi\":null,\"bssid\":null,\"channel\":null,\"retries\":3,\"reason\":201"));
     st.net.sta = STA_CONNECTED;
     st.net.rssi = 0;
     CHECK(valid_line(line, api_net_line(line, sizeof(line), &st.net)) && strstr(line, "\"rssi\":null"));
     CHECK(api_net_line(line, 20, &st.net) == 0 && line[0] == 0);   /* does not fit: nothing */
+
+    /* Access point joined: BSSID and channel. */
+    static const uint8_t BSSID[6] = { 0xa4, 0x2b, 0xb0, 0x01, 0xfe, 0x0c };
+    memcpy(st.net.bssid, BSSID, 6);
+    st.net.channel = 11;
+    st.net.rssi = -50;
+    CHECK(valid_line(line, api_net_line(line, sizeof(line), &st.net)));
+    CHECK(strstr(line, "\"rssi\":-50,\"bssid\":\"a4:2b:b0:01:fe:0c\",\"channel\":11,") != NULL);
+    st.net.sta = STA_CONNECTING;   /* not connected: not shown even if left over */
+    CHECK(valid_line(line, api_net_line(line, sizeof(line), &st.net)) && strstr(line, "\"bssid\":null"));
+}
+
+static void test_control_json(void)
+{
+    control_status_t c;
+    memset(&c, 0, sizeof(c));
+    c.enabled = true;
+    c.accepted = 3;
+    c.refused = 2;
+    CHECK(valid_line(line, api_control_line(line, sizeof(line), &c, 5000)));
+    CHECK(!strcmp(line, "{\"t\":\"control\",\"enabled\":true,\"auth\":\"none\",\"accepted\":3,\"refused\":2,"
+                        "\"last\":null}\n"));
+    c.have_last = true;
+    c.last_t_ms = 4000;
+    c.last_src[0] = 192, c.last_src[1] = 168, c.last_src[2] = 1, c.last_src[3] = 20;
+    snprintf(c.last_cmd, sizeof(c.last_cmd), "flash module 2 off");
+    snprintf(c.last_result, sizeof(c.last_result), "sent 3x to address 2 (own) \"q\"");
+    snprintf(c.last_frame, sizeof(c.last_frame), "81 00 02 00 83");
+    CHECK(valid_line(line, api_control_line(line, sizeof(line), &c, 5000)));
+    CHECK(strstr(line, "\"last\":{\"cmd\":\"flash module 2 off\",\"result\":\"sent 3x to address 2 (own) \\\"q\\\"\","
+                       "\"frame\":\"81 00 02 00 83\",\"src\":\"192.168.1.20\",\"ago_ms\":1000}}") != NULL);
+    c.last_frame[0] = 0;
+    CHECK(valid_line(line, api_control_line(line, sizeof(line), &c, 5000)) && strstr(line, "\"frame\":null"));
+
+    char out[512];
+    api_ctl_reply_t ok = { .ok = true, .code = "sent", .cmd = "flash", .has_module = true, .module = 1,
+                           .has_address = true, .address = 0, .address_rule = "parent", .frame = "81 00 00 00 81",
+                           .sends = 3 };
+    size_t n = api_control_json(out, sizeof(out), &ok);
+    CHECK(valid_line(out, n));
+    CHECK(!strcmp(out, "{\"ok\":true,\"result\":\"sent\",\"detail\":null,\"cmd\":\"flash\",\"module\":1,\"address\":0,"
+                       "\"address_rule\":\"parent\",\"frame\":\"81 00 00 00 81\",\"sends\":3}\n"));
+    api_ctl_reply_t bad = { .ok = false, .code = "unknown_key", .detail = "a key this command does not take" };
+    n = api_control_json(out, sizeof(out), &bad);
+    CHECK(valid_line(out, n));
+    CHECK(!strcmp(out, "{\"ok\":false,\"error\":\"unknown_key\",\"detail\":\"a key this command does not take\","
+                       "\"cmd\":null,\"module\":null,\"address\":null,\"address_rule\":null,\"frame\":null,"
+                       "\"sends\":0}\n"));
+    CHECK(api_control_json(out, 30, &ok) == 0 && out[0] == 0);
 }
 
 static void test_frames_lines(void)
@@ -367,6 +421,7 @@ int main(void)
     test_form();
     test_softap();
     test_status_lines();
+    test_control_json();
     test_frames_lines();
     test_version_json();
     test_sig_hex();

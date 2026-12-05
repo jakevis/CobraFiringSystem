@@ -10,7 +10,8 @@
  *                      against the public key compiled into this firmware.
  *   GET  /api/version  running version, partition, verification state.
  *
- * Nothing here includes usb_bridge.h or can transmit to the remote.
+ * Nothing here can transmit to the remote. ota.c includes usb_bridge.h only
+ * for usb_bridge_shutdown() before the reboot (DTR/RTS off, close, port off).
  */
 #pragma once
 

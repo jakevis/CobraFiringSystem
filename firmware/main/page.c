@@ -156,8 +156,23 @@ static void render_usb_host(out_t *o, const bridge_state_t *s, uint32_t now)
     outf(o, "<tr><th>host library flags</th><td>%" PRIu32 " event(s): NO_CLIENTS %" PRIu32 ", ALL_FREE %" PRIu32
             " (seen 0x%02" PRIX32 ")</td></tr>",
          s->lib_flag_events, s->lib_no_clients, s->lib_all_free, s->lib_flags_seen);
-    outf(o, "<tr><th>recovery</th><td>%" PRIu32 " failed in a row; %" PRIu32 " root port power cycle(s)</td></tr>",
-         s->recover_failures, s->root_power_cycles);
+    outf(o, "<tr><th>recovery</th><td>");
+    if (s->recover_cycles) {
+        fmt_ago(t, sizeof(t), now, s->recover_cycle_t_ms);
+        outf(o, "<span class=w>recovering</span>: %" PRIu32 " power cycle(s) so far, last %s", s->recover_cycles, t);
+        if ((int32_t)(s->recover_next_ms - now) > 0)
+            outf(o, "; next allowed in %" PRIu32 " s", (s->recover_next_ms - now + 999) / 1000);
+    } else {
+        outf(o, "not recovering");
+    }
+    outf(o, "; %" PRIu32 " root port power cycle(s) since boot; %" PRIu32 " session(s) ended by a failed write</td></tr>",
+         s->root_power_cycles, s->tx_fail_ends);
+    if (s->first_rx_ms) {
+        fmt_time(t, sizeof(t), s->first_rx_ms);
+        outf(o, "<tr><th>first frame after boot</th><td>%s s</td></tr>", t);
+    } else {
+        outf(o, "<tr><th>first frame after boot</th><td>none yet</td></tr>");
+    }
     if (s->usb_scans)
         outf(o, "<tr><th>host library</th><td>%d device(s), %d client(s)</td></tr>", s->lib_num_devices, s->lib_num_clients);
     outf(o, "</table>");
@@ -246,8 +261,14 @@ static void render_network(out_t *o, const bridge_state_t *s, uint32_t now)
              n->sta_ip[3]);
         if (n->rssi) outf(o, "<tr><th>RSSI</th><td>%d dBm</td></tr>", n->rssi);
         else outf(o, "<tr><th>RSSI</th><td>-</td></tr>");
+        if (n->channel)
+            outf(o, "<tr><th>access point</th><td>%02x:%02x:%02x:%02x:%02x:%02x, channel %u</td></tr>", n->bssid[0],
+                 n->bssid[1], n->bssid[2], n->bssid[3], n->bssid[4], n->bssid[5], n->channel);
+        else
+            outf(o, "<tr><th>access point</th><td>-</td></tr>");
     } else {
-        outf(o, "<tr><th>IP address</th><td>-</td></tr><tr><th>RSSI</th><td>-</td></tr>");
+        outf(o, "<tr><th>IP address</th><td>-</td></tr><tr><th>RSSI</th><td>-</td></tr>"
+                "<tr><th>access point</th><td>-</td></tr>");
     }
     outf(o, "<tr><th>hostname</th><td>");
     out_attr(o, n->hostname, sizeof(n->hostname));
@@ -255,6 +276,30 @@ static void render_network(out_t *o, const bridge_state_t *s, uint32_t now)
     out_attr(o, n->ap_ssid, sizeof(n->ap_ssid));
     outf(o, ", always on</td></tr></table><a href=/wifi>WiFi settings</a> "
             "<small>(can only be changed from the bridge's own WiFi)</small>");
+}
+
+static void render_control(out_t *o, const bridge_state_t *s, uint32_t now)
+{
+    const control_status_t *c = &s->ctl;
+    outf(o, "<h2>Control</h2><table><tr><th>settings control</th><td>%s</td></tr>",
+         c->enabled ? "<span class=w>enabled, no authentication</span> (POST /api/control/send)" : "no (not built in)");
+    outf(o, "<tr><th>requests</th><td>%" PRIu32 " sent, %" PRIu32 " refused</td></tr>", c->accepted, c->refused);
+    if (c->have_last) {
+        char t[24];
+        fmt_ago(t, sizeof(t), now, c->last_t_ms);
+        outf(o, "<tr><th>last command</th><td>");
+        out_attr(o, c->last_cmd, sizeof(c->last_cmd));
+        outf(o, " <small>(from %u.%u.%u.%u, %s)</small></td></tr><tr><th>result</th><td>", c->last_src[0],
+             c->last_src[1], c->last_src[2], c->last_src[3], t);
+        out_attr(o, c->last_result, sizeof(c->last_result));
+        outf(o, "</td></tr><tr><th>frame sent</th><td><code>");
+        out_attr(o, c->last_frame[0] ? c->last_frame : "-", sizeof(c->last_frame));
+        outf(o, "</code></td></tr>");
+    } else {
+        outf(o, "<tr><th>last command</th><td>none since boot</td></tr>");
+    }
+    outf(o, "</table><small>Only four settings messages: flash cues (0x81), remote channel (0x23), module channel "
+            "(0x80), module mode (0x27). Nothing that arms or fires. Anyone on this network can use it.</small>");
 }
 
 static void render_firmware(out_t *o, const bridge_state_t *s)
@@ -350,7 +395,8 @@ void page_render(const bridge_state_t *s, uint32_t now, page_write_fn write, voi
 
     page_head(o, "cobra bridge", true);
     fmt_time(t, sizeof(t), now);
-    outf(o, "<b>COBRA 18R2 bridge</b> &middot; milestone 1, read-only &middot; uptime %s s", t);
+    outf(o, "<b>COBRA 18R2 bridge</b> &middot; milestone 1, %s &middot; uptime %s s",
+         s->ctl.enabled ? "read-only status + <span class=w>settings control (no auth)</span>" : "read-only", t);
     outf(o, "<br>firmware ");
     out_attr(o, s->fw.version[0] ? s->fw.version : "?", sizeof(s->fw.version));
     outf(o, " on ");
@@ -465,6 +511,7 @@ void page_render(const bridge_state_t *s, uint32_t now, page_write_fn write, voi
     outf(o, "</table><small>Read-only status over BLE, no pairing. Nothing received over Bluetooth "
             "can send anything to the remote.</small>");
 
+    render_control(o, s, now);
     render_network(o, s, now);
     render_firmware(o, s);
 

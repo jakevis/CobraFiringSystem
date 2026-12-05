@@ -182,6 +182,42 @@ suggested:
 - Remote status bytes 4-5 followed the remote's channel when it was changed
   from 0 to 2.
 
+## Settings messages (2026-12-04)
+
+Sent through the bridge to the 18R2 on firmware 6.1.9, 18M keyed to TEST.
+
+| Message | Sent | Result |
+|---------|------|--------|
+| 0x23 set remote channel | `23 00 05 28`, `23 00 02 25` | Works. Remote status bytes 4-5 follow. |
+| 0x27 set module mode | `27 00 02 09 32` (eMatch 12 V) | Works. Module record byte 13 went `0a` to `09`. |
+| 0x27 set module mode | `27 00 02 02 2b` (clip-on 14.8 V) | Works. Byte 13 went to `02` and held. |
+| 0x80 update module channel | `80 00 02 00 05 00 87` | No effect. The module stayed on channel 2. |
+| 0x81 flash cues | `81 00 02 01 84` | No visible effect on the module. |
+
+- 0x80 and 0x81 are features of remote firmware 7.2 and later. COBRA's app
+  hides both below 7.2, so on 6.1.9 "no effect" is the expected result. On
+  this firmware a module's channel is set at the module.
+- 0x27 uses the module id from record bytes 4-5 (the parent id for a
+  multi-bank module) and has no firmware gate.
+- Record byte 13: low bits are the voltage code (0-4 = 9, 12, 14.8, 18,
+  24 V) and `08` is set for eMatch, clear for clip-on.
+- **The battery level is relative to the voltage setting.** The 18M read
+  5/5 at 14.8 V and 9/9 at 12 V, with nothing else changed.
+- The byte read as signal strength (byte 9) also moved with the setting
+  (about 28 at 14.8 V, 14 at 12 V, both ways), so it may not be purely
+  signal strength.
+- Viewing the igniter setting on the 18M itself means pressing its button,
+  which changes the setting. Read it from the record instead.
+
+## The remote and a restarting host
+
+When the USB host restarts while the remote stays powered (for example
+behind a self-powered hub), the remote can be opened but stays silent and
+every write fails. It recovers once the host has dropped the link properly:
+the bridge now closes the port and powers its USB port off for 1.5 s before
+a restart and again at boot, and the remote then answers about 3 s after
+boot.
+
 ## Observed but not yet understood
 
 - Byte 17 of every 0x45 record is `a4`, including the markers. Not read by

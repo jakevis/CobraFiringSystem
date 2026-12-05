@@ -10,13 +10,22 @@
  *   (the CDC-ACM driver's own task calls rx_cb/event_cb below)
  *
  * Behind a hub: the 18R2 is opened by VID/PID at any address, retried every
- * OPEN_RETRY_MS whatever else enumerates. A root port power cycle resets the
- * hub and everything on it, so when a hub is on the bus the watchdog closes
- * and re-opens several times before it falls back to one.
+ * OPEN_RETRY_MS whatever else enumerates.
+ *
+ * Recovery: the root port starts unpowered at every boot and is held off for
+ * PORT_OFF_MS (covers crashes and resets). A session that goes silent
+ * (watchdog) or whose write fails ends at once and the root port is power
+ * cycled (off PORT_OFF_MS), with no close/re-open steps in between (they did
+ * not help on the bench). Further cycles in the same recovery wait
+ * CYCLE_BACKOFF_MS; after each one the hub gets SETTLE_MS to enumerate.
+ * usb_bridge_shutdown() takes the link down cleanly before a planned restart.
  *
  * The only code path that writes to the remote is bridge_transmit(), which
- * goes through cobra_build_tx() and therefore the compile-time policy table
- * in components/cobra_proto.
+ * goes through cobra_build_tx_auth() and therefore the compile-time policy
+ * table in components/cobra_proto. The session's own queue only ever passes
+ * COBRA_TX_AUTH_NONE (read-only messages). The settings control path
+ * (control_*() below) takes one request at a time from control_slot.c and is
+ * the only caller that passes COBRA_TX_AUTH_SETTINGS.
  */
 #include "usb_bridge.h"
 
@@ -26,9 +35,12 @@
 
 #include "bridge_state.h"
 #include "cobra_proto.h"
+#include "control.h"
+#include "control_slot.h"
 #include "esp_log.h"
 #include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
 #include "usb/cdc_acm_host.h"
@@ -54,17 +66,23 @@ static const char *TAG = "usb";
 #define REFRESH_WAIT_MS      ((uint32_t)CONFIG_BRIDGE_REFRESH_WAIT_MS)
 #define WALK_MIN_INTERVAL_MS ((uint32_t)CONFIG_BRIDGE_WALK_MIN_INTERVAL_MS)
 #define PERIODIC_REFRESH_MS  ((uint32_t)CONFIG_BRIDGE_PERIODIC_REFRESH_S * 1000u)
-#define PORT_OFF_MS        1000  /* root port power-off time when re-enumerating */
+#define PORT_OFF_MS        ((uint32_t)CONFIG_BRIDGE_USB_PORT_OFF_MS)   /* root port off: boot, cycle, shutdown */
+#define SETTLE_MS          3000  /* after a recovery power-on: hub + devices enumerate before the next open */
+#define REAPPEAR_MS        20000 /* recovering and the 18R2 not back this long after a cycle: cycle again */
+#define SHUTDOWN_ACK_MS    2000  /* usb_bridge_shutdown(): wait this long for the cobra task */
 #define OPEN_TIMEOUT_MS    1500  /* cdc_acm_host_open() polls the device list this long */
 #define OPEN_RETRY_MS      2000  /* one open attempt this often while the 18R2 is not open */
-#define POWER_CYCLE_AFTER_DIRECT 2   /* failed recoveries before a root port power cycle: no hub */
-#define POWER_CYCLE_AFTER_HUB    5   /* ... and with a hub on the bus (it resets the whole hub) */
 #define SCAN_EVERY_MS      2000  /* USB device table refresh */
+
+/* Minimum time from one recovery power cycle to the next, by cycles so far (last entry repeats). */
+static const uint32_t CYCLE_BACKOFF_MS[] = { 5000, 10000, 20000, 30000 };
 
 /* -------------------------------------------------------- driver callbacks */
 
 static StreamBufferHandle_t s_rx;           /* bytes from the CDC driver task */
 static atomic_bool s_disconnected;
+static atomic_bool s_shutdown_req;          /* usb_bridge_shutdown() asked the cobra task to stop */
+static SemaphoreHandle_t s_shutdown_done;   /* given by the cobra task once the port is off */
 static atomic_uint_fast32_t s_rx_overflow;  /* bytes lost because the stream buffer was full */
 
 static void set_err_name(char *dst, esp_err_t err)
@@ -270,17 +288,28 @@ static void scan_task(void *arg)
     }
 }
 
-/* A hub is on the bus (the 18R2 behind one, or any hub in the latest scan). */
-static bool hub_on_bus(void)
+/* ---------------------------------------------------------------- recovery */
+
+/* Cobra task only (on_frame runs in it too). */
+static struct {
+    int cycles;           /* root port power cycles in this recovery, 0 = not recovering */
+    uint32_t cycle_ms;    /* when the last one ended (port back on) */
+} s_rec;
+
+static uint32_t cycle_backoff_ms(int cycles)
 {
-    bool hub = false;
+    size_t n = sizeof(CYCLE_BACKOFF_MS) / sizeof(CYCLE_BACKOFF_MS[0]);
+    size_t i = cycles <= 1 ? 0 : (size_t)(cycles - 1);
+    return CYCLE_BACKOFF_MS[i < n ? i : n - 1];
+}
+
+static void publish_recovery(void)
+{
     bridge_state_t *st = bridge_state_lock();
-    for (int i = 0; i < st->usb_dev_n; i++) {
-        const usb_dev_entry_t *e = &st->usb_devs[i];
-        if (!e->err[0] && (e->dev_class == USB_CLASS_HUB || e->parent_addr != 0)) hub = true;
-    }
+    st->recover_cycles = (uint32_t)s_rec.cycles;
+    st->recover_cycle_t_ms = s_rec.cycles ? s_rec.cycle_ms : 0;
+    st->recover_next_ms = s_rec.cycles ? s_rec.cycle_ms + cycle_backoff_ms(s_rec.cycles) : 0;
     bridge_state_unlock();
-    return hub;
 }
 
 /* ------------------------------------------------------------- the session */
@@ -293,6 +322,7 @@ typedef struct {
     cdc_acm_dev_hdl_t dev;
     cobra_reader_t reader;
     uint32_t opened_ms, last_tx_ms, last_byte_ms, last_frame_ms;
+    esp_err_t tx_err;            /* a USB write failed: the session is broken (ends at once) */
 
     tx_item_t q[8];
     int qn;
@@ -314,6 +344,15 @@ typedef struct {
     uint32_t refresh_ms;         /* last 0x63 sent */
     uint32_t notice_status_ms;   /* last heartbeat-triggered status request */
     uint32_t aged_ms;
+
+    /* Settings control: one request at a time, taken from control_slot. */
+    bool ctl_active;
+    ctl_request_t ctl_req;
+    ctl_result_t ctl_res;
+    uint8_t ctl_payload[5];
+    size_t ctl_len;
+    unsigned ctl_sends_total;
+    uint32_t ctl_next_ms;
 } session_t;
 
 static void hex(char *out, size_t cap, const uint8_t *b, size_t n)
@@ -323,27 +362,43 @@ static void hex(char *out, size_t cap, const uint8_t *b, size_t n)
     if (k) out[k - 1] = 0; else if (cap) out[0] = 0;
 }
 
+typedef struct {
+    cobra_tx_result_t r;          /* policy result */
+    esp_err_t err;                /* USB write result (when r == COBRA_TX_OK) */
+    uint8_t frame[COBRA_MAX_TX];
+    size_t n;
+} tx_report_t;
+
 /*
  * The single function that transmits to the remote. Refuses anything the
  * policy table does not allow, and enforces the minimum gap between sends.
+ * flags is COBRA_TX_AUTH_NONE except from the settings control path.
+ * Returns true if the frame was written; rep (may be NULL) gets the details.
  */
-static void bridge_transmit(session_t *s, uint8_t op, const uint8_t *payload, size_t len)
+static bool bridge_transmit(session_t *s, uint8_t op, const uint8_t *payload, size_t len, unsigned flags,
+                            tx_report_t *rep)
 {
-    uint8_t frame[COBRA_MAX_TX];
+    tx_report_t local;
+    if (!rep) rep = &local;
+    uint8_t *frame = rep->frame;
     size_t n;
-    cobra_tx_result_t r = cobra_build_tx(op, payload, len, frame, sizeof(frame), &n);
+    cobra_tx_result_t r = cobra_build_tx_auth(op, payload, len, flags, frame, sizeof(rep->frame), &n);
+    rep->r = r;
+    rep->err = ESP_OK;
+    rep->n = n;
     if (r != COBRA_TX_OK) {
         ESP_LOGE(TAG, "REFUSED to send opcode 0x%02X (%u payload bytes): %s", op, (unsigned)len,
                  cobra_tx_result_str(r));
         bridge_state_lock()->tx_refused++;
         bridge_state_unlock();
         bridge_log_event("refused tx 0x%02X: %s", op, cobra_tx_result_str(r));
-        return;
+        return false;
     }
     uint32_t since = bridge_now_ms() - s->last_tx_ms;
     if (since < TX_GAP_MS) vTaskDelay(pdMS_TO_TICKS(TX_GAP_MS - since));
 
     esp_err_t err = cdc_acm_host_data_tx_blocking(s->dev, frame, n, TX_TIMEOUT_MS);
+    rep->err = err;
     s->last_tx_ms = bridge_now_ms();
     char h[3 * COBRA_MAX_TX + 1];
     hex(h, sizeof(h), frame, n);
@@ -351,12 +406,13 @@ static void bridge_transmit(session_t *s, uint8_t op, const uint8_t *payload, si
         ESP_LOGE(TAG, "TX %s failed: %s", h, esp_err_to_name(err));
         bridge_state_lock()->tx_errors++;
         bridge_state_unlock();
+        s->tx_err = err;   /* run_session() ends the session: no more writes to a dead link */
         /* A failed refresh still starts the wait: the walk after it works without one. */
         if (op == COBRA_TX_REFRESH) {
             s->refresh_sent = true;
             s->walk_due_ms = s->last_tx_ms + REFRESH_WAIT_MS;
         }
-        return;
+        return false;
     }
     ESP_LOGI(TAG, "TX %s  (%s)", h, cobra_tx_name(op));
     bridge_state_lock()->tx_frames++;
@@ -373,6 +429,7 @@ static void bridge_transmit(session_t *s, uint8_t op, const uint8_t *payload, si
         bridge_state_lock()->refresh_t_ms = s->last_tx_ms;
         bridge_state_unlock();
     }
+    return true;
 }
 
 static bool queued(const session_t *s, uint8_t op)
@@ -502,9 +559,19 @@ static void on_frame(const uint8_t *f, size_t len, void *ctx)
     if (quiet_heartbeat) ESP_LOGD(TAG, "RX %s  (%s)", h, cobra_rx_name(f[0]));
     else ESP_LOGI(TAG, "RX %s%s  (%s)", h, len > 24 ? " ..." : "", cobra_rx_name(f[0]));
 
+    if (s_rec.cycles) {   /* a valid frame ends a recovery */
+        bridge_log_event("remote answering again after %d root port power cycle(s)", s_rec.cycles);
+        s_rec.cycles = 0;
+        publish_recovery();
+    }
+
     bridge_state_t *st = bridge_state_lock();
     st->rx_frames++;
     st->last_rx_ms = now;
+    if (!st->first_rx_ms) {
+        st->first_rx_ms = now ? now : 1;
+        ESP_LOGI(TAG, "first valid frame %" PRIu32 " ms after boot", now);
+    }
     union {
         cobra_notice_t n;
         cobra_status_t s;
@@ -557,6 +624,133 @@ static void on_frame(const uint8_t *f, size_t len, void *ctx)
         on_module(s, f, len);
         break;
     }
+}
+
+/* ------------------------------------------------------- settings control */
+
+/* Report the request's result: state, event log, and back to the web handler. */
+static void control_finish(const ctl_request_t *req, const ctl_result_t *res)
+{
+    char cmd[40], result[128], frame[3 * COBRA_MAX_TX + 1] = "";
+    ctl_cmd_describe(&req->cmd, cmd, sizeof(cmd));
+    if (res->frame_len && res->sends) hex(frame, sizeof(frame), res->frame, res->frame_len);
+    if (res->code == CTL_RES_SENT) {
+        if (ctl_cmd_has_module(req->cmd.kind))
+            snprintf(result, sizeof(result), "sent %ux to address %u (%s)", res->sends, res->address,
+                     res->rule == CTL_ADDR_PARENT ? "parent" : res->rule == CTL_ADDR_OWN ? "own" : "not in table");
+        else
+            snprintf(result, sizeof(result), "sent %ux", res->sends);
+    } else {
+        snprintf(result, sizeof(result), "%s: %s", ctl_res_code(res->code), res->detail);
+    }
+    ctl_record(req->src, cmd, res->code == CTL_RES_SENT, result, frame);
+    ctl_slot_finish(res);
+}
+
+/* No device open: answer a waiting request at once. */
+static void control_refuse_usb_down(void)
+{
+    ctl_request_t req;
+    if (!ctl_slot_take(&req)) return;
+    ctl_result_t res = { .code = CTL_RES_USB_DOWN, .bank_of_id = 0xFF };
+    snprintf(res.detail, sizeof(res.detail), "the 18R2 is not open over USB");
+    control_finish(&req, &res);
+}
+
+/* Start a request: resolve the module address and build the payload. */
+static void control_start(session_t *s, const ctl_request_t *req)
+{
+    s->ctl_req = *req;
+    ctl_result_t *res = &s->ctl_res;
+    memset(res, 0, sizeof(*res));
+    res->bank_of_id = 0xFF;
+    const ctl_cmd_t *c = &req->cmd;
+    uint16_t addr = 0;
+    if (ctl_cmd_has_module(c->kind)) {
+        cobra_module_t rec = { 0 };
+        bool found = false;
+        bridge_state_t *st = bridge_state_lock();
+        for (unsigned i = 0; i < st->modules.n && i < COBRA_TABLE_MAX; i++)
+            if (st->modules.e[i].rec.id == c->module) {
+                rec = st->modules.e[i].rec;
+                found = true;
+            }
+        bridge_state_unlock();
+        addr = ctl_module_address(c->module, found ? &rec : NULL, &res->rule, &res->bank_of_id);
+        res->address = addr;
+    }
+    s->ctl_len = ctl_payload(c, addr, s->ctl_payload, sizeof(s->ctl_payload));
+    s->ctl_sends_total = ctl_cmd_sends(c);
+    s->ctl_next_ms = bridge_now_ms();
+    s->ctl_active = true;
+    ESP_LOGW(TAG, "settings request: %s (%u send(s))", ctl_cmd_name(c->kind), s->ctl_sends_total);
+}
+
+/* Called every loop of the session: take a request, send it (repeats for flash off), finish. */
+static void control_poll(session_t *s, uint32_t now)
+{
+    if (!s->ctl_active) {
+        ctl_request_t req;
+        if (!ctl_slot_take(&req)) return;
+        control_start(s, &req);
+    }
+    ctl_result_t *res = &s->ctl_res;
+    if ((int32_t)(now - s->ctl_next_ms) < 0) return;
+    if (queued(s, COBRA_TX_PINGBACK)) return;   /* the pingback must follow its 0x41 directly */
+    if (atomic_load(&s_disconnected) || !s->dev) {
+        res->code = res->sends ? CTL_RES_TX_FAILED : CTL_RES_USB_DOWN;
+        snprintf(res->detail, sizeof(res->detail), "device gone after %u of %u send(s)", res->sends,
+                 s->ctl_sends_total);
+        s->ctl_active = false;
+        control_finish(&s->ctl_req, res);
+        return;
+    }
+
+    tx_report_t rep;
+    bool ok = bridge_transmit(s, ctl_cmd_opcode(s->ctl_req.cmd.kind), s->ctl_payload, s->ctl_len,
+                              COBRA_TX_AUTH_SETTINGS, &rep);
+    if (rep.n) {
+        memcpy(res->frame, rep.frame, rep.n);
+        res->frame_len = rep.n;
+    }
+    if (!ok) {
+        if (rep.r != COBRA_TX_OK) {
+            res->code = CTL_RES_POLICY;
+            snprintf(res->detail, sizeof(res->detail), "%s", cobra_tx_result_str(rep.r));
+        } else {
+            res->code = CTL_RES_TX_FAILED;
+            snprintf(res->detail, sizeof(res->detail), "USB write failed (%s) after %u of %u send(s)",
+                     esp_err_to_name(rep.err), res->sends, s->ctl_sends_total);
+        }
+        s->ctl_active = false;
+        control_finish(&s->ctl_req, res);
+        return;
+    }
+    res->sends++;
+    if (res->sends < s->ctl_sends_total) {
+        s->ctl_next_ms = s->last_tx_ms + CTL_FLASH_OFF_GAP_MS;   /* never retried: only flash off repeats */
+        return;
+    }
+    res->code = CTL_RES_SENT;
+    if (s->ctl_req.cmd.kind == CTL_CMD_MODULE_CHANNEL && res->bank_of_id != 0xFF &&
+        res->bank_of_id != s->ctl_req.cmd.bank)
+        snprintf(res->detail, sizeof(res->detail), "module %u is bank %c; bank %c sent as given",
+                 s->ctl_req.cmd.module, 'A' + res->bank_of_id, 'A' + s->ctl_req.cmd.bank);
+    s->ctl_active = false;
+    control_finish(&s->ctl_req, res);
+    request_status(s);   /* read-only: lets the page show a channel change sooner */
+}
+
+/* The session ended with a request still running. */
+static void control_abort(session_t *s)
+{
+    if (!s->ctl_active) return;
+    ctl_result_t *res = &s->ctl_res;
+    res->code = res->sends ? CTL_RES_TX_FAILED : CTL_RES_USB_DOWN;
+    snprintf(res->detail, sizeof(res->detail), "USB session ended after %u of %u send(s)", res->sends,
+             s->ctl_sends_total);
+    s->ctl_active = false;
+    control_finish(&s->ctl_req, res);
 }
 
 /* Retries and stall handling. */
@@ -619,12 +813,13 @@ static void reset_modules(void)
     bridge_state_unlock();
 }
 
-typedef enum { END_DISCONNECTED, END_WATCHDOG } session_end_t;
+typedef enum { END_DISCONNECTED, END_WATCHDOG, END_TX_FAILED, END_SHUTDOWN } session_end_t;
 
 static session_end_t run_session(session_t *s)
 {
     uint8_t buf[128];
     for (;;) {
+        if (atomic_load(&s_shutdown_req)) return END_SHUTDOWN;
         if (atomic_load(&s_disconnected)) return END_DISCONNECTED;
 
         size_t n = xStreamBufferReceive(s_rx, buf, sizeof(buf), pdMS_TO_TICKS(20));
@@ -644,10 +839,14 @@ static session_end_t run_session(session_t *s)
 
         now = bridge_now_ms();
         timers(s, now);
+        control_poll(s, now);
+        if (s->tx_err != ESP_OK) return END_TX_FAILED;
+        now = bridge_now_ms();
         if (s->qn && now - s->last_tx_ms >= TX_GAP_MS) {
             tx_item_t it = s->q[0];
             memmove(s->q, s->q + 1, sizeof(s->q[0]) * (size_t)--s->qn);
-            bridge_transmit(s, it.op, it.payload, it.len);
+            bridge_transmit(s, it.op, it.payload, it.len, COBRA_TX_AUTH_NONE, NULL);
+            if (s->tx_err != ESP_OK) return END_TX_FAILED;
         }
 
         uint32_t since = bridge_now_ms() - (s->last_frame_ms ? s->last_frame_ms : s->opened_ms);
@@ -695,23 +894,60 @@ static void close_device(session_t *s)
     s->dev = NULL;
 }
 
+
+/* Wait ms, answering settings requests meanwhile (USB down). Returns false at once on a shutdown request. */
+static bool wait_ms(uint32_t ms)
+{
+    uint32_t t0 = bridge_now_ms();
+    while (bridge_now_ms() - t0 < ms) {
+        if (atomic_load(&s_shutdown_req)) return false;
+        control_refuse_usb_down();
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    return !atomic_load(&s_shutdown_req);
+}
+
 /*
- * Re-enumeration: power the root port off and on through the USB Host
- * Library. On the ESP32-S3 this is a logical port power state in the USB
- * controller; it disconnects the device and enumerates it again (bus reset),
- * but it does NOT remove 5 V from VBUS, because the board has no VBUS switch
- * the controller drives. Cutting VBUS needs external hardware (README).
+ * Root port power through the USB Host Library. On the ESP32-S3 this is a
+ * logical port power state in the USB controller; off disconnects everything
+ * on the port (a hub and all behind it), on enumerates again (bus reset). It
+ * does NOT remove 5 V from VBUS: the board has no VBUS switch the controller
+ * drives. Cutting VBUS needs external hardware (README).
  */
-static void reenumerate(void)
+static void port_power(bool on)
+{
+    esp_err_t err = usb_host_lib_set_root_port_power(on);
+    if (err != ESP_OK) ESP_LOGW(TAG, "root port power %s: %s", on ? "on" : "off", esp_err_to_name(err));
+}
+
+/*
+ * One recovery power cycle. Waits out the backoff since the previous cycle of
+ * this recovery, powers the root port off for PORT_OFF_MS and on again, then
+ * gives the hub and its devices SETTLE_MS to enumerate before the next open.
+ * Returns false if a shutdown was requested meanwhile.
+ */
+static bool recover_power_cycle(const char *why)
 {
     bridge_set_usb(USB_REENUMERATING, 0, 0);
+    if (s_rec.cycles) {
+        uint32_t since = bridge_now_ms() - s_rec.cycle_ms, need = cycle_backoff_ms(s_rec.cycles);
+        if (since < need) {
+            bridge_log_event("%s; power cycle %d in %" PRIu32 " s (backoff)", why, s_rec.cycles + 1,
+                             (need - since + 999) / 1000);
+            if (!wait_ms(need - since)) return false;
+            why = "backoff over";
+        }
+    }
+    bridge_log_event("%s; root port power cycle %d (off %" PRIu32 " ms)", why, s_rec.cycles + 1, PORT_OFF_MS);
     bridge_state_lock()->root_power_cycles++;
     bridge_state_unlock();
-    esp_err_t err = usb_host_lib_set_root_port_power(false);
-    if (err != ESP_OK) ESP_LOGE(TAG, "root port power off: %s", esp_err_to_name(err));
-    vTaskDelay(pdMS_TO_TICKS(PORT_OFF_MS));
-    err = usb_host_lib_set_root_port_power(true);
-    if (err != ESP_OK) ESP_LOGE(TAG, "root port power on: %s", esp_err_to_name(err));
+    port_power(false);
+    if (!wait_ms(PORT_OFF_MS)) return false;
+    port_power(true);
+    s_rec.cycles++;
+    s_rec.cycle_ms = bridge_now_ms();
+    publish_recovery();
+    return wait_ms(SETTLE_MS);
 }
 
 static void note_open(esp_err_t err)
@@ -728,38 +964,31 @@ static void note_open(esp_err_t err)
     bridge_state_unlock();
 }
 
-static void set_recover_failures(int n)
+/* usb_bridge_shutdown() asked: drop DTR/RTS, close, port off, report, then stay idle. Never returns. */
+static void do_shutdown(session_t *s)
 {
-    bridge_state_lock()->recover_failures = (uint32_t)n;
-    bridge_state_unlock();
-}
-
-/*
- * One more failed recovery (watchdog trip, or a failed re-open after one).
- * Returns true if it led to a root port power cycle. With a hub on the bus a
- * power cycle resets the hub and every device behind it, so it comes later.
- */
-static bool recovery_failed(int *failures, const char *what)
-{
-    bool hub = hub_on_bus();
-    int limit = hub ? POWER_CYCLE_AFTER_HUB : POWER_CYCLE_AFTER_DIRECT;
-    (*failures)++;
-    if (*failures >= limit) {
-        bridge_log_event("%s; port power cycle (%d fails%s)", what, *failures, hub ? ", hub" : "");
-        *failures = 0;
-        set_recover_failures(0);
-        reenumerate();
-        return true;
+    control_abort(s);
+    if (s->dev) {
+        esp_err_t err = cdc_acm_host_set_control_line_state(s->dev, false, false);
+        if (err != ESP_OK) ESP_LOGW(TAG, "drop DTR/RTS: %s", esp_err_to_name(err));
+        close_device(s);
     }
-    bridge_log_event("%s; close and re-open (%d of %d%s)", what, *failures, limit, hub ? ", hub" : "");
-    set_recover_failures(*failures);
-    return false;
+    reset_modules();
+    esp_err_t err = usb_host_lib_set_root_port_power(false);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE)   /* INVALID_STATE: already off (mid power cycle) */
+        ESP_LOGW(TAG, "root port power off: %s", esp_err_to_name(err));
+    bridge_set_usb(USB_WAITING, 0, 0);
+    bridge_log_event("USB shut down for restart: DTR/RTS dropped, device closed, root port off");
+    xSemaphoreGive(s_shutdown_done);
+    for (;;) {
+        control_refuse_usb_down();
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
 }
 
 static void cobra_task(void *arg)
 {
     static session_t s;   /* large; keep it off the stack */
-    int failures = 0;     /* failed recoveries in a row; 0 = not recovering */
 
     ESP_ERROR_CHECK(cdc_acm_host_install(&(cdc_acm_host_driver_config_t){
         .driver_task_stack_size = 4096,
@@ -767,31 +996,42 @@ static void cobra_task(void *arg)
         .xCoreID = 0,
         .new_dev_cb = new_dev_cb,
     }));
+
+    /* The root port was installed unpowered: hold it off so that a remote left
+       running across a soft restart or crash sees the host go away, then on. */
+    ESP_LOGI(TAG, "root port held off for %" PRIu32 " ms at boot", PORT_OFF_MS);
+    if (wait_ms(PORT_OFF_MS)) port_power(true);
     ESP_LOGI(TAG, "waiting for the 18R2 (%04X:%04X) at any address, directly or behind a hub", COBRA_VID, COBRA_PID);
 
     for (;;) {
-        bridge_set_usb(USB_WAITING, 0, 0);
+        if (atomic_load(&s_shutdown_req)) do_shutdown(&s);
+        bridge_set_usb(s_rec.cycles ? USB_REENUMERATING : USB_WAITING, 0, 0);
         memset(&s, 0, sizeof(s));
+        control_refuse_usb_down();
 
         /*
          * Only the 18R2, by VID/PID at any address, every OPEN_RETRY_MS. No
          * "any CDC-ACM device" fallback: behind a dock that would open the
          * dock's own devices (a CDC Ethernet adapter, say), spend host
          * channels on them and send them 0x61. Other devices show in the
-         * page's USB device table instead.
+         * page's USB device table instead. A failed open is not a recovery
+         * step: it only leads to a power cycle if the 18R2 has not come back
+         * REAPPEAR_MS after the last one.
          */
         uint32_t t0 = bridge_now_ms();
         esp_err_t err = open_device(&s, COBRA_VID, COBRA_PID, OPEN_TIMEOUT_MS);
         note_open(err);
         if (err != ESP_OK) {
             if (err != ESP_ERR_NOT_FOUND) ESP_LOGW(TAG, "open 18R2: %s", esp_err_to_name(err));
-            if (failures) {
-                char what[48];
-                snprintf(what, sizeof(what), "re-open: %s", esp_err_to_name(err));
-                if (recovery_failed(&failures, what)) continue;
+            if (s_rec.cycles && bridge_now_ms() - s_rec.cycle_ms >= REAPPEAR_MS) {
+                char what[80];
+                snprintf(what, sizeof(what), "18R2 not back %d s after a power cycle (open: %s)", REAPPEAR_MS / 1000,
+                         esp_err_to_name(err));
+                recover_power_cycle(what);
+                continue;
             }
             uint32_t spent = bridge_now_ms() - t0;
-            if (spent < OPEN_RETRY_MS) vTaskDelay(pdMS_TO_TICKS(OPEN_RETRY_MS - spent));
+            wait_ms(spent < OPEN_RETRY_MS ? OPEN_RETRY_MS - spent : 0);
             continue;
         }
 
@@ -815,7 +1055,9 @@ static void cobra_task(void *arg)
         enqueue(&s, COBRA_TX_DEVINFO, NULL, 0);
 
         session_end_t end = run_session(&s);
-        bool heard = s.last_frame_ms != 0;
+        if (end == END_SHUTDOWN) do_shutdown(&s);
+        control_abort(&s);
+        esp_err_t tx_err = s.tx_err;
         close_device(&s);
         reset_modules();
         uint32_t lost = (uint32_t)atomic_exchange(&s_rx_overflow, 0);
@@ -823,28 +1065,49 @@ static void cobra_task(void *arg)
 
         if (end == END_DISCONNECTED) {
             bridge_log_event("device disconnected");
-            failures = 0;
-            set_recover_failures(0);
+            s_rec.cycles = 0;
+            publish_recovery();
             continue;
         }
 
-        /* Watchdog. A session that heard frames resets the count: this trip is the first. */
-        bridge_state_lock()->watchdog_trips++;
+        /* Silent or a failed write: power cycle now (first time) or after the backoff (still not answering). */
+        char what[64];
+        st = bridge_state_lock();
+        if (end == END_WATCHDOG) st->watchdog_trips++;
+        else st->tx_fail_ends++;
         bridge_state_unlock();
-        if (heard) failures = 0;
-        char what[48];
-        snprintf(what, sizeof(what), "watchdog: no valid frame for %d s", WATCHDOG_MS / 1000);
-        recovery_failed(&failures, what);
+        if (end == END_WATCHDOG) snprintf(what, sizeof(what), "watchdog: no valid frame for %d s", WATCHDOG_MS / 1000);
+        else snprintf(what, sizeof(what), "USB write failed (%s)", esp_err_to_name(tx_err));
+        recover_power_cycle(what);
     }
+}
+
+bool usb_bridge_shutdown(void)
+{
+    if (!s_shutdown_done) return false;   /* USB host never started */
+    ESP_LOGW(TAG, "taking USB down before restart");
+    atomic_store(&s_shutdown_req, true);
+    bool ack = xSemaphoreTake(s_shutdown_done, pdMS_TO_TICKS(SHUTDOWN_ACK_MS)) == pdTRUE;
+    if (!ack) {
+        ESP_LOGE(TAG, "USB task did not stop within %d ms: powering the root port off from here", SHUTDOWN_ACK_MS);
+        esp_err_t err = usb_host_lib_set_root_port_power(false);
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE)
+            ESP_LOGW(TAG, "root port power off: %s", esp_err_to_name(err));
+    }
+    vTaskDelay(pdMS_TO_TICKS(PORT_OFF_MS));   /* let the hub suspend its ports: the remote sees the host leave */
+    return ack;
 }
 
 void usb_bridge_start(void)
 {
     s_rx = xStreamBufferCreate(2048, 1);
     configASSERT(s_rx);
+    s_shutdown_done = xSemaphoreCreateBinary();
+    configASSERT(s_shutdown_done);
 
     const usb_host_config_t host_cfg = {
         .skip_phy_setup = false,
+        .root_port_unpowered = true,   /* cobra_task holds it off PORT_OFF_MS, then powers it */
         .intr_flags = ESP_INTR_FLAG_LEVEL1,
     };
     ESP_ERROR_CHECK(usb_host_install(&host_cfg));

@@ -110,6 +110,7 @@ int main(int argc, char **argv)
     event(2100, "opened 2504:0300");
     event(1400000, "watchdog: no valid frame for 5 s; closing and re-opening");
     event(1400400, "opened 2504:0300");
+    event(1500900, "ctl 192.168.1.20 flash module 1 off: sent 3x to address 0 (parent)");
 
     /* Connect: device info, ack, status, pingback, refresh, wait 5 s, walk. */
     F(1400700, true, 0x61, 0x61);
@@ -150,6 +151,8 @@ int main(int argc, char **argv)
     st.rx_frames = 1534; st.tx_frames = 41; st.rx_by_type_notice = 1520; st.rx_by_type_status = 3;
     st.rx_by_type_module = 10; st.rx_by_type_devinfo = 1; st.watchdog_trips = 1;
     st.last_rx_ms = 1530000;
+    st.first_rx_ms = 2350;
+    st.root_power_cycles = 1;
 
     {   /* USB host: a dock (hub + Ethernet) with the 18R2 behind it. */
         static const uint8_t hub_if[] = { 0x09 }, eth_if[] = { 0xFF }, cobra_if[] = { 0x02, 0x0A };
@@ -190,6 +193,18 @@ int main(int argc, char **argv)
     st.net.sta_pass_set = true;
     st.net.sta_ip[0] = 192, st.net.sta_ip[1] = 168, st.net.sta_ip[2] = 1, st.net.sta_ip[3] = 50;
     st.net.rssi = -61;
+    static const uint8_t BSSID[6] = { 0xa4, 0x2b, 0xb0, 0x01, 0xfe, 0x0c };
+    memcpy(st.net.bssid, BSSID, 6);
+    st.net.channel = 6;
+    st.ctl.enabled = true;
+    st.ctl.accepted = 2;
+    st.ctl.refused = 1;
+    st.ctl.have_last = true;
+    st.ctl.last_t_ms = 1500900;   /* 30 s before the render time */
+    st.ctl.last_src[0] = 192, st.ctl.last_src[1] = 168, st.ctl.last_src[2] = 1, st.ctl.last_src[3] = 20;
+    snprintf(st.ctl.last_cmd, sizeof(st.ctl.last_cmd), "flash module 1 off");
+    snprintf(st.ctl.last_result, sizeof(st.ctl.last_result), "sent 3x to address 0 (parent)");
+    snprintf(st.ctl.last_frame, sizeof(st.ctl.last_frame), "81 00 00 00 81");
     snprintf(st.fw.version, sizeof(st.fw.version), "d8d8ed6-dirty+20261204.153012");
     snprintf(st.fw.partition, sizeof(st.fw.partition), "ota_1");
     snprintf(st.fw.last_result, sizeof(st.fw.last_result), "accepted into ota_1, rebooting");

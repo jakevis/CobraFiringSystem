@@ -9,9 +9,6 @@ Things set aside for later, not in priority order.
   password clearly. Model it on the setup flow of the owner's other ESP32 meter
   firmware. Today it is a bare name-and-password form.
 - **Status page on a phone.** The modules table is wider than a phone screen.
-- **USB hub headroom.** Behind the bench hub the ESP32-S3's 8 host channels
-  look fully used. Skip the hub's other devices at enumeration so the remote
-  always gets its three.
 - **Downgrade protection for updates.** An older correctly signed image can
   still be uploaded.
 

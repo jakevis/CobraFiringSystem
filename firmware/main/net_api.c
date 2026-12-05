@@ -272,6 +272,11 @@ size_t api_net_line(char *out, size_t cap, const net_status_t *n)
     } else {
         jw_fmt(&b, ",\"ip\":null,\"rssi\":null");
     }
+    if (n->sta == STA_CONNECTED && n->channel)
+        jw_fmt(&b, ",\"bssid\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"channel\":%u", n->bssid[0], n->bssid[1],
+               n->bssid[2], n->bssid[3], n->bssid[4], n->bssid[5], n->channel);
+    else
+        jw_fmt(&b, ",\"bssid\":null,\"channel\":null");
     jw_fmt(&b, ",\"retries\":%" PRIu32 ",\"reason\":%u,\"hostname\":", n->retries, n->last_reason);
     jw_str(&b, n->hostname, sizeof(n->hostname));
     jw_fmt(&b, ",\"mdns\":%s,\"ap_ssid\":", n->mdns_up ? "true" : "false");
@@ -288,8 +293,9 @@ static void emit(api_write_fn write, void *ctx, const char *line, size_t n)
 void api_status_lines(const bridge_state_t *s, uint32_t now_ms, const char *fw_name, const char *fw_version,
                       char *line, size_t cap, api_write_fn write, void *ctx)
 {
-    emit(write, ctx, line, blej_hello(line, cap, fw_name, fw_version, now_ms));
+    emit(write, ctx, line, blej_hello(line, cap, fw_name, fw_version, now_ms, s->ctl.enabled ? "settings" : "none"));
     emit(write, ctx, line, api_net_line(line, cap, &s->net));
+    emit(write, ctx, line, api_control_line(line, cap, &s->ctl, now_ms));
     emit(write, ctx, line, blej_bridge(line, cap, s, now_ms, false));
     emit(write, ctx, line, blej_remote(line, cap, s, now_ms, false));
     for (unsigned i = 0; i < s->modules.n && i < COBRA_TABLE_MAX; i++)
@@ -297,6 +303,49 @@ void api_status_lines(const bridge_state_t *s, uint32_t now_ms, const char *fw_n
     emit(write, ctx, line, blej_modules_end(line, cap, &s->modules));
     for (unsigned i = 0; i < s->usb_dev_n && i < USB_DEVS_MAX; i++)
         emit(write, ctx, line, blej_usbdev(line, cap, &s->usb_devs[i]));
+}
+
+size_t api_control_line(char *out, size_t cap, const control_status_t *c, uint32_t now_ms)
+{
+    jw_t b;
+    jw_init(&b, out, cap);
+    jw_fmt(&b, "{\"t\":\"control\",\"enabled\":%s,\"auth\":\"none\",\"accepted\":%" PRIu32 ",\"refused\":%" PRIu32
+               ",\"last\":", c->enabled ? "true" : "false", c->accepted, c->refused);
+    if (!c->have_last) {
+        jw_fmt(&b, "null}");
+        return jw_end(&b);
+    }
+    jw_fmt(&b, "{\"cmd\":");
+    jw_str(&b, c->last_cmd, sizeof(c->last_cmd));
+    jw_fmt(&b, ",\"result\":");
+    jw_str(&b, c->last_result, sizeof(c->last_result));
+    jw_fmt(&b, ",\"frame\":");
+    jw_str(&b, c->last_frame[0] ? c->last_frame : NULL, sizeof(c->last_frame));
+    jw_fmt(&b, ",\"src\":\"%u.%u.%u.%u\",\"ago_ms\":%" PRIu32 "}}", c->last_src[0], c->last_src[1], c->last_src[2],
+           c->last_src[3], now_ms - c->last_t_ms);
+    return jw_end(&b);
+}
+
+size_t api_control_json(char *out, size_t cap, const api_ctl_reply_t *r)
+{
+    jw_t b;
+    jw_init(&b, out, cap);
+    jw_fmt(&b, "{\"ok\":%s,\"%s\":", r->ok ? "true" : "false", r->ok ? "result" : "error");
+    jw_str(&b, r->code, 32);
+    jw_fmt(&b, ",\"detail\":");
+    jw_str(&b, r->detail, 120);
+    jw_fmt(&b, ",\"cmd\":");
+    jw_str(&b, r->cmd, 24);
+    if (r->has_module) jw_fmt(&b, ",\"module\":%u", r->module);
+    else jw_fmt(&b, ",\"module\":null");
+    if (r->has_address) jw_fmt(&b, ",\"address\":%u", r->address);
+    else jw_fmt(&b, ",\"address\":null");
+    jw_fmt(&b, ",\"address_rule\":");
+    jw_str(&b, r->address_rule, 16);
+    jw_fmt(&b, ",\"frame\":");
+    jw_str(&b, r->frame, 3 * COBRA_MAX_TX);
+    jw_fmt(&b, ",\"sends\":%u}", r->sends);
+    return jw_end(&b);
 }
 
 void api_frames_lines(const bridge_state_t *s, char *line, size_t cap, api_write_fn write, void *ctx)
