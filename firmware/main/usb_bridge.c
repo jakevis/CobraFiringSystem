@@ -23,9 +23,11 @@
  * The only code path that writes to the remote is bridge_transmit(), which
  * goes through cobra_build_tx_auth() and therefore the compile-time policy
  * table in components/cobra_proto. The session's own queue only ever passes
- * COBRA_TX_AUTH_NONE (read-only messages). The settings control path
+ * COBRA_TX_AUTH_NONE (read-only messages). The bench control path
  * (control_*() below) takes one request at a time from control_slot.c and is
- * the only caller that passes COBRA_TX_AUTH_SETTINGS.
+ * the only caller that passes COBRA_TX_AUTH_SETTINGS or COBRA_TX_AUTH_FIRING
+ * (each command its own flag, ctl_cmd_auth()). Firing messages are sent as
+ * requested: no armed check here (what the remote does is under test).
  */
 #include "usb_bridge.h"
 
@@ -61,6 +63,11 @@ static const char *TAG = "usb";
 #define WALK_REPLY_MS      1500  /* no 0x45 this long after a 0x6C: the walk ends ("no reply") */
 #define NOTICE_STATUS_MS   2000  /* at most one heartbeat-triggered status request this often */
 #define AGE_EVERY_MS       1000  /* how often the module table is aged */
+#define POST_WALK_MS       600   /* after a firing-class control send: module walk this long after it */
+
+/* After a firing-class control send: status requests (0x66) this long after it. */
+static const uint32_t POST_STATUS_MS[] = { 300, 1500 };
+#define POST_STATUS_N (sizeof(POST_STATUS_MS) / sizeof(POST_STATUS_MS[0]))
 
 /* Module list timing (main/Kconfig.projbuild). */
 #define REFRESH_WAIT_MS      ((uint32_t)CONFIG_BRIDGE_REFRESH_WAIT_MS)
@@ -345,7 +352,9 @@ typedef struct {
     uint32_t notice_status_ms;   /* last heartbeat-triggered status request */
     uint32_t aged_ms;
 
-    /* Settings control: one request at a time, taken from control_slot. */
+    uint8_t last_fired;          /* 0x30 fired byte last seen (changes go to the event log) */
+
+    /* Bench control: one request at a time, taken from control_slot. */
     bool ctl_active;
     ctl_request_t ctl_req;
     ctl_result_t ctl_res;
@@ -353,6 +362,10 @@ typedef struct {
     size_t ctl_len;
     unsigned ctl_sends_total;
     uint32_t ctl_next_ms;
+    /* Follow-up reads after a firing-class send, timed from post_t0_ms. */
+    uint32_t post_t0_ms;
+    uint8_t post_status_done;    /* POST_STATUS_MS entries done; POST_STATUS_N = none pending */
+    bool post_walk;              /* a module walk is still to start */
 } session_t;
 
 static void hex(char *out, size_t cap, const uint8_t *b, size_t n)
@@ -461,6 +474,15 @@ static void enqueue(session_t *s, uint8_t op, const uint8_t *payload, uint8_t le
     enqueue_at(s, false, op, payload, len);
 }
 
+/* Drop every waiting item with this opcode. */
+static void unqueue(session_t *s, uint8_t op)
+{
+    int k = 0;
+    for (int i = 0; i < s->qn; i++)
+        if (s->q[i].op != op) s->q[k++] = s->q[i];
+    s->qn = k;
+}
+
 static void request_module(session_t *s, uint16_t id)
 {
     uint8_t p[2] = { (uint8_t)(id >> 8), (uint8_t)id };
@@ -521,6 +543,11 @@ static void on_notice(session_t *s, const cobra_notice_t *n)
 {
     uint8_t ack[3];
     if (cobra_ack_payload(n, ack)) enqueue(s, COBRA_TX_ACK, ack, 3);   /* only 0/1 values, see cobra_proto.h */
+    if (n->fired != s->last_fired) {    /* bench firing tests: every change of the fired byte is logged */
+        bridge_log_event("heartbeat fired byte %u -> %u (device %u, module %u, extra 0x%02X)", s->last_fired,
+                         n->fired, n->device, n->module, n->extra);
+        s->last_fired = n->fired;
+    }
     if (!s->devinfo_ok) return;          /* the connect sequence follows device info anyway */
 
     uint32_t now = bridge_now_ms();
@@ -532,7 +559,7 @@ static void on_notice(session_t *s, const cobra_notice_t *n)
     if (n->module && s->first_walk_done && !walking(s) && !s->refresh_waiting &&
         now - s->walk_started_ms >= WALK_MIN_INTERVAL_MS)
         start_walk(s, "heartbeat module byte set");
-    /* fired-cue flag: not handled in this milestone (0x42 retrieval is unknown) */
+    /* fired-cue flag: logged above; not acted on (0x42 retrieval is unknown) */
 }
 
 static void on_module(session_t *s, const uint8_t *f, size_t len)
@@ -599,9 +626,12 @@ static void on_frame(const uint8_t *f, size_t len, void *ctx)
         break;
     default:
         st->rx_other++;
+        kind = 5;
         break;
     }
     bridge_state_unlock();
+    if (kind == 5)   /* a reply type the session does not ask for (0x42 fired cues, ...): worth seeing */
+        bridge_log_event("rx unrequested type 0x%02X (%s), %u bytes", f[0], cobra_rx_name(f[0]), (unsigned)len);
 
     switch (kind) {
     case 1:
@@ -626,18 +656,20 @@ static void on_frame(const uint8_t *f, size_t len, void *ctx)
     }
 }
 
-/* ------------------------------------------------------- settings control */
+/* ---------------------------------------------------------- bench control */
 
 /* Report the request's result: state, event log, and back to the web handler. */
 static void control_finish(const ctl_request_t *req, const ctl_result_t *res)
 {
-    char cmd[40], result[128], frame[3 * COBRA_MAX_TX + 1] = "";
+    char cmd[CTL_DESC_MAX], result[128], frame[3 * COBRA_MAX_TX + 1] = "";
     ctl_cmd_describe(&req->cmd, cmd, sizeof(cmd));
     if (res->frame_len && res->sends) hex(frame, sizeof(frame), res->frame, res->frame_len);
     if (res->code == CTL_RES_SENT) {
         if (ctl_cmd_has_module(req->cmd.kind))
             snprintf(result, sizeof(result), "sent %ux to address %u (%s)", res->sends, res->address,
                      res->rule == CTL_ADDR_PARENT ? "parent" : res->rule == CTL_ADDR_OWN ? "own" : "not in table");
+        else if (res->detail[0])
+            snprintf(result, sizeof(result), "sent %ux; %s", res->sends, res->detail);
         else
             snprintf(result, sizeof(result), "sent %ux", res->sends);
     } else {
@@ -683,7 +715,8 @@ static void control_start(session_t *s, const ctl_request_t *req)
     s->ctl_sends_total = ctl_cmd_sends(c);
     s->ctl_next_ms = bridge_now_ms();
     s->ctl_active = true;
-    ESP_LOGW(TAG, "settings request: %s (%u send(s))", ctl_cmd_name(c->kind), s->ctl_sends_total);
+    ESP_LOGW(TAG, "control request: %s (%u send(s))%s", ctl_cmd_name(c->kind), s->ctl_sends_total,
+             ctl_cmd_is_firing(c->kind) ? " FIRING CLASS" : "");
 }
 
 /* Called every loop of the session: take a request, send it (repeats for flash off), finish. */
@@ -706,9 +739,11 @@ static void control_poll(session_t *s, uint32_t now)
         return;
     }
 
+    ctl_kind_t kind = s->ctl_req.cmd.kind;
+    /* Refresh: this send replaces any 0x63 still waiting in the queue (periodic refresh). */
+    if (kind == CTL_CMD_REFRESH) unqueue(s, COBRA_TX_REFRESH);
     tx_report_t rep;
-    bool ok = bridge_transmit(s, ctl_cmd_opcode(s->ctl_req.cmd.kind), s->ctl_payload, s->ctl_len,
-                              COBRA_TX_AUTH_SETTINGS, &rep);
+    bool ok = bridge_transmit(s, ctl_cmd_opcode(kind), s->ctl_payload, s->ctl_len, ctl_cmd_auth(kind), &rep);
     if (rep.n) {
         memcpy(res->frame, rep.frame, rep.n);
         res->frame_len = rep.n;
@@ -732,13 +767,25 @@ static void control_poll(session_t *s, uint32_t now)
         return;
     }
     res->code = CTL_RES_SENT;
-    if (s->ctl_req.cmd.kind == CTL_CMD_MODULE_CHANNEL && res->bank_of_id != 0xFF &&
-        res->bank_of_id != s->ctl_req.cmd.bank)
+    if (kind == CTL_CMD_MODULE_CHANNEL && res->bank_of_id != 0xFF && res->bank_of_id != s->ctl_req.cmd.bank)
         snprintf(res->detail, sizeof(res->detail), "module %u is bank %c; bank %c sent as given",
                  s->ctl_req.cmd.module, 'A' + res->bank_of_id, 'A' + s->ctl_req.cmd.bank);
+    if (kind == CTL_CMD_REFRESH) {
+        /* Same as at connect: the walk follows once REFRESH_WAIT_MS has passed (timers()). */
+        s->refresh_waiting = true;
+        snprintf(res->detail, sizeof(res->detail), "module walk in %" PRIu32 " ms", REFRESH_WAIT_MS);
+    }
+    if (ctl_cmd_is_firing(kind)) {
+        /* Read back promptly: status twice (the mode shows up), then a module walk. */
+        s->post_t0_ms = s->last_tx_ms;
+        s->post_status_done = 0;
+        s->post_walk = true;
+        snprintf(res->detail, sizeof(res->detail), "status read at 0.3 s and 1.5 s, module walk at 0.6 s");
+    }
     s->ctl_active = false;
     control_finish(&s->ctl_req, res);
-    request_status(s);   /* read-only: lets the page show a channel change sooner */
+    if (!ctl_cmd_is_firing(kind) && kind != CTL_CMD_REFRESH)
+        request_status(s);   /* read-only: lets the page show a channel change sooner */
 }
 
 /* The session ended with a request still running. */
@@ -782,8 +829,26 @@ static void timers(session_t *s, uint32_t now)
         start_walk(s, "after refresh");
     }
 
+    /* Follow-up reads after a firing-class control send. */
+    if (s->post_status_done < POST_STATUS_N && now - s->post_t0_ms >= POST_STATUS_MS[s->post_status_done]) {
+        s->post_status_done++;
+        s->status_pending = false;   /* a fresh request even if one is still being retried */
+        request_status(s);
+    }
+    if (s->post_walk && now - s->post_t0_ms >= POST_WALK_MS) {
+        if (s->refresh_waiting) {
+            s->post_walk = false;    /* the refresh's own walk follows */
+        } else if (!walking(s)) {
+            s->post_walk = false;
+            start_walk(s, "after control command");
+        }
+    }
+
 #if CONFIG_BRIDGE_PERIODIC_REFRESH_S > 0
-    if (s->first_walk_done && !s->refresh_waiting && !walking(s) && now - s->refresh_ms >= PERIODIC_REFRESH_MS) {
+    /* Not while a control request is being sent or its follow-up reads are still pending. */
+    bool ctl_busy = s->ctl_active || s->post_walk || s->post_status_done < POST_STATUS_N;
+    if (s->first_walk_done && !s->refresh_waiting && !walking(s) && !ctl_busy &&
+        now - s->refresh_ms >= PERIODIC_REFRESH_MS) {
         ESP_LOGI(TAG, "periodic module refresh");
         request_refresh(s);
     }
@@ -895,7 +960,7 @@ static void close_device(session_t *s)
 }
 
 
-/* Wait ms, answering settings requests meanwhile (USB down). Returns false at once on a shutdown request. */
+/* Wait ms, answering control requests meanwhile (USB down). Returns false at once on a shutdown request. */
 static bool wait_ms(uint32_t ms)
 {
     uint32_t t0 = bridge_now_ms();
@@ -1051,6 +1116,7 @@ static void cobra_task(void *arg)
 
         s.opened_ms = bridge_now_ms();
         s.last_tx_ms = s.opened_ms - TX_GAP_MS;
+        s.post_status_done = POST_STATUS_N;   /* no follow-up reads pending */
         cobra_reader_init(&s.reader);
         enqueue(&s, COBRA_TX_DEVINFO, NULL, 0);
 

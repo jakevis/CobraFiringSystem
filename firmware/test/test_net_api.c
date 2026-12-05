@@ -234,7 +234,7 @@ static void test_status_lines(void)
     CHECK(lines_ok(&out, types, sizeof(types)));
     CHECK(!strcmp(types, "hello,net,control,bridge,remote,modules_end"));
     CHECK(strstr(out.text, "\"read_only\":true,\"control\":\"none\"") != NULL);
-    CHECK(strstr(out.text, "{\"t\":\"control\",\"enabled\":false,\"auth\":\"none\",\"accepted\":0,\"refused\":0,"
+    CHECK(strstr(out.text, "{\"t\":\"control\",\"enabled\":false,\"settings\":false,\"firing\":false,\"auth\":\"none\",\"accepted\":0,\"refused\":0,"
                            "\"last\":null}\n") != NULL);
     CHECK(strstr(out.text, "\"fw_ver\":\"d8d8ed6-dirty+20261204.153012\"") != NULL);
     CHECK(strstr(out.text, "\"sta\":\"not_configured\",\"ssid\":null,\"ip\":null") != NULL);
@@ -293,10 +293,12 @@ static void test_control_json(void)
     control_status_t c;
     memset(&c, 0, sizeof(c));
     c.enabled = true;
+    c.settings = true;
+    c.firing = true;
     c.accepted = 3;
     c.refused = 2;
     CHECK(valid_line(line, api_control_line(line, sizeof(line), &c, 5000)));
-    CHECK(!strcmp(line, "{\"t\":\"control\",\"enabled\":true,\"auth\":\"none\",\"accepted\":3,\"refused\":2,"
+    CHECK(!strcmp(line, "{\"t\":\"control\",\"enabled\":true,\"settings\":true,\"firing\":true,\"auth\":\"none\",\"accepted\":3,\"refused\":2,"
                         "\"last\":null}\n"));
     c.have_last = true;
     c.last_t_ms = 4000;

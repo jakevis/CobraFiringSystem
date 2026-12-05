@@ -197,14 +197,17 @@ int main(int argc, char **argv)
     memcpy(st.net.bssid, BSSID, 6);
     st.net.channel = 6;
     st.ctl.enabled = true;
+    st.ctl.settings = true;
+    st.ctl.firing = true;
     st.ctl.accepted = 2;
     st.ctl.refused = 1;
     st.ctl.have_last = true;
     st.ctl.last_t_ms = 1500900;   /* 30 s before the render time */
     st.ctl.last_src[0] = 192, st.ctl.last_src[1] = 168, st.ctl.last_src[2] = 1, st.ctl.last_src[3] = 20;
-    snprintf(st.ctl.last_cmd, sizeof(st.ctl.last_cmd), "flash module 1 off");
-    snprintf(st.ctl.last_result, sizeof(st.ctl.last_result), "sent 3x to address 0 (parent)");
-    snprintf(st.ctl.last_frame, sizeof(st.ctl.last_frame), "81 00 00 00 81");
+    snprintf(st.ctl.last_cmd, sizeof(st.ctl.last_cmd), "fire channel 5 cues 1,18");
+    snprintf(st.ctl.last_result, sizeof(st.ctl.last_result),
+             "sent 1x; status read at 0.3 s and 1.5 s, module walk at 0.6 s");
+    snprintf(st.ctl.last_frame, sizeof(st.ctl.last_frame), "67 00 05 01 00 02 6f");
     snprintf(st.fw.version, sizeof(st.fw.version), "d8d8ed6-dirty+20261204.153012");
     snprintf(st.fw.partition, sizeof(st.fw.partition), "ota_1");
     snprintf(st.fw.last_result, sizeof(st.fw.last_result), "accepted into ota_1, rebooting");

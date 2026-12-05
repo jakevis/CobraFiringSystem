@@ -209,6 +209,38 @@ Sent through the bridge to the 18R2 on firmware 6.1.9, 18M keyed to TEST.
 - Viewing the igniter setting on the 18M itself means pressing its button,
   which changes the setting. Read it from the record instead.
 
+## Arming and firing (2026-12-04)
+
+Sent through the bridge to the 18R2 on firmware 6.1.9. 18M on channel 2 in
+eMatch mode at 14.8 V; remote on channel 2.
+
+| Step | Sent | Result |
+|------|------|--------|
+| Fire cue 18, remote and module in TEST | `67 00 02 00 00 02 6b` | Remote accepted it and showed cue 18 flashing red. Nothing fired. |
+| Arm over USB | `22 22` | Ignored. The remote stayed in TEST. |
+| Fire cue 18, remote and 18M armed by hand | `67 00 02 00 00 02 6b` | Fired: cue 18 flashed red, then went solid red. |
+| Fire cue 1 (live igniter), armed | `67 00 02 01 00 00 6a` | Fired: the igniter went off. |
+
+- **The remote cannot be armed over USB.** Arming takes the ARM button on
+  the remote and the key on the module. COBRA's app never sends 0x22 either.
+- **0x67 fires when armed**, one send, no reply frame. Frame layout as
+  documented: channel BE16, then a 24-bit little-endian cue mask.
+- The remote does not enforce ARMED on 0x67: in TEST it accepts the message
+  and marks the cue on its own display, but modules in TEST do not fire.
+- The 0x30 fired flag stayed 0 after every fire. One byte near the end of
+  the 0x41 status reply stepped up by one after each fire (3 to 4). Fired-cue
+  state probably has to be read with its own request (0x6B / 0x6D), not yet
+  tried.
+- Armed state in the data: remote status byte 7 = `02`; in the module record
+  byte 9 bit 7 is set and byte 10 reads `08`.
+- A cue's lights: green for continuity, flashing red while firing, solid red
+  once fired.
+- Continuity needs a real igniter. A bare wire shorting the terminals reads
+  as unconnected on the module (it registered only intermittently in the
+  record).
+- After the 18R2 was power-cycled while attached to the bridge's hub, the
+  bridge re-opened it without help.
+
 ## The remote and a restarting host
 
 When the USB host restarts while the remote stays powered (for example
@@ -238,5 +270,5 @@ and a way to re-enumerate the port.
 
 ## Not yet tested
 
-Armed state, script event read-back, every
-config, arming and firing message.
+Script playback and its controls (play, pause, stop, step, jump), fire
+disable, fired-cue read-back, group and deadman settings.

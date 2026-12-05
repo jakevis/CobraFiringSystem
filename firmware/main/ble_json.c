@@ -196,11 +196,13 @@ size_t blej_remote(char *out, size_t cap, const bridge_state_t *s, uint32_t now_
     }
     if (s->have_status) {
         const cobra_status_t *st = &s->status;
-        jb_fmt(&b, ",\"channel\":%u,\"mode\":\"%s\",\"mode_raw\":%u,\"battery\":%u", st->channel, mode_code(st),
-               st->mode, st->battery);
+        jb_fmt(&b, ",\"channel\":%u,\"mode\":\"%s\",\"mode_raw\":%u,\"battery\":%u,\"status_hex\":\"", st->channel,
+               mode_code(st), st->mode, st->battery);
+        for (unsigned i = 0; i < st->raw8_n && i < sizeof(st->raw8); i++) jb_fmt(&b, i ? " %02x" : "%02x", st->raw8[i]);
+        jb_ch(&b, '"');
         if (!cmp) jb_fmt(&b, ",\"status_age_ms\":%" PRIu32, now_ms - s->status_t_ms);
     } else {
-        jb_fmt(&b, ",\"channel\":null,\"mode\":null,\"mode_raw\":null,\"battery\":null");
+        jb_fmt(&b, ",\"channel\":null,\"mode\":null,\"mode_raw\":null,\"battery\":null,\"status_hex\":null");
         if (!cmp) jb_fmt(&b, ",\"status_age_ms\":null");
     }
     if (s->have_notice)

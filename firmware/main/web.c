@@ -14,14 +14,14 @@
  *   GET  /api/frames    raw frame log as newline-delimited JSON
  *   GET  /api/version   running firmware (ota.c)
  *   POST /api/ota       signed firmware update (ota.c)
- *   POST /api/control/send   one settings message (only with BRIDGE_CONTROL_SETTINGS)
+ *   POST /api/control/send   one control message (only with BRIDGE_CONTROL_SETTINGS or _FIRING)
  *
  * Nothing here includes usb_bridge.h and nothing here transmits.
  * POST /api/control/send parses the request (control.c) and hands it to the
  * USB task through the single slot in control_slot.c; the USB task sends it.
- * It is UNAUTHENTICATED: a bench control path for settings on a trusted
- * network only (README, "Control (settings)"). The status data is readable by
- * anyone on the LAN as well.
+ * It is UNAUTHENTICATED: a bench control path for settings and firing on a
+ * trusted network only (README, "Control"). Firing messages go straight to
+ * the remote. The status data is readable by anyone on the LAN as well.
  */
 #include "web.h"
 
@@ -342,9 +342,9 @@ static esp_err_t api_frames_get(httpd_req_t *req)
     return end_chunks(req, &c);
 }
 
-/* --------------------------------------------------------- settings control */
+/* ------------------------------------------------------------ bench control */
 
-#if CONFIG_BRIDGE_CONTROL_SETTINGS
+#if CONFIG_BRIDGE_CONTROL_SETTINGS || CONFIG_BRIDGE_CONTROL_FIRING
 static esp_err_t control_reply(httpd_req_t *req, const char *status, const api_ctl_reply_t *r)
 {
     char body[512];
@@ -393,9 +393,15 @@ static esp_err_t control_send_post(httpd_req_t *req)
     if (pe != CTL_PARSE_OK)
         return control_refuse(req, src, "400 Bad Request", "(unparsed)", NULL, ctl_parse_code(pe), ctl_parse_text(pe));
 
-    char cmd_text[40];
+    char cmd_text[CTL_DESC_MAX];
     ctl_cmd_describe(&cr.cmd, cmd_text, sizeof(cmd_text));
     const char *cmd = ctl_cmd_name(cr.cmd.kind);
+    unsigned auth = ctl_cmd_auth(cr.cmd.kind);
+    if ((auth == COBRA_TX_AUTH_SETTINGS && !cobra_settings_enabled()) ||
+        (auth == COBRA_TX_AUTH_FIRING && !cobra_firing_enabled()))
+        return control_refuse(req, src, "403 Forbidden", cmd_text, cmd, "disabled",
+                              auth == COBRA_TX_AUTH_FIRING ? "firing control is not built into this firmware"
+                                                           : "settings control is not built into this firmware");
     ctl_result_t res;
     ctl_slot_rc_t rc = ctl_slot_submit(&cr, &res);
     if (rc == CTL_SLOT_BUSY)
@@ -453,8 +459,8 @@ void web_start(void)
         { .uri = "/wifi/forget", .method = HTTP_POST, .handler = wifi_forget_post },
         { .uri = "/api/status", .method = HTTP_GET, .handler = api_status_get },
         { .uri = "/api/frames", .method = HTTP_GET, .handler = api_frames_get },
-#if CONFIG_BRIDGE_CONTROL_SETTINGS
-        /* Not registered when the option is off: the server answers 404. */
+#if CONFIG_BRIDGE_CONTROL_SETTINGS || CONFIG_BRIDGE_CONTROL_FIRING
+        /* Not registered when both options are off: the server answers 404. */
         { .uri = "/api/control/send", .method = HTTP_POST, .handler = control_send_post },
 #endif
     };

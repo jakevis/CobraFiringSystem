@@ -5,7 +5,7 @@
  *
  * Nothing here (or in those files) includes usb_bridge.h. The one path that
  * can make the remote send is POST /api/control/send (web.c), which hands a
- * parsed settings request to the USB task through control_slot.h.
+ * parsed control request to the USB task through control_slot.h.
  */
 #pragma once
 
@@ -76,7 +76,8 @@ typedef void (*api_write_fn)(void *ctx, const char *data, size_t len);
 void api_status_lines(const bridge_state_t *s, uint32_t now_ms, const char *fw_name, const char *fw_version,
                       char *line, size_t cap, api_write_fn write, void *ctx);
 
-/* The "control" line: {"t":"control","enabled":...,"auth":"none","accepted":...,"refused":...,"last":{...}|null} */
+/* The "control" line: {"t":"control","enabled":...,"settings":...,"firing":...,"auth":"none","accepted":...,
+   "refused":...,"last":{...}|null} */
 size_t api_control_line(char *out, size_t cap, const control_status_t *c, uint32_t now_ms);
 
 /* Reply to POST /api/control/send. Strings may be NULL (written as null). */

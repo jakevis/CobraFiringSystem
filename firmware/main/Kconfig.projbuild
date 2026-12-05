@@ -37,12 +37,13 @@ config BRIDGE_WALK_MIN_INTERVAL_MS
 config BRIDGE_PERIODIC_REFRESH_S
     int "Periodic module refresh interval, s (0 = never)"
     range 0 86400
-    default 0
+    default 30
     help
         If non-zero, send a refresh request (0x63) this often, then wait
-        BRIDGE_REFRESH_WAIT_MS and walk. Off by default: whether a refresh
-        disturbs the remote is not yet known. The refresh at connect is
-        always sent.
+        BRIDGE_REFRESH_WAIT_MS and walk, so modules that do not change stop
+        showing as not heard recently. Never while a control request is
+        being sent or its follow-up reads are pending. The refresh at
+        connect is always sent.
 
 config BRIDGE_USB_PORT_OFF_MS
     int "USB root port off time, ms (boot hold-off, recovery power cycle, shutdown)"
@@ -78,7 +79,22 @@ config BRIDGE_CONTROL_SETTINGS
         module channel, 0x27 module mode. Nothing that arms, fires, clears,
         uploads or reboots. There is NO authentication: anyone who can reach
         the bridge over HTTP (home LAN or soft-AP) can send these. For bench
-        testing on a trusted network only. When off, the endpoint answers 404
-        and the protocol policy refuses the four opcodes.
+        testing on a trusted network only. When off (and firing control is
+        off too), the endpoint answers 404; the protocol policy refuses the
+        four opcodes.
+
+config BRIDGE_CONTROL_FIRING
+    bool "Firing control over HTTP (POST /api/control/send), unauthenticated"
+    default y
+    help
+        Lets POST /api/control/send ask the bridge to send ONE firing-class
+        message to the remote: 0x21 TEST mode, 0x22 ARM/FIRE mode, 0x67 fire
+        cues (channel 0-199, cues 1-18), 0x71 stop, 0x25 fire disable. Sent
+        straight to the remote: the bridge does not check that the remote is
+        armed and asks for no confirmation. There is NO authentication:
+        anyone who can reach the bridge over HTTP (home LAN or soft-AP) can
+        fire. For bench testing on a trusted network only (modules on a
+        bench, no live product). When off, the protocol policy refuses the
+        five opcodes.
 
 endmenu

@@ -585,8 +585,8 @@ See section 8.
   the button on the remote.
 - **Gen 1:** sends them from a debug "test commands" screen. No path to
   that screen was found in the app's navigation or layouts.
-- **Confidence:** code for the frames. Whether the remote accepts 34 over
-  USB, and whether module key switches still gate it, is **unknown**.
+- **Confidence:** code for the frames. **Verified on 6.1.9: `22 22` is
+  ignored; the remote stays in TEST.** Arming is done at the remote.
 - **Test to settle it:** bench test with no igniters connected and modules
   keyed to TEST. The 18R2 manual says arming takes a module key in ARM
   plus the remote's ARM/FIRE button, so a USB-only arm may well be

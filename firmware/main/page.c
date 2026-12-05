@@ -282,7 +282,10 @@ static void render_control(out_t *o, const bridge_state_t *s, uint32_t now)
 {
     const control_status_t *c = &s->ctl;
     outf(o, "<h2>Control</h2><table><tr><th>settings control</th><td>%s</td></tr>",
-         c->enabled ? "<span class=w>enabled, no authentication</span> (POST /api/control/send)" : "no (not built in)");
+         c->settings ? "<span class=w>enabled, no authentication</span> (POST /api/control/send)" : "no (not built in)");
+    outf(o, "<tr><th>firing control</th><td>%s</td></tr>",
+         c->firing ? "<span class=w>ENABLED, no authentication, no armed check</span> (POST /api/control/send)"
+                   : "no (not built in)");
     outf(o, "<tr><th>requests</th><td>%" PRIu32 " sent, %" PRIu32 " refused</td></tr>", c->accepted, c->refused);
     if (c->have_last) {
         char t[24];
@@ -298,8 +301,10 @@ static void render_control(out_t *o, const bridge_state_t *s, uint32_t now)
     } else {
         outf(o, "<tr><th>last command</th><td>none since boot</td></tr>");
     }
-    outf(o, "</table><small>Only four settings messages: flash cues (0x81), remote channel (0x23), module channel "
-            "(0x80), module mode (0x27). Nothing that arms or fires. Anyone on this network can use it.</small>");
+    outf(o, "</table><small>Settings: flash cues (0x81), remote channel (0x23), module channel (0x80), module "
+            "mode (0x27). Firing (bench only): TEST/ARM mode (0x21/0x22), fire cues (0x67), stop (0x71), fire "
+            "disable (0x25), sent straight to the remote. Refresh (0x63) then a module walk. Anyone on this "
+            "network can use it.</small>");
 }
 
 static void render_firmware(out_t *o, const bridge_state_t *s)
@@ -396,7 +401,9 @@ void page_render(const bridge_state_t *s, uint32_t now, page_write_fn write, voi
     page_head(o, "cobra bridge", true);
     fmt_time(t, sizeof(t), now);
     outf(o, "<b>COBRA 18R2 bridge</b> &middot; milestone 1, %s &middot; uptime %s s",
-         s->ctl.enabled ? "read-only status + <span class=w>settings control (no auth)</span>" : "read-only", t);
+         s->ctl.firing     ? "status + <span class=w>FIRING and settings control (no auth)</span>"
+         : s->ctl.enabled ? "read-only status + <span class=w>settings control (no auth)</span>"
+                          : "read-only", t);
     outf(o, "<br>firmware ");
     out_attr(o, s->fw.version[0] ? s->fw.version : "?", sizeof(s->fw.version));
     outf(o, " on ");
@@ -434,6 +441,10 @@ void page_render(const bridge_state_t *s, uint32_t now, page_write_fn write, voi
         outf(o, "<tr><th>channel</th><td>%u</td></tr><tr><th>mode</th><td>%s (0x%02X)</td></tr>"
                 "<tr><th>battery</th><td>P%u</td></tr><tr><th>status age</th><td>%s s</td></tr>",
              s->status.channel, mode_name(&s->status), s->status.mode, s->status.battery, t);
+        outf(o, "<tr><th>status bytes 8-15</th><td><code>");
+        for (unsigned i = 0; i < s->status.raw8_n && i < sizeof(s->status.raw8); i++)
+            outf(o, i ? " %02x" : "%02x", s->status.raw8[i]);
+        outf(o, "</code></td></tr>");
     } else {
         outf(o, "<tr><th>status</th><td>not received</td></tr>");
     }

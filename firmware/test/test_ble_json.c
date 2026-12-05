@@ -81,7 +81,8 @@ static void full_state(void)
     st.have_devinfo = true;
     st.devinfo = (cobra_devinfo_t){ .device_type = 1, .fw_major = 255, .fw_minor = 255, .fw_rev = 255, .fw_sub = '"' };
     st.have_status = true;
-    st.status = (cobra_status_t){ .channel = 65535, .battery = 9, .mode = 0xFF, .test = false, .armed = true };
+    st.status = (cobra_status_t){ .channel = 65535, .battery = 9, .mode = 0xFF, .test = false, .armed = true,
+                                  .raw8 = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }, .raw8_n = 8 };
     st.status_t_ms = 3;
     st.have_notice = true;
     st.notice = (cobra_notice_t){ 255, 255, 255, 255 };
@@ -105,6 +106,14 @@ static void test_messages(void)
           has(line, "\"read_only\":true,\"control\":\"none\"}"));
     n = blej_hello(line, sizeof(line), "cobra_bridge", "x", NOW, "settings");   /* settings control built in */
     CHECK(valid_line(line, n) && has(line, "\"read_only\":false,\"control\":\"settings\"}"));
+    n = blej_hello(line, sizeof(line), "cobra_bridge", "x", NOW, "settings,firing");   /* both classes */
+    CHECK(valid_line(line, n) && has(line, "\"read_only\":false,\"control\":\"settings,firing\"}"));
+    control_status_t cw = { .enabled = true, .settings = true, .firing = true };
+    CHECK(!strcmp(control_word(&cw), "settings,firing"));
+    cw.settings = false;
+    CHECK(!strcmp(control_word(&cw), "firing"));
+    cw.enabled = false;
+    CHECK(!strcmp(control_word(&cw), "none"));
     n = blej_hello(line, sizeof(line), "a\"b\\c\x01\xff", NULL, 0, NULL);   /* escaped, sanitised, NULL ok */
     CHECK(valid_line(line, n));
     CHECK(has(line, "\"fw\":\"a\\\"b\\\\c??\"") && has(line, "\"fw_ver\":\"\""));
@@ -133,13 +142,21 @@ static void test_messages(void)
     n = blej_remote(line, sizeof(line), &st, NOW, false);
     CHECK(valid_line(line, n));
     CHECK(has(line, "{\"t\":\"remote\",\"type\":1,\"type_name\":\"18R2\",\"fw\":\"255.255.255\\\"\""));
-    CHECK(has(line, "\"channel\":65535,\"mode\":\"ARMED\",\"mode_raw\":255,\"battery\":9,\"status_age_ms\":"));
+    CHECK(has(line, "\"channel\":65535,\"mode\":\"ARMED\",\"mode_raw\":255,\"battery\":9,"
+                    "\"status_hex\":\"ff ff ff ff ff ff ff ff\",\"status_age_ms\":"));
     CHECK(has(line, "\"hb\":{\"device\":255,\"module\":255,\"fired\":255,\"extra\":255}"));
     n = blej_remote(line, sizeof(line), &st, NOW, true);
     CHECK(valid_line(line, n) && !has(line, "status_age_ms"));
     st.have_devinfo = st.have_status = st.have_notice = false;
     n = blej_remote(line, sizeof(line), &st, NOW, false);
     CHECK(valid_line(line, n) && has(line, "\"fw\":null") && has(line, "\"battery\":null") && has(line, "\"hb\":null"));
+    CHECK(has(line, "\"status_hex\":null"));
+    st.have_status = true;
+    st.status.raw8_n = 2;   /* a short 0x41: only the bytes it had */
+    st.status.raw8[0] = 0x01, st.status.raw8[1] = 0x65;
+    n = blej_remote(line, sizeof(line), &st, NOW, false);
+    CHECK(valid_line(line, n) && has(line, "\"status_hex\":\"01 65\""));
+    st.have_status = false;
     st.have_devinfo = true;
     st.devinfo.fw_sub = 0;   /* NUL sub-version just ends the string */
     n = blej_remote(line, sizeof(line), &st, NOW, false);

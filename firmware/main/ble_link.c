@@ -387,10 +387,11 @@ static void status_task(void *arg)
         if (got) {
             switch (it.kind) {
             case CMD_SUBSCRIBED: {
-                bool ctl = bridge_state_lock()->ctl.enabled;   /* the hello says whether the bridge has settings control */
+                /* The hello says whether the bridge has HTTP control, and of which classes. */
+                const char *ctl = control_word(&bridge_state_lock()->ctl);   /* a string literal */
                 bridge_state_unlock();
                 send_line(s_line, blej_hello(s_line, sizeof(s_line), app->project_name, app->version, bridge_now_ms(),
-                                             ctl ? "settings" : "none"));
+                                             ctl));
                 send_snapshot(snap, &sent);
                 break;
             }

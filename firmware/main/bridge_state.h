@@ -92,15 +92,17 @@ typedef struct {
     uint32_t retry_at_ms;
 } net_status_t;
 
-/* Settings control path (web.c and usb_bridge.c write; see control.h and README "Control (settings)"). */
+/* Bench control path (web.c and usb_bridge.c write; see control.h and README "Control"). */
 typedef struct {
-    bool enabled;               /* built with BRIDGE_CONTROL_SETTINGS */
+    bool enabled;               /* POST /api/control/send exists (settings or firing built in) */
+    bool settings;              /* built with BRIDGE_CONTROL_SETTINGS */
+    bool firing;                /* built with BRIDGE_CONTROL_FIRING */
     uint32_t accepted;          /* requests sent to the remote, since boot */
     uint32_t refused;           /* requests not sent (bad request, busy, USB down, policy, tx error) */
     bool have_last;
     uint32_t last_t_ms;
     uint8_t last_src[4];        /* IPv4 address of the requester */
-    char last_cmd[40];          /* "flash module 2 off" */
+    char last_cmd[72];          /* "flash module 2 off", "fire channel 5 cues 1,18" (CTL_DESC_MAX) */
     char last_result[128];      /* "sent 3x to address 2 (own)" / "refused: usb_down" */
     char last_frame[24];        /* "81 00 02 00 83", "" if nothing was sent */
 } control_status_t;
@@ -186,6 +188,14 @@ typedef struct {
     fw_status_t fw;
     control_status_t ctl;
 } bridge_state_t;
+
+/* The hello line's "control" word: "none", "settings", "firing" or "settings,firing". */
+static inline const char *control_word(const control_status_t *c)
+{
+    if (!c->enabled) return "none";
+    if (c->settings && c->firing) return "settings,firing";
+    return c->firing ? "firing" : c->settings ? "settings" : "none";
+}
 
 static inline const char *sta_state_name(sta_state_t s)
 {

@@ -293,7 +293,7 @@ static void emit(api_write_fn write, void *ctx, const char *line, size_t n)
 void api_status_lines(const bridge_state_t *s, uint32_t now_ms, const char *fw_name, const char *fw_version,
                       char *line, size_t cap, api_write_fn write, void *ctx)
 {
-    emit(write, ctx, line, blej_hello(line, cap, fw_name, fw_version, now_ms, s->ctl.enabled ? "settings" : "none"));
+    emit(write, ctx, line, blej_hello(line, cap, fw_name, fw_version, now_ms, control_word(&s->ctl)));
     emit(write, ctx, line, api_net_line(line, cap, &s->net));
     emit(write, ctx, line, api_control_line(line, cap, &s->ctl, now_ms));
     emit(write, ctx, line, blej_bridge(line, cap, s, now_ms, false));
@@ -309,8 +309,9 @@ size_t api_control_line(char *out, size_t cap, const control_status_t *c, uint32
 {
     jw_t b;
     jw_init(&b, out, cap);
-    jw_fmt(&b, "{\"t\":\"control\",\"enabled\":%s,\"auth\":\"none\",\"accepted\":%" PRIu32 ",\"refused\":%" PRIu32
-               ",\"last\":", c->enabled ? "true" : "false", c->accepted, c->refused);
+    jw_fmt(&b, "{\"t\":\"control\",\"enabled\":%s,\"settings\":%s,\"firing\":%s,\"auth\":\"none\",\"accepted\":%" PRIu32
+               ",\"refused\":%" PRIu32 ",\"last\":", c->enabled ? "true" : "false", c->settings ? "true" : "false",
+           c->firing ? "true" : "false", c->accepted, c->refused);
     if (!c->have_last) {
         jw_fmt(&b, "null}");
         return jw_end(&b);

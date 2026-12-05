@@ -1,5 +1,5 @@
 /*
- * Single-slot hand-off of one settings request from the web handler to the
+ * Single-slot hand-off of one control request (settings, firing, refresh) from the web handler to the
  * USB task (cobra task in usb_bridge.c), which owns the transmit path. The
  * web handler never transmits: it places ONE request here and waits for the
  * USB task's result. A second request while one is waiting or running gets

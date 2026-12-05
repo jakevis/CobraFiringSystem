@@ -7,3 +7,8 @@ idf_component_register(SRCS "cobra_proto.c"
 if(CONFIG_BRIDGE_CONTROL_SETTINGS)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE COBRA_SETTINGS_ENABLED=1)
 endif()
+# Firing messages (0x21, 0x22, 0x25, 0x67, 0x71) likewise with Kconfig
+# BRIDGE_CONTROL_FIRING.
+if(CONFIG_BRIDGE_CONTROL_FIRING)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE COBRA_FIRING_ENABLED=1)
+endif()

@@ -1,7 +1,8 @@
 /*
  * ESP32-S3 bridge to a COBRA 18R2 remote, milestone 1:
  * USB host to the remote, read-only status session (plus, if built with
- * BRIDGE_CONTROL_SETTINGS, four settings messages on request), diagnostics page on a
+ * BRIDGE_CONTROL_SETTINGS / BRIDGE_CONTROL_FIRING, settings and firing messages on
+ * request, unauthenticated bench control), diagnostics page on a
  * WiFi soft-AP (and optionally the home LAN), read-only status over
  * Bluetooth LE and HTTP, signed OTA updates with rollback, logs on UART0.
  * See firmware/README.md.
@@ -25,7 +26,11 @@
 
 static const char *TAG = "main";
 
-#if CONFIG_BRIDGE_CONTROL_SETTINGS
+#if CONFIG_BRIDGE_CONTROL_SETTINGS && CONFIG_BRIDGE_CONTROL_FIRING
+#define CTL_WORD "status, settings and FIRING control on"
+#elif CONFIG_BRIDGE_CONTROL_FIRING
+#define CTL_WORD "status, FIRING control on"
+#elif CONFIG_BRIDGE_CONTROL_SETTINGS
 #define CTL_WORD "read-only status, settings control on"
 #else
 #define CTL_WORD "read-only"
@@ -49,10 +54,16 @@ void app_main(void)
 
     bridge_state_init();
     ctl_slot_init();
-#if CONFIG_BRIDGE_CONTROL_SETTINGS
-    bridge_state_lock()->ctl.enabled = true;   /* unauthenticated settings control over HTTP (README) */
-    bridge_state_unlock();
-    ESP_LOGW(TAG, "settings control enabled: POST /api/control/send, UNAUTHENTICATED (trusted network only)");
+#if CONFIG_BRIDGE_CONTROL_SETTINGS || CONFIG_BRIDGE_CONTROL_FIRING
+    {   /* unauthenticated bench control over HTTP (README "Control") */
+        bridge_state_t *st = bridge_state_lock();
+        st->ctl.enabled = true;
+        st->ctl.settings = cobra_settings_enabled();   /* the policy's own build flags, from the same Kconfig */
+        st->ctl.firing = cobra_firing_enabled();
+        bridge_state_unlock();
+    }
+    ESP_LOGW(TAG, "control enabled (%s%s): POST /api/control/send, UNAUTHENTICATED (trusted network only)",
+             cobra_settings_enabled() ? "settings " : "", cobra_firing_enabled() ? "FIRING" : "");
 #endif
     ota_start();                               /* new OTA image: marked valid 20 s after `started` */
     status_led_start();                        /* blue until the two below are up */

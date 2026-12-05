@@ -1,5 +1,5 @@
 /*
- * Host unit tests for main/control.c (settings control path):
+ * Host unit tests for main/control.c (bench control path: settings, firing, refresh):
  *   - the strict JSON request parser: every command, ranges, unknown keys,
  *     wrong types, missing fields, duplicates, extra data;
  *   - the module address rule (parent for a bank of a multi-bank module);
@@ -71,7 +71,8 @@ static void test_parse_refused(void)
     CHECK(P("{\"cmd\":\"module_mode\",\"module\":2,\"ematch\":true,\"volts\":\"14.80\"}") == CTL_PARSE_RANGE);
 
     /* Unknown command / keys. */
-    CHECK(P("{\"cmd\":\"fire\",\"module\":2}") == CTL_PARSE_UNKNOWN_CMD && zeroed());
+    CHECK(P("{\"cmd\":\"fire\",\"module\":2}") == CTL_PARSE_UNKNOWN_KEY && zeroed());
+    CHECK(P("{\"cmd\":\"play\",\"script\":0}") == CTL_PARSE_UNKNOWN_CMD && zeroed());
     CHECK(P("{\"cmd\":\"arm\"}") == CTL_PARSE_UNKNOWN_CMD);
     CHECK(P("{\"cmd\":\"FLASH\",\"module\":2,\"on\":true}") == CTL_PARSE_UNKNOWN_CMD);
     CHECK(P("{\"cmd\":\"flash\",\"module\":2,\"on\":true,\"x\":1}") == CTL_PARSE_UNKNOWN_KEY && zeroed());
@@ -181,7 +182,7 @@ static void frame_for(const char *json, uint16_t addr, const char *want, size_t 
     uint8_t p[8], out[COBRA_MAX_TX];
     size_t n = ctl_payload(&cmd, addr, p, sizeof p), fn = 0;
     CHECK(n + 2 == want_n);
-    cobra_tx_result_t r = cobra_build_tx_auth(ctl_cmd_opcode(cmd.kind), p, n, COBRA_TX_AUTH_SETTINGS, out,
+    cobra_tx_result_t r = cobra_build_tx_auth(ctl_cmd_opcode(cmd.kind), p, n, ctl_cmd_auth(cmd.kind), out,
                                               sizeof out, &fn);
     CHECK(r == COBRA_TX_OK && fn == want_n && memcmp(out, want, want_n) == 0);
 }
@@ -214,14 +215,147 @@ static void test_payloads(void)
     CHECK(ctl_payload(&cmd, 2, small, sizeof small) == 0);
 }
 
+/* ------------------------------------------------------ firing and refresh */
+
+static void test_firing_parse(void)
+{
+    CHECK(P("{\"cmd\":\"mode\",\"mode\":\"test\"}") == CTL_PARSE_OK && cmd.kind == CTL_CMD_MODE_TEST);
+    CHECK(P("{\"cmd\":\"mode\",\"mode\":\"arm\"}") == CTL_PARSE_OK && cmd.kind == CTL_CMD_MODE_ARM);
+    CHECK(P("{\"cmd\":\"fire\",\"channel\":2,\"cues\":[1]}") == CTL_PARSE_OK);
+    CHECK(cmd.kind == CTL_CMD_FIRE && cmd.channel == 2 && cmd.cues == 1);
+    CHECK(P(" { \"cues\" : [ 18 , 1 ] , \"channel\" : 199 , \"cmd\" : \"fire\" } ") == CTL_PARSE_OK);
+    CHECK(cmd.kind == CTL_CMD_FIRE && cmd.channel == 199 && cmd.cues == (1u | 1u << 17));
+    CHECK(P("{\"cmd\":\"fire\",\"channel\":0,\"cues\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18]}") ==
+          CTL_PARSE_OK && cmd.cues == 0x3FFFF);
+    CHECK(P("{\"cmd\":\"fire\",\"channel\":0,\"cues\":[3,3]}") == CTL_PARSE_OK && cmd.cues == 4);   /* set */
+    CHECK(P("{\"cmd\":\"stop\"}") == CTL_PARSE_OK && cmd.kind == CTL_CMD_STOP);
+    CHECK(P("{\"cmd\":\"fire_disable\",\"on\":true}") == CTL_PARSE_OK && cmd.kind == CTL_CMD_FIRE_DISABLE && cmd.on);
+    CHECK(P("{\"cmd\":\"fire_disable\",\"on\":false}") == CTL_PARSE_OK && !cmd.on);
+    CHECK(P("{\"cmd\":\"refresh\"}") == CTL_PARSE_OK && cmd.kind == CTL_CMD_REFRESH);
+
+    /* Ranges. */
+    CHECK(P("{\"cmd\":\"fire\",\"channel\":2,\"cues\":[0]}") == CTL_PARSE_RANGE && zeroed());
+    CHECK(P("{\"cmd\":\"fire\",\"channel\":2,\"cues\":[19]}") == CTL_PARSE_RANGE && zeroed());
+    CHECK(P("{\"cmd\":\"fire\",\"channel\":2,\"cues\":[1,19]}") == CTL_PARSE_RANGE);
+    CHECK(P("{\"cmd\":\"fire\",\"channel\":2,\"cues\":[99999999999]}") == CTL_PARSE_RANGE);
+    CHECK(P("{\"cmd\":\"fire\",\"channel\":2,\"cues\":[]}") == CTL_PARSE_RANGE && zeroed());
+    CHECK(P("{\"cmd\":\"fire\",\"channel\":2,\"cues\":[ ]}") == CTL_PARSE_RANGE);
+    CHECK(P("{\"cmd\":\"fire\",\"channel\":200,\"cues\":[1]}") == CTL_PARSE_RANGE);
+    CHECK(P("{\"cmd\":\"mode\",\"mode\":\"ARM\"}") == CTL_PARSE_RANGE && zeroed());
+    CHECK(P("{\"cmd\":\"mode\",\"mode\":\"fire\"}") == CTL_PARSE_RANGE);
+
+    /* Missing, wrong type, unknown keys. */
+    CHECK(P("{\"cmd\":\"fire\",\"channel\":2}") == CTL_PARSE_MISSING && zeroed());
+    CHECK(P("{\"cmd\":\"fire\",\"cues\":[1]}") == CTL_PARSE_MISSING);
+    CHECK(P("{\"cmd\":\"mode\"}") == CTL_PARSE_MISSING);
+    CHECK(P("{\"cmd\":\"fire_disable\"}") == CTL_PARSE_MISSING);
+    CHECK(P("{\"cmd\":\"fire\",\"channel\":2,\"cues\":1}") == CTL_PARSE_TYPE && zeroed());
+    CHECK(P("{\"cmd\":\"fire\",\"channel\":\"2\",\"cues\":[1]}") == CTL_PARSE_TYPE);
+    CHECK(P("{\"cmd\":\"mode\",\"mode\":1}") == CTL_PARSE_TYPE);
+    CHECK(P("{\"cmd\":\"fire_disable\",\"on\":1}") == CTL_PARSE_TYPE);
+    CHECK(P("{\"cmd\":\"stop\",\"channel\":1}") == CTL_PARSE_UNKNOWN_KEY && zeroed());
+    CHECK(P("{\"cmd\":\"refresh\",\"x\":true}") == CTL_PARSE_UNKNOWN_KEY);
+    CHECK(P("{\"cmd\":\"fire\",\"channel\":2,\"cues\":[1],\"module\":2}") == CTL_PARSE_UNKNOWN_KEY);
+    CHECK(P("{\"cmd\":\"flash\",\"module\":2,\"on\":true,\"cues\":[1]}") == CTL_PARSE_UNKNOWN_KEY);
+    CHECK(P("{\"cmd\":\"fire\",\"channel\":2,\"cues\":[1],\"cues\":[2]}") == CTL_PARSE_DUPLICATE);
+
+    /* Syntax: arrays only for "cues", integers only inside. */
+    static const char *const BAD[] = {
+        "{\"cmd\":\"fire\",\"channel\":[2],\"cues\":[1]}", "{\"cmd\":\"fire\",\"channel\":2,\"cues\":[1,]}",
+        "{\"cmd\":\"fire\",\"channel\":2,\"cues\":[,1]}", "{\"cmd\":\"fire\",\"channel\":2,\"cues\":[1 2]}",
+        "{\"cmd\":\"fire\",\"channel\":2,\"cues\":[1}", "{\"cmd\":\"fire\",\"channel\":2,\"cues\":[\"1\"]}",
+        "{\"cmd\":\"fire\",\"channel\":2,\"cues\":[true]}", "{\"cmd\":\"fire\",\"channel\":2,\"cues\":[-1]}",
+        "{\"cmd\":\"fire\",\"channel\":2,\"cues\":[1.0]}", "{\"cmd\":\"fire\",\"channel\":2,\"cues\":[01]}",
+        "{\"cmd\":\"fire\",\"channel\":2,\"cues\":[[1]]}", "{\"cmd\":\"fire\",\"channel\":2,\"cues\":[null]}",
+        "{\"cmd\":\"fire\",\"channel\":2,\"cues\":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]}",
+    };
+    for (size_t i = 0; i < sizeof BAD / sizeof BAD[0]; i++) {
+        ctl_parse_t e = P(BAD[i]);
+        if (e != CTL_PARSE_SYNTAX) printf("  (case %zu: %s -> %s)\n", i, BAD[i], ctl_parse_code(e));
+        CHECK(e == CTL_PARSE_SYNTAX && zeroed());
+    }
+    /* 32 elements is the most read. */
+    CHECK(P("{\"cmd\":\"fire\",\"channel\":2,\"cues\":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]}") ==
+          CTL_PARSE_OK && cmd.cues == 1);
+}
+
+static void test_firing_frames(void)
+{
+    /* host-to-remote.md examples, end to end through cobra_build_tx_auth() with the command's own flag. */
+    frame_for("{\"cmd\":\"mode\",\"mode\":\"test\"}", 0, "\x21\x21", 2);
+    frame_for("{\"cmd\":\"mode\",\"mode\":\"arm\"}", 0, "\x22\x22", 2);
+    frame_for("{\"cmd\":\"fire\",\"channel\":5,\"cues\":[1]}", 0, "\x67\x00\x05\x01\x00\x00\x6d", 7);
+    frame_for("{\"cmd\":\"fire\",\"channel\":5,\"cues\":[1,18]}", 0, "\x67\x00\x05\x01\x00\x02\x6f", 7);
+    frame_for("{\"cmd\":\"stop\"}", 0, "\x71\x71", 2);
+    frame_for("{\"cmd\":\"fire_disable\",\"on\":true}", 0, "\x25\x01\x26", 3);
+    frame_for("{\"cmd\":\"fire_disable\",\"on\":false}", 0, "\x25\x00\x25", 3);
+    frame_for("{\"cmd\":\"refresh\"}", 0, "\x63\x63", 2);
+    /* Cue mask edges through the parser. */
+    frame_for("{\"cmd\":\"fire\",\"channel\":2,\"cues\":[8]}", 0, "\x67\x00\x02\x80\x00\x00\xe9", 7);
+    frame_for("{\"cmd\":\"fire\",\"channel\":2,\"cues\":[9]}", 0, "\x67\x00\x02\x00\x01\x00\x6a", 7);
+    frame_for("{\"cmd\":\"fire\",\"channel\":2,\"cues\":[16]}", 0, "\x67\x00\x02\x00\x80\x00\xe9", 7);
+    frame_for("{\"cmd\":\"fire\",\"channel\":2,\"cues\":[17]}", 0, "\x67\x00\x02\x00\x00\x01\x6a", 7);
+    frame_for("{\"cmd\":\"fire\",\"channel\":2,\"cues\":[2,9,17]}", 0, "\x67\x00\x02\x02\x01\x01\x6d", 7);
+
+    /* Classes and flags. */
+    CHECK(ctl_cmd_auth(CTL_CMD_FIRE) == COBRA_TX_AUTH_FIRING && ctl_cmd_auth(CTL_CMD_MODE_ARM) == COBRA_TX_AUTH_FIRING);
+    CHECK(ctl_cmd_auth(CTL_CMD_STOP) == COBRA_TX_AUTH_FIRING && ctl_cmd_auth(CTL_CMD_FIRE_DISABLE) == COBRA_TX_AUTH_FIRING);
+    CHECK(ctl_cmd_auth(CTL_CMD_MODE_TEST) == COBRA_TX_AUTH_FIRING && ctl_cmd_auth(CTL_CMD_REFRESH) == COBRA_TX_AUTH_NONE);
+    CHECK(ctl_cmd_auth(CTL_CMD_FLASH) == COBRA_TX_AUTH_SETTINGS && ctl_cmd_auth(CTL_CMD_MODULE_MODE) == COBRA_TX_AUTH_SETTINGS);
+    for (int k = CTL_CMD_FLASH; k <= CTL_CMD_REFRESH; k++) {
+        ctl_kind_t kind = (ctl_kind_t)k;
+        CHECK(cobra_tx_class(ctl_cmd_opcode(kind)) == (ctl_cmd_is_firing(kind) ? COBRA_CLASS_FIRING
+                                                      : kind == CTL_CMD_REFRESH ? COBRA_CLASS_READ : COBRA_CLASS_SETTINGS));
+        CHECK(strcmp(ctl_cmd_name(kind), "?") != 0);
+    }
+    CHECK(!ctl_cmd_has_module(CTL_CMD_FIRE) && !ctl_cmd_has_module(CTL_CMD_REFRESH) && !ctl_cmd_has_module(CTL_CMD_STOP));
+
+    /* The settings flag never sends a firing command, and the firing flag never a settings one. */
+    uint8_t p[8], out[COBRA_MAX_TX];
+    size_t fn;
+    CHECK(P("{\"cmd\":\"fire\",\"channel\":5,\"cues\":[1]}") == CTL_PARSE_OK);
+    size_t n = ctl_payload(&cmd, 0, p, sizeof p);
+    CHECK(cobra_build_tx_auth(0x67, p, n, COBRA_TX_AUTH_SETTINGS, out, sizeof out, &fn) == COBRA_TX_REFUSED_UNAUTHORISED);
+    CHECK(cobra_build_tx_auth(0x67, p, n, COBRA_TX_AUTH_NONE, out, sizeof out, &fn) == COBRA_TX_REFUSED_UNAUTHORISED);
+    CHECK(P("{\"cmd\":\"flash\",\"module\":2,\"on\":true}") == CTL_PARSE_OK);
+    n = ctl_payload(&cmd, 2, p, sizeof p);
+    CHECK(cobra_build_tx_auth(0x81, p, n, COBRA_TX_AUTH_FIRING, out, sizeof out, &fn) == COBRA_TX_REFUSED_UNAUTHORISED);
+
+    /* Descriptions (fit CTL_DESC_MAX, the longest one included). */
+    char d[CTL_DESC_MAX];
+    CHECK(P("{\"cmd\":\"fire\",\"channel\":5,\"cues\":[18,1]}") == CTL_PARSE_OK);
+    ctl_cmd_describe(&cmd, d, sizeof d);
+    CHECK(!strcmp(d, "fire channel 5 cues 1,18") && ctl_cmd_sends(&cmd) == 1);
+    CHECK(P("{\"cmd\":\"fire\",\"channel\":199,\"cues\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18]}") ==
+          CTL_PARSE_OK);
+    ctl_cmd_describe(&cmd, d, sizeof d);
+    CHECK(!strcmp(d, "fire channel 199 cues 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18"));
+    CHECK(P("{\"cmd\":\"mode\",\"mode\":\"arm\"}") == CTL_PARSE_OK);
+    ctl_cmd_describe(&cmd, d, sizeof d);
+    CHECK(!strcmp(d, "mode ARM") && !strcmp(ctl_cmd_name(cmd.kind), "mode"));
+    CHECK(P("{\"cmd\":\"fire_disable\",\"on\":true}") == CTL_PARSE_OK);
+    ctl_cmd_describe(&cmd, d, sizeof d);
+    CHECK(!strcmp(d, "fire disable on"));
+    CHECK(P("{\"cmd\":\"refresh\"}") == CTL_PARSE_OK);
+    ctl_cmd_describe(&cmd, d, sizeof d);
+    CHECK(!strcmp(d, "module refresh"));
+    char tiny[8];
+    CHECK(P("{\"cmd\":\"fire\",\"channel\":199,\"cues\":[1,2,3]}") == CTL_PARSE_OK);
+    ctl_cmd_describe(&cmd, tiny, sizeof tiny);   /* cut, not overrun */
+    CHECK(strlen(tiny) == sizeof tiny - 1);
+}
+
 int main(void)
 {
     test_parse_ok();
     test_parse_refused();
     test_address();
     test_payloads();
-    printf("%d checks, %d failed (settings %s)\n", passes + fails, fails,
-           cobra_settings_enabled() ? "compiled in" : "compiled out");
+    test_firing_parse();
+    test_firing_frames();
+    printf("%d checks, %d failed (settings %s, firing %s)\n", passes + fails, fails,
+           cobra_settings_enabled() ? "compiled in" : "compiled out",
+           cobra_firing_enabled() ? "compiled in" : "compiled out");
     printf("%s\n", fails ? "FAILED" : "ALL PASSED");
     return fails ? 1 : 0;
 }

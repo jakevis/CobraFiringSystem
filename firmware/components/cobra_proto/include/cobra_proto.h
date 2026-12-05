@@ -28,7 +28,7 @@ extern "C" {
 
 #define COBRA_MIN_FRAME 5    /* type, len, frag, count, checksum */
 #define COBRA_MAX_FRAME 255  /* the length byte is 8 bits */
-#define COBRA_MAX_TX    8    /* longest allowed outbound frame (0x80: 1 + 5 + 1) */
+#define COBRA_MAX_TX    8    /* longest allowed outbound frame (0x80, 0x67: 1 + 5 + 1) */
 
 /* Inbound message types handled here. */
 #define COBRA_RX_NOTICE  0x30
@@ -59,6 +59,23 @@ extern "C" {
 #define COBRA_SET_CHANNEL_MAX  199
 #define COBRA_SET_BANK_MAX     4
 #define COBRA_SET_ADDR_MAX     0xFFFD     /* 0xFFFE/0xFFFF are the walk markers */
+
+/*
+ * Firing messages (host-to-remote.md sections 6 and 7, firmware 6.x forms).
+ * Third class of policy entry, for bench testing on a trusted network: only
+ * built when the caller passes COBRA_TX_AUTH_FIRING, and only when the
+ * firmware was built with COBRA_FIRING_ENABLED=1 (Kconfig
+ * BRIDGE_CONTROL_FIRING). Values are checked; nothing here checks whether the
+ * remote is armed (what the remote does with these is under test).
+ */
+#define COBRA_TX_SET_TEST_MODE  0x21   /* no payload: TEST */
+#define COBRA_TX_SET_FIRE_MODE  0x22   /* no payload: ARM/FIRE */
+#define COBRA_TX_FIRE_DISABLE   0x25   /* 1 byte: 1 = disable all firing, 0 = allow */
+#define COBRA_TX_FIRE_CUES      0x67   /* channel BE16 0-199, cue mask c0 c1 c2 (24-bit LE, cues 1-18, >= 1 cue) */
+#define COBRA_TX_STOP           0x71   /* no payload: stop the running script */
+
+#define COBRA_FIRE_CUES     18
+#define COBRA_FIRE_CUE_MASK 0x3FFFFu   /* cue n = bit n-1 */
 
 #define COBRA_MODULE_START 0xFFFE
 #define COBRA_MODULE_END   0xFFFF
@@ -156,28 +173,32 @@ typedef enum {
     COBRA_TX_OK = 0,
     COBRA_TX_REFUSED_OPCODE,   /* not in the policy table */
     COBRA_TX_REFUSED_LENGTH,   /* wrong payload length for this opcode */
-    COBRA_TX_REFUSED_VALUE,    /* a field out of range (0x31 flag > 1, settings fields) */
+    COBRA_TX_REFUSED_VALUE,    /* a field out of range (0x31 flag > 1, settings and firing fields) */
     COBRA_TX_NO_ROOM,          /* output buffer too small */
-    COBRA_TX_REFUSED_UNAUTHORISED, /* settings opcode without COBRA_TX_AUTH_SETTINGS */
-    COBRA_TX_REFUSED_DISABLED, /* settings opcode, but settings are compiled out */
+    COBRA_TX_REFUSED_UNAUTHORISED, /* settings / firing opcode without its own COBRA_TX_AUTH_* flag */
+    COBRA_TX_REFUSED_DISABLED, /* settings / firing opcode, but that class is compiled out */
 } cobra_tx_result_t;
 
 typedef enum {
     COBRA_CLASS_NONE = 0,      /* not in the table: never sent */
     COBRA_CLASS_READ,          /* read-only queries and acknowledgements */
     COBRA_CLASS_SETTINGS,      /* the four settings messages above */
+    COBRA_CLASS_FIRING,        /* the five firing messages above */
 } cobra_tx_class_t;
 
 /* Flags for cobra_build_tx_auth(). */
 #define COBRA_TX_AUTH_NONE     0u
-#define COBRA_TX_AUTH_SETTINGS 1u   /* the caller is the settings control path */
+#define COBRA_TX_AUTH_SETTINGS 1u   /* the caller is the control path, for a settings message */
+#define COBRA_TX_AUTH_FIRING   2u   /* the caller is the control path, for a firing message */
 
 /*
  * The only way to produce an outbound frame. Checks the compile-time policy
  * table (opcode, exact payload length, field values) and builds
  * [op][payload][checksum] into out. On refusal nothing is written to out and
- * *out_len is 0. cobra_build_tx() never passes COBRA_TX_AUTH_SETTINGS, so it
- * can only build read-class messages.
+ * *out_len is 0. Each class needs its own flag: COBRA_TX_AUTH_SETTINGS does
+ * not unlock a firing message and COBRA_TX_AUTH_FIRING does not unlock a
+ * settings message. cobra_build_tx() passes neither, so it can only build
+ * read-class messages.
  */
 cobra_tx_result_t cobra_build_tx(uint8_t op, const uint8_t *payload, size_t len,
                                  uint8_t *out, size_t cap, size_t *out_len);
@@ -185,6 +206,7 @@ cobra_tx_result_t cobra_build_tx_auth(uint8_t op, const uint8_t *payload, size_t
                                       uint8_t *out, size_t cap, size_t *out_len);
 cobra_tx_class_t cobra_tx_class(uint8_t op);
 bool cobra_settings_enabled(void);       /* built with COBRA_SETTINGS_ENABLED=1 */
+bool cobra_firing_enabled(void);         /* built with COBRA_FIRING_ENABLED=1 */
 const char *cobra_tx_result_str(cobra_tx_result_t r);
 const char *cobra_tx_name(uint8_t op);   /* "?" if not in the policy table */
 const char *cobra_rx_name(uint8_t type); /* "?" if unknown */
@@ -206,6 +228,8 @@ typedef struct {
     uint8_t mode;      /* raw[7], raw mode byte */
     bool test;         /* (mode & 3) == 1 */
     bool armed;        /* (mode & 3) == 2 */
+    uint8_t raw8[8];   /* raw[8..15] as received (meaning mostly unknown), for diffing */
+    uint8_t raw8_n;    /* how many of them the frame had */
 } cobra_status_t;
 bool cobra_decode_status(const uint8_t *f, size_t n, cobra_status_t *out);
 

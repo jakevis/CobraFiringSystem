@@ -30,7 +30,8 @@
  * all the time (uptime, ages, frame counters), for change detection: compare
  * the cmp form, send the full form.
  */
-/* control: "settings" (the settings control path is built in: read_only false) or "none" (read_only true). */
+/* control: "settings", "firing" or "settings,firing" (the HTTP control path is built in: read_only false), or
+   "none" (read_only true). See control_word(). */
 size_t blej_hello(char *out, size_t cap, const char *fw_name, const char *fw_version, uint32_t now_ms,
                   const char *control);
 size_t blej_bridge(char *out, size_t cap, const bridge_state_t *s, uint32_t now_ms, bool cmp);
