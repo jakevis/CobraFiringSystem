@@ -6,12 +6,12 @@ import { useEffect, useState } from "react";
 import { RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 
-import { readScriptsCommand } from "../api/commands";
+import { clearScriptsCommand, readScriptsCommand } from "../api/commands";
 import { formatScriptTime, scriptLengthCs } from "../api/scripts";
 import { bridgeProblem } from "../components/BridgeBits";
 import { RehearseIcon, ScriptIcon } from "../components/icons";
 import { Screen, useOpenSettings } from "../components/Screen";
-import { Chip, EmptyState, IconButton, Section, Tap } from "../components/ui";
+import { Chip, ConfirmButton, EmptyState, IconButton, Section, SectionBlock, Tap } from "../components/ui";
 import { useBridge } from "../hooks/useBridge";
 import { useCommand } from "../hooks/useCommand";
 import { useLayout } from "../hooks/useLayout";
@@ -29,6 +29,7 @@ export default function ScriptsScreen({ navigation }: Props) {
   const { tablet, contentWidth } = useLayout();
   const openSettings = useOpenSettings();
   const [rereading, setRereading] = useState(false);
+  const [clearing, setClearing] = useState(false);
   const [selected, setSelected] = useState<number | null>(null);
   const status = state.status;
   const show = status?.show ?? null;
@@ -46,6 +47,21 @@ export default function ScriptsScreen({ navigation }: Props) {
       if (reply.ok) setTimeout(() => void load(), 2000);
     } finally {
       setRereading(false);
+    }
+  };
+
+  // Erases every script on the remote. The bridge reads the list again by
+  // itself about 10 s later; reload then, and once sooner in case it is quick.
+  const clearAll = async () => {
+    setClearing(true);
+    try {
+      const reply = await run("Remove all scripts", clearScriptsCommand());
+      if (reply.ok) {
+        setTimeout(() => void load(), 3000);
+        setTimeout(() => void load(), 12000);
+      }
+    } finally {
+      setClearing(false);
     }
   };
 
@@ -75,7 +91,7 @@ export default function ScriptsScreen({ navigation }: Props) {
       <EmptyState
         icon={ScriptIcon}
         title="No scripts on the remote"
-        message="Make a script on the remote, then re-read the list."
+        message="Build a show in Library and send it to the remote, then re-read the list."
         action={{ label: "Re-read scripts", icon: "refresh", onPress: reread }}
       />
     );
@@ -132,10 +148,34 @@ export default function ScriptsScreen({ navigation }: Props) {
     </Section>
   );
 
+  const removeSection = (
+    <Section
+      title="Remove from the remote"
+      footer={
+        runningId !== null
+          ? "Stop the running script first."
+          : "Erases every script stored on the remote. The library is not touched, so a show can be sent again. Tap, then tap again within 4 s."
+      }
+    >
+      <SectionBlock>
+        <ConfirmButton
+          label="Remove all scripts"
+          confirmLabel="Tap again to remove all"
+          icon="trash-outline"
+          onConfirm={clearAll}
+          loading={clearing}
+          disabled={runningId !== null}
+          accessibilityHint="Erases every script stored on the remote. Tap twice."
+        />
+      </SectionBlock>
+    </Section>
+  );
+
   if (!split) {
     return (
       <Screen title="Scripts" right={right} refreshControl={refresh} dimWhenStale>
         {listSection}
+        {removeSection}
       </Screen>
     );
   }
@@ -145,6 +185,7 @@ export default function ScriptsScreen({ navigation }: Props) {
       <View style={styles.split}>
         <ScrollView style={styles.listCol} contentContainerStyle={styles.colContent} refreshControl={refresh}>
           {listSection}
+          {removeSection}
         </ScrollView>
         <ScrollView style={styles.detailCol} contentContainerStyle={styles.colContent}>
           {selectedId !== null ? <ScriptDetailPanel id={selectedId} /> : null}

@@ -74,7 +74,8 @@ bottom; on a phone, on the Fire and script screens).
 - **Scripts**: the scripts stored on the remote (`GET /api/scripts`) and
   each one's events (time mm:ss.cc, channel, cues, description). "Hold to
   rehearse" in TEST, "Hold to play" when ARMED; Pause and Resume whenever a
-  show is running. STOP always.
+  show is running. STOP always. "Remove all scripts" erases every script on
+  the remote (tap twice; off while a script runs); the library is not touched.
   While a script runs, the script shows elapsed time, a progress bar across
   the script length with a tick per event, past events marked and the next
   one highlighted with a countdown, from the bridge's `show` line

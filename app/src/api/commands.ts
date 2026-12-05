@@ -33,7 +33,8 @@ export type ControlCommand =
   | { cmd: "fired"; channel: number }
   | { cmd: "fired_walk" }
   | { cmd: "scripts" }
-  | { cmd: "reboot_remote" };
+  | { cmd: "reboot_remote" }
+  | { cmd: "clear_scripts"; confirm: "erase" };
 
 /** Commands that can make something go bang (or start doing so). */
 export const FIRING_COMMANDS: ReadonlySet<ControlCommand["cmd"]> = new Set(["fire", "play", "resume", "step"]);
@@ -79,6 +80,11 @@ export function readScriptsCommand(): ControlCommand {
   return { cmd: "scripts" };
 }
 
+/** Erase every script stored on the remote. The bridge refuses it without the confirm field. */
+export function clearScriptsCommand(): ControlCommand {
+  return { cmd: "clear_scripts", confirm: "erase" };
+}
+
 export function pauseCommand(): ControlCommand {
   return { cmd: "pause" };
 }
@@ -105,6 +111,8 @@ export function describeCommand(c: ControlCommand): string {
       return `play script ${c.script}`;
     case "fired":
       return `read fired cues, channel ${c.channel}`;
+    case "clear_scripts":
+      return "remove all scripts from the remote";
     default:
       return c.cmd.replace("_", " ");
   }

@@ -514,6 +514,7 @@ const KEYS: Record<string, string[]> = {
   fired_walk: [],
   scripts: [],
   reboot_remote: [],
+  clear_scripts: ["confirm"],
 };
 const VOLTS = ["9", "12", "14.8", "18", "24"];
 
@@ -548,7 +549,7 @@ function handleControl(raw: string, src: string): Reply {
   if (typeof cmd !== "string") return refuse(400, "missing_field", "cmd is missing", null);
   const keys = KEYS[cmd];
   if (!keys) return refuse(400, "unknown_cmd", `unknown command ${cmd}`, cmd);
-  if (OLD_FIRMWARE && ["play", "pause", "resume", "step", "fired", "fired_walk", "scripts", "reboot_remote"].includes(cmd)) {
+  if (OLD_FIRMWARE && ["play", "pause", "resume", "step", "fired", "fired_walk", "scripts", "reboot_remote", "clear_scripts"].includes(cmd)) {
     return refuse(400, "unknown_cmd", `unknown command ${cmd}`, cmd);
   }
   for (const k of Object.keys(r)) if (k !== "cmd" && !keys.includes(k)) return refuse(400, "unknown_key", `key ${k}`, cmd);
@@ -572,6 +573,11 @@ function handleControl(raw: string, src: string): Reply {
       if (show) console.log(`[mock] script ${show.script} stopped`);
       show = null;
       return sent(cmd, "stop", [0x71], src);
+    case "clear_scripts": {
+      if (r.confirm !== "erase") return refuse(400, "bad_value", 'clear_scripts erases every script on the remote: send "confirm":"erase"', cmd);
+      SCRIPTS = [];
+      return sent(cmd, "CLEAR ALL SCRIPTS", [0x77], src);
+    }
     case "refresh":
       return sent(cmd, "module refresh", [0x63], src);
     case "remote_channel": {
