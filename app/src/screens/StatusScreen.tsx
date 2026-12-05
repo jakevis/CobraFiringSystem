@@ -10,7 +10,7 @@ import { refreshCommand } from "../api/commands";
 import { bridgeProblem, ModeHero } from "../components/BridgeBits";
 import { BridgeIcon, ContinuityIcon, KeyArmIcon, ModuleIcon, RefreshModulesIcon, RemoteIcon, RestartIcon, SignalIcon } from "../components/icons";
 import { Screen, useOpenSettings } from "../components/Screen";
-import { Chip, ConfirmButton, Row, Section, SectionBlock, Tile } from "../components/ui";
+import { Button, Chip, ConfirmButton, Row, Section, SectionBlock, Tile } from "../components/ui";
 import { useBridge } from "../hooks/useBridge";
 import { useCommand } from "../hooks/useCommand";
 import { useLayout } from "../hooks/useLayout";
@@ -129,15 +129,14 @@ export default function StatusScreen() {
   const modStats = modStatsFor(false);
   const tools = (
     <View style={[styles.tools, tablet && styles.toolsRow]}>
-      <ConfirmButton
+      <Button
         label="Refresh modules"
-        confirmLabel="Tap again to refresh"
         icon={RefreshModulesIcon}
-        onConfirm={onRefreshModules}
+        onPress={onRefreshModules}
         loading={refreshing}
         disabled={!usbOk}
         style={tablet ? styles.flex : undefined}
-        accessibilityHint="Asks the remote to have every module report again. Tap twice."
+        accessibilityHint="Asks the remote to have every module report again."
       />
       <ConfirmButton
         label="Restart bridge"
@@ -150,7 +149,7 @@ export default function StatusScreen() {
       />
     </View>
   );
-  const toolsNote = "Tap, then tap again within 4 s. Neither is resent automatically.";
+  const toolsNote = "Restart bridge: tap, then tap again within 4 s. Neither is resent automatically.";
 
   if (!tablet) {
     return (

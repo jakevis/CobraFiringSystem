@@ -51,9 +51,9 @@ bottom; on a phone, on the Fire and script screens).
   the reason, and a note when the fallback IP is in use) and the age of the
   last good status, marked STALE after 3 s; the remote's mode as a large
   banner (TEST blue, ARMED red); remote channel, battery (0-9), firmware;
-  bridge USB state and IP. A Tools card with "Refresh modules" and
-  "Restart bridge" (`POST /api/restart`): tap, then tap again within 4 s to
-  confirm; the reply appears as a toast. Pull to refresh.
+  bridge USB state and IP. A Tools card with "Refresh modules" (one
+  tap) and "Restart bridge" (`POST /api/restart`: tap, then tap again within
+  4 s to confirm); the reply appears as a toast. Pull to refresh.
 - **Modules**: each module's type and bank, channel, two battery levels,
   signal (dBm, closer to 0 is stronger), igniter and voltage, key TEST/ARM,
   when it was last heard (dimmed when not heard for 30 s) and an 18-cue
@@ -290,6 +290,29 @@ simulator reaches the Mac's localhost directly.
 
 To rebuild only the native app: `xcodebuild -workspace ios/CobraBridge.xcworkspace -scheme CobraBridge -sdk iphonesimulator -configuration Debug -derivedDataPath ios/build`.
 After that, `npm start` serves the JavaScript to the dev client.
+
+### On this Mac (Designed for iPad)
+
+```
+npm run mac                  # prebuild, Release build for this Mac, then open it
+scripts/mac.sh --no-open     # build only
+scripts/mac.sh --open        # open the last build
+```
+
+Builds the iOS app as "Designed for iPad" for an Apple silicon Mac, Release
+configuration with the JavaScript compiled in, so it needs no Metro. It is
+signed with the team's Apple Development certificate (signing team below);
+the first build registers the Mac as a development device. The build is
+`ios/build/mac/Build/Products/Release-iphoneos/CobraBridge.app`, the log
+`ios/build/mac/build.log`. macOS will not `open` that iOS bundle directly
+("incorrect executable format"), so the script copies it into the wrapper
+layout macOS uses for iOS apps (`ios/build/mac/Wrapped/CobraBridge.app`,
+with `Wrapper/` and a `WrappedBundle` link) and opens that; it can be
+dragged to Applications. The first time codesign uses the signing key,
+macOS may ask for the login keychain password ("codesign wants to access
+key"); Always Allow stops it asking again. To use the mock bridge, type
+`localhost:8787` in Settings -> Bridge address (the Release build has no
+mock shortcut).
 
 ### Signing team (once per Mac)
 
