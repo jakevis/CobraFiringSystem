@@ -232,12 +232,13 @@ static void test_status_lines(void)
     memset(&out, 0, sizeof(out));
     api_status_lines(&st, 5000, "cobra_bridge", "d8d8ed6-dirty+20261204.153012", line, sizeof(line), sink, &out);
     CHECK(lines_ok(&out, types, sizeof(types)));
-    CHECK(!strcmp(types, "hello,net,control,bridge,remote,modules_end"));
+    CHECK(!strcmp(types, "hello,net,control,bridge,remote,show,modules_end"));
     CHECK(strstr(out.text, "\"read_only\":true,\"control\":\"none\"") != NULL);
-    CHECK(strstr(out.text, "{\"t\":\"control\",\"enabled\":false,\"settings\":false,\"firing\":false,\"auth\":\"none\",\"accepted\":0,\"refused\":0,"
+    CHECK(strstr(out.text, "{\"t\":\"control\",\"enabled\":false,\"settings\":false,\"firing\":false,\"maint\":false,\"auth\":\"none\",\"accepted\":0,\"refused\":0,"
                            "\"last\":null}\n") != NULL);
     CHECK(strstr(out.text, "\"fw_ver\":\"d8d8ed6-dirty+20261204.153012\"") != NULL);
     CHECK(strstr(out.text, "\"sta\":\"not_configured\",\"ssid\":null,\"ip\":null") != NULL);
+    CHECK(strstr(out.text, "{\"t\":\"show\",\"running\":false,\"script\":null,") != NULL);
 
     add_module(7);
     add_module(9);
@@ -256,7 +257,19 @@ static void test_status_lines(void)
     memset(&out, 0, sizeof(out));
     api_status_lines(&st, 5000, "cobra_bridge", "v1", line, sizeof(line), sink, &out);
     CHECK(lines_ok(&out, types, sizeof(types)));
-    CHECK(!strcmp(types, "hello,net,control,bridge,remote,module,module,modules_end,usbdev,usbdev"));
+    CHECK(!strcmp(types, "hello,net,control,bridge,remote,show,module,module,modules_end,usbdev,usbdev"));
+    /* Fired-cue lines after modules_end; script lines never in /api/status. */
+    cobra_fired_t f = { .channel = 2, .width = 2, .fired = 1u | 1u << 17, .last = 1u };
+    CHECK(cobra_fired_merge(&st.fired, &f, 4000));
+    st.scripts.n = 1;
+    st.scripts.s[0].hdr.id = 0;
+    memset(&out, 0, sizeof(out));
+    api_status_lines(&st, 5000, "cobra_bridge", "v1", line, sizeof(line), sink, &out);
+    CHECK(lines_ok(&out, types, sizeof(types)));
+    CHECK(!strcmp(types, "hello,net,control,bridge,remote,show,module,module,modules_end,fired,usbdev,usbdev"));
+    CHECK(strstr(out.text, "{\"t\":\"fired\",\"channel\":2,\"fired\":[1,18],\"last\":[1],\"heard_ms\":1000}\n") != NULL);
+    cobra_fired_clear(&st.fired);
+    st.scripts.n = 0;
     CHECK(strstr(out.text, "\"bssid\":null,\"channel\":null") != NULL);   /* connected, AP not read yet */
     CHECK(strstr(out.text, "\"ssid\":\"Home \\\"5G\\\"\\\\\"") != NULL);
     CHECK(strstr(out.text, "\"ip\":\"192.168.1.50\",\"rssi\":-61") != NULL);
@@ -288,6 +301,54 @@ static void test_status_lines(void)
     CHECK(valid_line(line, api_net_line(line, sizeof(line), &st.net)) && strstr(line, "\"bssid\":null"));
 }
 
+static size_t fake_fetch(void *ctx, int slot, cobra_script_event_t *out, size_t max)
+{
+    (void)ctx;
+    size_t n = slot == 0 ? 3 : 0;
+    if (n > max) n = max;
+    for (size_t i = 0; i < n; i++) {
+        memset(&out[i], 0, sizeof(out[i]));
+        out[i].script = 4;
+        out[i].index = (uint16_t)i;
+        out[i].time_cs = 100u * (uint32_t)(i + 1);
+        out[i].cues = 1;
+        out[i].row = (uint16_t)(i + 2);
+        snprintf(out[i].desc, sizeof(out[i].desc), "test A%zu", i + 1);
+    }
+    return n;
+}
+
+static void test_scripts_lines(void)
+{
+    static sink_t out;
+    static cobra_script_event_t buf[COBRA_SCRIPT_EVENTS_MAX];
+    char types[512];
+    memset(&st, 0, sizeof(st));
+    memset(&out, 0, sizeof(out));
+    api_scripts_lines(&st, fake_fetch, NULL, buf, COBRA_SCRIPT_EVENTS_MAX, line, sizeof(line), sink, &out);
+    CHECK(lines_ok(&out, types, sizeof(types)) && !strcmp(types, "scripts_end"));
+    CHECK(strstr(out.text, "\"n\":0,\"truncated\":false,\"reading\":false,\"end\":null") != NULL);
+
+    st.scripts.n = 2;
+    st.scripts.s[0].hdr.id = 4;
+    st.scripts.s[0].hdr.events = 3;
+    st.scripts.s[0].hdr.length_cs = 500;
+    snprintf(st.scripts.s[0].hdr.name, sizeof(st.scripts.s[0].hdr.name), "BridgeTest");
+    st.scripts.s[0].stored = 2;   /* fetch returns 3: only the stored count is sent */
+    st.scripts.s[1].hdr.id = 5;
+    st.scripts.truncated = true;
+    snprintf(st.scripts_end, sizeof(st.scripts_end), "done");
+    memset(&out, 0, sizeof(out));
+    api_scripts_lines(&st, fake_fetch, NULL, buf, COBRA_SCRIPT_EVENTS_MAX, line, sizeof(line), sink, &out);
+    CHECK(lines_ok(&out, types, sizeof(types)) && !strcmp(types, "script,event,event,script,scripts_end"));
+    CHECK(strstr(out.text, "{\"t\":\"script\",\"id\":4,\"name\":\"BridgeTest\"") != NULL);
+    CHECK(strstr(out.text, "\"events\":3,\"length_cs\":500,") != NULL);
+    CHECK(strstr(out.text, "{\"t\":\"event\",\"script\":4,\"index\":1,\"time_cs\":200,\"step\":false,\"channel\":0,"
+                           "\"cues\":[1],\"group\":0,\"row\":3,\"desc\":\"test A2\"}\n") != NULL);
+    CHECK(strstr(out.text, "\"n\":2,\"truncated\":true,\"reading\":false,\"end\":\"done\"") != NULL);
+    memset(&st, 0, sizeof(st));
+}
+
 static void test_control_json(void)
 {
     control_status_t c;
@@ -298,7 +359,7 @@ static void test_control_json(void)
     c.accepted = 3;
     c.refused = 2;
     CHECK(valid_line(line, api_control_line(line, sizeof(line), &c, 5000)));
-    CHECK(!strcmp(line, "{\"t\":\"control\",\"enabled\":true,\"settings\":true,\"firing\":true,\"auth\":\"none\",\"accepted\":3,\"refused\":2,"
+    CHECK(!strcmp(line, "{\"t\":\"control\",\"enabled\":true,\"settings\":true,\"firing\":true,\"maint\":false,\"auth\":\"none\",\"accepted\":3,\"refused\":2,"
                         "\"last\":null}\n"));
     c.have_last = true;
     c.last_t_ms = 4000;
@@ -424,6 +485,7 @@ int main(void)
     test_softap();
     test_status_lines();
     test_control_json();
+    test_scripts_lines();
     test_frames_lines();
     test_version_json();
     test_sig_hex();

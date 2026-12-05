@@ -241,6 +241,36 @@ eMatch mode at 14.8 V; remote on channel 2.
 - After the 18R2 was power-cycled while attached to the bridge's hub, the
   bridge re-opened it without help.
 
+## Scripts, progress, fired cues and reboot (2026-12-05)
+
+All with the remote in TEST, sent through the bridge.
+
+- **Play and stop work.** `78 00 00 00 00 00` started script 0 and `71 71`
+  stopped it. In TEST the remote runs the script but nothing fires.
+- **Script progress frame 0x46.** While a script runs the remote sends an
+  unrequested 19-byte frame about every 100 ms:
+
+  ```
+  46 13 01 01 00 00 01 e3 00 00 03 00 00 00 00 00 05 57 9e
+  46 13 01 01 00 00 01 f7 00 00 05 00 00 00 00 ff ff 9d f3
+  46 13 01 01 00 00 02 5b 00 ff ff 00 00 00 00 ff ff 5f 13
+  ```
+
+  Bytes 4-7 are the elapsed time in hundredths of a second. Bytes 9-10 look
+  like the next event index (`ffff` once the script has finished). The rest
+  is not understood. Earlier notes listed 0x46 only as an unused host
+  opcode.
+- **Fired-cue reads.** `6d ff` (walk from the start) returns a 14-byte 0x42
+  whose byte 4 is `ff`: end of list, nothing recorded. A fire sent in TEST
+  does not create a fired record. On 6.1.9 the 0x6B request takes a
+  **one-byte** channel: `6b 00 02` was answered for channel 0. The layout of
+  a non-empty reply is still to be confirmed after a real fire.
+- **Reboot (`24 24`) takes the remote off USB and it does not come back.**
+  It stopped enumerating at once and stayed absent for over 20 minutes,
+  through a clean restart and a full reset of the bridge. Do not use it as a
+  way to clear fired cues. What state it leaves the remote in is not yet
+  known.
+
 ## The remote and a restarting host
 
 When the USB host restarts while the remote stays powered (for example
@@ -270,5 +300,6 @@ and a way to re-enumerate the port.
 
 ## Not yet tested
 
-Script playback and its controls (play, pause, stop, step, jump), fire
-disable, fired-cue read-back, group and deadman settings.
+Pause, resume, step and jump during a script; a script played while armed;
+fire disable; the fired-cue record after a real fire; group and deadman
+settings.

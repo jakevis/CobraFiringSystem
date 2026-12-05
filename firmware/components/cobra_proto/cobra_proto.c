@@ -1,6 +1,7 @@
 /* COBRA 18R2 protocol core. See cobra_proto.h. */
 #include "cobra_proto.h"
 
+#include <stdio.h>
 #include <string.h>
 
 uint8_t cobra_checksum(const uint8_t *data, size_t len)
@@ -163,18 +164,28 @@ const char *cobra_abandon_str(cobra_abandon_t why)
 #ifndef COBRA_FIRING_ENABLED
 #define COBRA_FIRING_ENABLED 0     /* fail closed: the firmware build turns it on from Kconfig */
 #endif
+#ifndef COBRA_MAINT_ENABLED
+#define COBRA_MAINT_ENABLED 0      /* fail closed: the firmware build turns it on from Kconfig */
+#endif
 
 /*
  * Compile-time policy table: the complete list of messages this firmware can
- * ever send. The read class are read-only queries or acknowledgements,
- * confirmed on hardware (docs/protocol/verified.md). The settings class are
- * the four configuration messages the owner chose to bench-test; they need
- * COBRA_TX_AUTH_SETTINGS and pass a per-field range check. The firing class
- * (TEST/ARM mode, fire cues, stop, fire disable) was enabled by the owner for
- * bench testing on a trusted network; it needs COBRA_TX_AUTH_FIRING and
- * passes a value check. Nothing that clears, uploads, plays scripts or
- * reboots is here. Adding a row is a deliberate, reviewed decision (see
- * README "Approach to scope").
+ * ever send. The read class are read-only queries or acknowledgements; the
+ * session sends them by itself (0x31, 0x60, 0x61, 0x63, 0x66, 0x6C, the
+ * script reads 0x48/0x49/0x50 and the fired-cue reads 0x6B/0x6D). The other
+ * three classes are sent only by the bench control path, each with its own
+ * COBRA_TX_AUTH_* flag and Kconfig option, and pass a value check:
+ *   settings    - remote/module configuration and script attributes;
+ *   firing      - TEST/ARM mode, fire cues, fire disable and every script
+ *                 control message (play, pause, resume, stop, step, jump,
+ *                 alternate events);
+ *   maintenance - reboot the remote, clear all scripts.
+ * The owner enabled everything COBRA's app can send except arming, which the
+ * remote ignores over USB (verified on 6.1.9: a person arms at the remote).
+ * Still refused: script upload 0x26, audio-box file 0x2B, ping timeout 0x2C
+ * (fw 7.2), 0x46 (an inbound frame, see cobra_decode_progress()), 0x62, 0x6A, 0x6E, 0x6F, 0x65, the DMX / alternate-event
+ * reads 0x51 / 0x79 and everything else. Adding a row is a deliberate,
+ * reviewed decision (see README "Approach to scope").
  */
 static const struct {
     uint8_t op;
@@ -188,15 +199,35 @@ static const struct {
     { COBRA_TX_REFRESH,  0, COBRA_CLASS_READ, "request module refresh" },
     { COBRA_TX_STATUS,   0, COBRA_CLASS_READ, "request device status" }, /* -> 0x41 */
     { COBRA_TX_MODULE,   2, COBRA_CLASS_READ, "request module data" },   /* module id BE16 -> 0x45 */
+    { COBRA_TX_SCRIPT_NEXT, 1, COBRA_CLASS_READ, "request next script" },     /* -> 0x44 */
+    { COBRA_TX_EVENT_NEXT,  3, COBRA_CLASS_READ, "request next event" },      /* -> 0x65 */
+    { COBRA_TX_GROUP_NAME,  2, COBRA_CLASS_READ, "request group name" },      /* -> 0x50 */
+    { COBRA_TX_FIRED,       1, COBRA_CLASS_READ, "request fired cues" },      /* -> 0x42; also 2 bytes, len_ok() */
+    { COBRA_TX_FIRED_NEXT,  1, COBRA_CLASS_READ, "request queued fired cues" },/* -> 0x42 */
     { COBRA_TX_SET_FLASH_CUES,     3, COBRA_CLASS_SETTINGS, "SET module flash cues" },
     { COBRA_TX_SET_REMOTE_CHANNEL, 2, COBRA_CLASS_SETTINGS, "SET remote channel" },
     { COBRA_TX_SET_MODULE_CHANNEL, 5, COBRA_CLASS_SETTINGS, "SET module channel" },
     { COBRA_TX_SET_MODULE_MODE,    3, COBRA_CLASS_SETTINGS, "SET module mode" },
+    { COBRA_TX_SET_DISABLE_GROUP,  3, COBRA_CLASS_SETTINGS, "SET disable group" },
+    { COBRA_TX_SET_DEADMAN,        2, COBRA_CLASS_SETTINGS, "SET script deadman" },
+    { COBRA_TX_SET_TIMECODE,       2, COBRA_CLASS_SETTINGS, "SET script timecode" },
+    { COBRA_TX_SET_MODULE_DISABLE, 3, COBRA_CLASS_SETTINGS, "SET module disable" },
     { COBRA_TX_SET_TEST_MODE, 0, COBRA_CLASS_FIRING, "FIRING set TEST mode" },
     { COBRA_TX_SET_FIRE_MODE, 0, COBRA_CLASS_FIRING, "FIRING set ARM/FIRE mode" },
     { COBRA_TX_FIRE_DISABLE,  1, COBRA_CLASS_FIRING, "FIRING fire disable" },
     { COBRA_TX_FIRE_CUES,     5, COBRA_CLASS_FIRING, "FIRING fire cues" },
     { COBRA_TX_STOP,          0, COBRA_CLASS_FIRING, "FIRING stop" },
+    { COBRA_TX_STEP,          0, COBRA_CLASS_FIRING, "FIRING step" },
+    { COBRA_TX_PLAY_LEGACY,   2, COBRA_CLASS_FIRING, "FIRING play script (legacy)" },
+    { COBRA_TX_PAUSE,         0, COBRA_CLASS_FIRING, "FIRING pause" },
+    { COBRA_TX_RESUME,        0, COBRA_CLASS_FIRING, "FIRING resume" },
+    { COBRA_TX_JUMP_TIME,     4, COBRA_CLASS_FIRING, "FIRING jump to time" },
+    { COBRA_TX_JUMP_EVENT,    4, COBRA_CLASS_FIRING, "FIRING jump to event" },
+    { COBRA_TX_ALT1,          0, COBRA_CLASS_FIRING, "FIRING alternate event 1" },
+    { COBRA_TX_ALT2,          0, COBRA_CLASS_FIRING, "FIRING alternate event 2" },
+    { COBRA_TX_PLAY,          5, COBRA_CLASS_FIRING, "FIRING play script from row" },
+    { COBRA_TX_REBOOT,        0, COBRA_CLASS_MAINT, "MAINT reboot remote" },
+    { COBRA_TX_CLEAR_SCRIPTS, 0, COBRA_CLASS_MAINT, "MAINT clear all scripts" },
 };
 #define POLICY_N (sizeof(POLICY) / sizeof(POLICY[0]))
 
@@ -229,6 +260,45 @@ bool cobra_firing_enabled(void)
     return COBRA_FIRING_ENABLED != 0;
 }
 
+bool cobra_maint_enabled(void)
+{
+    return COBRA_MAINT_ENABLED != 0;
+}
+
+bool cobra_tx_min_fw(uint8_t op, uint8_t *major, uint8_t *minor, uint8_t *rev)
+{
+    switch (op) {
+    case COBRA_TX_SET_MODULE_CHANNEL:
+    case COBRA_TX_SET_FLASH_CUES:
+        *major = 7, *minor = 2, *rev = 0;
+        return true;
+    }
+    return false;
+}
+
+bool cobra_fw_at_least(const cobra_devinfo_t *d, uint8_t major, uint8_t minor, uint8_t rev)
+{
+    if (!d) return false;
+    if (d->fw_major != major) return d->fw_major > major;
+    if (d->fw_minor != minor) return d->fw_minor > minor;
+    return d->fw_rev >= rev;
+}
+
+bool cobra_tx_fw_check(uint8_t op, const cobra_devinfo_t *d, char *why, size_t cap)
+{
+    uint8_t ma, mi, re;
+    if (!cobra_tx_min_fw(op, &ma, &mi, &re)) return true;
+    if (cobra_fw_at_least(d, ma, mi, re)) return true;
+    if (why && cap) {
+        if (d)
+            snprintf(why, cap, "needs remote firmware %u.%u or later (remote reports %u.%u.%u)", ma, mi, d->fw_major,
+                     d->fw_minor, d->fw_rev);
+        else
+            snprintf(why, cap, "needs remote firmware %u.%u or later (remote firmware not known yet)", ma, mi);
+    }
+    return false;
+}
+
 static uint16_t be16(const uint8_t *p)
 {
     return (uint16_t)(p[0] << 8 | p[1]);
@@ -246,8 +316,46 @@ static bool settings_values_ok(uint8_t op, const uint8_t *p)
         return be16(p) <= COBRA_SET_ADDR_MAX && be16(p + 2) <= COBRA_SET_CHANNEL_MAX && p[4] <= COBRA_SET_BANK_MAX;
     case COBRA_TX_SET_MODULE_MODE:
         return be16(p) <= COBRA_SET_ADDR_MAX && (p[2] & ~8u) <= 4u;   /* voltage code 0-4, +8 for e-match */
+    case COBRA_TX_SET_DISABLE_GROUP:   /* group, script, flag */
+        return p[1] <= COBRA_SCRIPT_ID_MAX && p[2] <= 1;
+    case COBRA_TX_SET_DEADMAN:         /* script, source: 0 none, 1-18 button, 23 auto fire, 29 external */
+        return p[0] <= COBRA_SCRIPT_ID_MAX && (p[1] <= 18 || p[1] == 23 || p[1] == 29);
+    case COBRA_TX_SET_TIMECODE:        /* script, 0 off, 1-2 timecode 1/2 */
+        return p[0] <= COBRA_SCRIPT_ID_MAX && p[1] <= 2;
+    case COBRA_TX_SET_MODULE_DISABLE:  /* module address BE16, flag */
+        return be16(p) <= COBRA_SET_ADDR_MAX && p[2] <= 1;
     }
     return false;
+}
+
+/* Read-class payloads with a range (the rest take any value). */
+static bool read_values_ok(uint8_t op, const uint8_t *p, size_t len)
+{
+    if (op == COBRA_TX_ACK) {
+        for (size_t k = 0; k < len; k++)
+            if (p[k] > 1) return false;
+        return true;
+    }
+    if (op == COBRA_TX_FIRED) return (len == 1 ? p[0] : be16(p)) <= COBRA_SET_CHANNEL_MAX;
+    return true;
+}
+
+/* The table's length, or for 0x6B also the BE16 form (cobra_fired_request(): remote firmware 7.0+). */
+static bool len_ok(size_t i, size_t len)
+{
+    return len == POLICY[i].payload_len || (POLICY[i].op == COBRA_TX_FIRED && len == 2);
+}
+
+size_t cobra_fired_request(uint16_t channel, const cobra_devinfo_t *d, uint8_t out[2])
+{
+    if (d && cobra_fw_at_least(d, COBRA_FIRED_WIDE_FW_MAJOR, 0, 0)) {
+        out[0] = (uint8_t)(channel >> 8);
+        out[1] = (uint8_t)channel;
+        return 2;
+    }
+    out[0] = channel > 0xFF ? 0xFF : (uint8_t)channel;   /* over 199 either way: the policy check refuses it */
+    out[1] = 0;
+    return 1;
 }
 
 /* Firing payloads. len has been checked already. */
@@ -257,7 +365,19 @@ static bool firing_values_ok(uint8_t op, const uint8_t *p)
     case COBRA_TX_SET_TEST_MODE:
     case COBRA_TX_SET_FIRE_MODE:
     case COBRA_TX_STOP:
+    case COBRA_TX_STEP:
+    case COBRA_TX_PAUSE:
+    case COBRA_TX_RESUME:
+    case COBRA_TX_ALT1:
+    case COBRA_TX_ALT2:
+    case COBRA_TX_JUMP_TIME:   /* any 32-bit time */
         return true;
+    case COBRA_TX_PLAY_LEGACY:  /* script, paused */
+        return p[0] <= COBRA_SCRIPT_ID_MAX && p[1] <= 1;
+    case COBRA_TX_PLAY:         /* script, paused, row BE16, event type 0 */
+        return p[0] <= COBRA_SCRIPT_ID_MAX && p[1] <= 1 && p[4] == 0;
+    case COBRA_TX_JUMP_EVENT:   /* row BE16, event type 0, script */
+        return p[2] == 0 && p[3] <= COBRA_SCRIPT_ID_MAX;
     case COBRA_TX_FIRE_DISABLE:
         return p[0] <= 1;
     case COBRA_TX_FIRE_CUES: {
@@ -282,11 +402,13 @@ cobra_tx_result_t cobra_build_tx_auth(uint8_t op, const uint8_t *payload, size_t
         if (!COBRA_FIRING_ENABLED) return COBRA_TX_REFUSED_DISABLED;
         if (!(flags & COBRA_TX_AUTH_FIRING)) return COBRA_TX_REFUSED_UNAUTHORISED;
     }
-    if (len != POLICY[i].payload_len) return COBRA_TX_REFUSED_LENGTH;
+    if (POLICY[i].cls == COBRA_CLASS_MAINT) {
+        if (!COBRA_MAINT_ENABLED) return COBRA_TX_REFUSED_DISABLED;
+        if (!(flags & COBRA_TX_AUTH_MAINT)) return COBRA_TX_REFUSED_UNAUTHORISED;
+    }
+    if (!len_ok(i, len)) return COBRA_TX_REFUSED_LENGTH;
     if (len && !payload) return COBRA_TX_REFUSED_LENGTH;
-    if (op == COBRA_TX_ACK)
-        for (size_t k = 0; k < len; k++)
-            if (payload[k] > 1) return COBRA_TX_REFUSED_VALUE;
+    if (POLICY[i].cls == COBRA_CLASS_READ && !read_values_ok(op, payload, len)) return COBRA_TX_REFUSED_VALUE;
     if (POLICY[i].cls == COBRA_CLASS_SETTINGS && !settings_values_ok(op, payload)) return COBRA_TX_REFUSED_VALUE;
     if (POLICY[i].cls == COBRA_CLASS_FIRING && !firing_values_ok(op, payload)) return COBRA_TX_REFUSED_VALUE;
     if (cap < len + 2) return COBRA_TX_NO_ROOM;
@@ -326,7 +448,7 @@ const char *cobra_rx_name(uint8_t type)
     case 0x43: return "script cues";
     case 0x44: return "script data";
     case 0x45: return "module data";
-    case 0x46: return "script ping";
+    case 0x46: return "script progress";
     case 0x47: return "clear modules";
     case 0x61: return "device info";
     default:   return "?";
@@ -428,6 +550,209 @@ const char *cobra_module_type_name(cobra_module_type_t t)
 {
     static const char *names[] = { "18M", "36M", "54M", "72M", "90M", "6M", "WSQP", "AudioBox" };
     return (unsigned)t < sizeof(names) / sizeof(names[0]) ? names[t] : "?";
+}
+
+/* -------------------------------------------- 0x41 script state, 0x42, scripts */
+
+bool cobra_status_script(const cobra_status_t *st, cobra_script_state_t *o)
+{
+    memset(o, 0, sizeof(*o));
+    o->started = st->mode & 0x10;
+    o->running = st->mode & 0x20;
+    o->awaiting_timecode = st->mode & 0x40;
+    o->awaiting_deadman = st->mode & 0x80;
+    if (st->raw8_n >= 2) {                     /* raw[8], raw[9] */
+        o->have_alt = true;
+        o->alt1 = st->raw8[0];
+        o->alt2 = st->raw8[1];
+    }
+    if (st->raw8_n >= 4) {                     /* raw[10-11], little-endian as the app reads it */
+        o->have_event_index = true;
+        o->event_index = (uint16_t)(st->raw8[3] << 8 | st->raw8[2]);
+    }
+    return o->started || o->running;
+}
+
+static uint32_t six_bits(const uint8_t *p)
+{
+    return (uint32_t)(p[0] & 0x3F) | (uint32_t)(p[1] & 0x3F) << 6 | (uint32_t)(p[2] & 0x3F) << 12;
+}
+
+bool cobra_decode_fired(const cobra_msg_t *m, cobra_fired_t *o)
+{
+    memset(o, 0, sizeof(*o));
+    if (!m || m->type != COBRA_RX_FIRED) return false;
+    const uint8_t *d = m->data;
+    if (m->len == 9) {            /* frame == 14 (fw 6.1.9): 1-byte channel; raw[11-12] unknown */
+        o->width = 1;
+        o->channel = d[0];
+        o->end = d[0] == 0xFF;
+        o->fired = six_bits(d + 1);
+        o->last = six_bits(d + 4);
+        return true;
+    }
+    if (m->len >= 8) {            /* frame 13 or >= 15: 2-byte channel (documented, not seen) */
+        o->width = 2;
+        o->channel = be16(d);
+        o->end = d[0] == 0xFF || o->channel == 0x00FF;
+        o->fired = six_bits(d + 2);
+        o->last = six_bits(d + 5);
+        return true;
+    }
+    if (m->len == 7) {            /* frame == 12: 1-byte channel */
+        o->width = 1;
+        o->channel = d[0];
+        o->end = d[0] == 0xFF;
+        o->fired = six_bits(d + 1);
+        o->last = six_bits(d + 4);
+        return true;
+    }
+    return false;
+}
+
+bool cobra_decode_progress(const uint8_t *f, size_t n, cobra_progress_t *o)
+{
+    if (!is(f, n, COBRA_RX_PROGRESS, 12)) return false;   /* through raw[10] + checksum */
+    o->elapsed_cs = (uint32_t)f[4] << 24 | (uint32_t)f[5] << 16 | (uint32_t)f[6] << 8 | f[7];
+    o->next_event = be16(f + 9);   /* raw[8] unknown: left out */
+    return true;
+}
+
+void cobra_fired_clear(cobra_fired_table_t *t)
+{
+    memset(t, 0, sizeof(*t));
+}
+
+bool cobra_fired_merge(cobra_fired_table_t *t, const cobra_fired_t *f, uint32_t now_ms)
+{
+    if (f->end) return false;
+    size_t i = 0;
+    while (i < t->n && t->e[i].channel < f->channel) i++;
+    if (i == t->n || t->e[i].channel != f->channel) {
+        if (t->n == COBRA_FIRED_MAX) {
+            t->refused++;
+            return false;
+        }
+        memmove(&t->e[i + 1], &t->e[i], sizeof(t->e[0]) * (t->n - i));
+        t->n++;
+        t->e[i].channel = f->channel;
+    }
+    t->e[i].fired = f->fired;
+    t->e[i].last = f->last;
+    t->e[i].heard_ms = now_ms;
+    return true;
+}
+
+/* NUL-terminated string from data[at] (bounded by len), printable ASCII kept, others '?'.
+   Returns the index after the NUL, or len if none. */
+static size_t msg_text(const cobra_msg_t *m, size_t at, char *out, size_t cap)
+{
+    size_t k = 0, i = at;
+    for (; i < m->len && m->data[i]; i++) {
+        uint8_t c = m->data[i];
+        if (k + 1 < cap) out[k++] = c >= 0x20 && c < 0x7f ? (char)c : '?';
+    }
+    if (cap) out[k] = 0;
+    return i < m->len ? i + 1 : m->len;
+}
+
+#define D(raw) (m->data[(raw) - 4])   /* raw index into a joined message */
+
+bool cobra_decode_script(const cobra_msg_t *m, cobra_script_hdr_t *o)
+{
+    memset(o, 0, sizeof(*o));
+    if (!m || m->type != COBRA_RX_SCRIPT || m->len < 1) return false;
+    o->id = D(4);
+    o->end = o->id == 0xFF;
+    if (o->end) return true;
+    if (m->len < 22 - 4) return false;   /* through the length field, raw[21] */
+    o->button1 = (int8_t)D(5);
+    o->button2 = (int8_t)D(6);
+    o->trig_channel = (uint16_t)(D(7) << 8 | D(8));
+    o->groups = D(12);
+    o->timecode = D(15);
+    o->events = (uint16_t)(D(16) << 8 | D(17));
+    uint32_t len = (uint32_t)D(18) << 24 | (uint32_t)D(19) << 16 | (uint32_t)D(20) << 8 | D(21);
+    o->step = len >= (1u << 24);
+    o->length_cs = o->step ? len - (1u << 24) : len;
+    /* fw < 720 (6.1): audio file name from raw[33], NUL-terminated, then the script name. */
+    if (m->len > 33 - 4) {
+        char audio[2];
+        size_t next = msg_text(m, 33 - 4, audio, sizeof audio);
+        msg_text(m, next, o->name, sizeof o->name);
+    }
+    return true;
+}
+
+bool cobra_decode_event(const cobra_msg_t *m, cobra_script_event_t *o)
+{
+    memset(o, 0, sizeof(*o));
+    if (!m || m->type != COBRA_RX_EVENT || m->len < 7 - 4) return false;
+    o->script = D(4);
+    o->index = (uint16_t)(D(5) << 8 | D(6));
+    if (o->index > COBRA_EVENT_END_ABOVE) return true;   /* end of the list: no more fields needed */
+    if (m->len < 20 - 4) return false;                   /* through the row, raw[19] */
+    uint32_t t = (uint32_t)D(7) << 24 | (uint32_t)D(8) << 16 | (uint32_t)D(9) << 8 | D(10);
+    o->step = t >= (1u << 24) && o->index < 6000;
+    o->time_cs = o->step ? t - (1u << 24) : t;
+    o->channel = (uint16_t)(D(11) << 8 | D(12));
+    o->cues = (uint32_t)D(13) << 24 | (uint32_t)D(14) << 16 | (uint32_t)D(15) << 8 | D(16);
+    o->group = D(17);
+    o->row = (uint16_t)(D(18) << 8 | D(19));
+    msg_text(m, 20 - 4, o->desc, sizeof o->desc);
+    return true;
+}
+
+bool cobra_decode_group_name(const cobra_msg_t *m, char *out, size_t cap)
+{
+    if (cap) out[0] = 0;
+    if (!m || m->type != COBRA_RX_GROUP) return false;
+    msg_text(m, 0, out, cap);
+    return true;
+}
+
+#undef D
+
+void cobra_scripts_clear(cobra_script_index_t *ix)
+{
+    memset(ix, 0, sizeof(*ix));
+}
+
+int cobra_scripts_find(const cobra_script_index_t *ix, uint8_t id)
+{
+    for (int i = 0; i < ix->n && i < COBRA_SCRIPTS_MAX; i++)
+        if (ix->s[i].hdr.id == id) return i;
+    return -1;
+}
+
+int cobra_scripts_add(cobra_script_index_t *ix, const cobra_script_hdr_t *h)
+{
+    if (h->end) return -1;
+    int i = cobra_scripts_find(ix, h->id);
+    if (i < 0) {
+        if (ix->n >= COBRA_SCRIPTS_MAX) {
+            ix->truncated = true;
+            return -1;
+        }
+        i = ix->n++;
+    }
+    memset(&ix->s[i], 0, sizeof(ix->s[i]));
+    ix->s[i].hdr = *h;
+    return i;
+}
+
+bool cobra_scripts_add_event(cobra_script_index_t *ix, cobra_script_events_t *ev, int slot,
+                             const cobra_script_event_t *e)
+{
+    if (slot < 0 || slot >= ix->n) return false;
+    cobra_script_info_t *si = &ix->s[slot];
+    if (si->stored >= COBRA_SCRIPT_EVENTS_MAX) {
+        si->events_truncated = true;
+        return false;
+    }
+    if (ev) ev->e[slot][si->stored] = *e;
+    si->stored++;
+    return true;
 }
 
 /* ---------------------------------------------------------- acknowledgement */

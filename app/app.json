@@ -1,0 +1,47 @@
+{
+  "expo": {
+    "name": "Cobra Bridge",
+    "slug": "cobra-bridge",
+    "version": "0.1.0",
+    "orientation": "default",
+    "icon": "./assets/icon.png",
+    "scheme": "cobrabridge",
+    "userInterfaceStyle": "dark",
+    "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#07090C"
+    },
+    "newArchEnabled": true,
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "io.woofy.cobrabridge",
+      "buildNumber": "1",
+      "infoPlist": {
+        "NSLocalNetworkUsageDescription": "Cobra Bridge talks to your firing-system bridge on the local network (cobra-bridge.local or its own WiFi) to read the remote's status and send the commands you choose.",
+        "NSAppTransportSecurity": {
+          "NSAllowsLocalNetworking": true,
+          "NSExceptionDomains": {
+            "cobra-bridge.local": {
+              "NSExceptionAllowsInsecureHTTPLoads": true,
+              "NSIncludesSubdomains": false
+            }
+          }
+        }
+      }
+    },
+    "android": {
+      "package": "io.woofy.cobrabridge",
+      "versionCode": 1,
+      "usesCleartextTraffic": true,
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#07090C"
+      }
+    },
+    "plugins": [
+      "./plugins/withMinPodDeploymentTarget",
+      "expo-font"
+    ]
+  }
+}

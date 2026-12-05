@@ -452,13 +452,15 @@ static void test_tx_refused(void)
 
     /* Every opcode in no class is refused, whatever the payload length, with any combination of
        the settings and firing flags. */
-    static const uint8_t allowed[] = { 0x31, 0x60, 0x61, 0x63, 0x66, 0x6c, 0x23, 0x27, 0x80, 0x81,
-                                       0x21, 0x22, 0x25, 0x67, 0x71 };
+    static const uint8_t allowed[] = { 0x31, 0x60, 0x61, 0x63, 0x66, 0x6c, 0x48, 0x49, 0x50, 0x6b, 0x6d,
+                                       0x23, 0x27, 0x80, 0x81, 0x28, 0x29, 0x2a, 0x32,
+                                       0x21, 0x22, 0x25, 0x67, 0x71, 0x64, 0x68, 0x69, 0x70, 0x72, 0x73, 0x74,
+                                       0x75, 0x78, 0x24, 0x77 };
     int refused = 0, total = 0;
     for (int op = 0; op < 256; op++) {
         if (memchr(allowed, op, sizeof allowed)) continue;
         for (size_t len = 0; len <= 6; len++) {
-            for (unsigned fl = 0; fl <= (COBRA_TX_AUTH_SETTINGS | COBRA_TX_AUTH_FIRING); fl++) {
+            for (unsigned fl = 0; fl <= (COBRA_TX_AUTH_SETTINGS | COBRA_TX_AUTH_FIRING | COBRA_TX_AUTH_MAINT); fl++) {
                 memset(out, 0xa5, sizeof out);
                 n = 99;
                 total++;
@@ -468,8 +470,8 @@ static void test_tx_refused(void)
             }
         }
     }
-    CHECK(refused == total && total == 241 * 7 * 4);
-    CHECK(strcmp(cobra_tx_name(0x68), "?") == 0);
+    CHECK(refused == total && total == 221 * 7 * 8);
+    CHECK(strcmp(cobra_tx_name(0x65), "?") == 0);
 
     /* Allowed opcodes with the wrong payload length. */
     CHECK(cobra_build_tx(0x61, pl, 1, out, sizeof out, &n) == COBRA_TX_REFUSED_LENGTH && n == 0);
@@ -537,15 +539,13 @@ static void test_settings_policy(void)
         CHECK(cobra_tx_class((const uint8_t[]){ 0x31, 0x60, 0x61, 0x63, 0x66, 0x6c }[i]) == COBRA_CLASS_READ);
     CHECK(cobra_build_tx_auth(0x61, NULL, 0, COBRA_TX_AUTH_SETTINGS, out, sizeof out, &n) == COBRA_TX_OK && n == 2);
 
-    /* Every other arming, script, step, jump, clear, upload and reboot opcode: refused even with
-       both flags. */
-    static const uint8_t DANGER[] = { 0x24, 0x26, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x32, 0x46,
-                                      0x48, 0x49, 0x50, 0x51, 0x62, 0x64, 0x65, 0x68, 0x69, 0x6A, 0x6B,
-                                      0x6D, 0x6E, 0x6F, 0x70, 0x72, 0x73, 0x74, 0x75, 0x77, 0x78, 0x79 };
+    /* The deliberately refused list (README "Control"): refused even with every flag. */
+    static const uint8_t DANGER[] = { 0x26, 0x2B, 0x2C, 0x46, 0x51, 0x62, 0x65, 0x6A, 0x6E, 0x6F, 0x79 };
     uint8_t pl[8] = { 0 };
     for (size_t i = 0; i < sizeof DANGER; i++)
         for (size_t len = 0; len <= 6; len++)
-            CHECK(cobra_build_tx_auth(DANGER[i], pl, len, COBRA_TX_AUTH_SETTINGS | COBRA_TX_AUTH_FIRING, out,
+            CHECK(cobra_build_tx_auth(DANGER[i], pl, len,
+                                      COBRA_TX_AUTH_SETTINGS | COBRA_TX_AUTH_FIRING | COBRA_TX_AUTH_MAINT, out,
                                       sizeof out, &n) == COBRA_TX_REFUSED_OPCODE && n == 0 &&
                   cobra_tx_class(DANGER[i]) == COBRA_CLASS_NONE);
     /* The firing flag does not unlock a settings message. */
@@ -909,6 +909,322 @@ static void test_ack_rule(void)
     CHECK(bad == 0);
 }
 
+/* ------------------------------------- added messages: doc frames, classes, flags */
+
+typedef struct {
+    uint8_t op;
+    const char *p;          /* payload bytes */
+    size_t len;
+    const char *frame;      /* host-to-remote.md example */
+    size_t flen;
+    cobra_tx_class_t cls;
+} doc_t;
+
+static const doc_t ADDED[] = {
+    { 0x78, "\x01\x00\x00\x00\x00", 5, "\x78\x01\x00\x00\x00\x00\x79", 7, COBRA_CLASS_FIRING },
+    { 0x68, "\x00\x00", 2, "\x68\x00\x00\x68", 4, COBRA_CLASS_FIRING },
+    { 0x69, "", 0, "\x69\x69", 2, COBRA_CLASS_FIRING },
+    { 0x70, "", 0, "\x70\x70", 2, COBRA_CLASS_FIRING },
+    { 0x64, "", 0, "\x64\x64", 2, COBRA_CLASS_FIRING },
+    { 0x72, "\x00\x00\x02\x58", 4, "\x72\x00\x00\x02\x58\xcc", 6, COBRA_CLASS_FIRING },
+    { 0x73, "\x00\x03\x00\x00", 4, "\x73\x00\x03\x00\x00\x76", 6, COBRA_CLASS_FIRING },
+    { 0x74, "", 0, "\x74\x74", 2, COBRA_CLASS_FIRING },
+    { 0x75, "", 0, "\x75\x75", 2, COBRA_CLASS_FIRING },
+    { 0x28, "\x01\x00\x01", 3, "\x28\x01\x00\x01\x2a", 5, COBRA_CLASS_SETTINGS },
+    { 0x29, "\x00\x03", 2, "\x29\x00\x03\x2c", 4, COBRA_CLASS_SETTINGS },
+    { 0x2A, "\x00\x01", 2, "\x2a\x00\x01\x2b", 4, COBRA_CLASS_SETTINGS },
+    { 0x32, "\x00\x12\x01", 3, "\x32\x00\x12\x01\x45", 5, COBRA_CLASS_SETTINGS },
+    { 0x24, "", 0, "\x24\x24", 2, COBRA_CLASS_MAINT },
+    { 0x77, "", 0, "\x77\x77", 2, COBRA_CLASS_MAINT },
+    { 0x6B, "\x05", 1, "\x6b\x05\x70", 3, COBRA_CLASS_READ },          /* fw 6.1.9 form */
+    { 0x6D, "\xff", 1, "\x6d\xff\x6c", 3, COBRA_CLASS_READ },
+    { 0x48, "\xff", 1, "\x48\xff\x47", 3, COBRA_CLASS_READ },
+    { 0x49, "\x00\xff\xff", 3, "\x49\x00\xff\xff\x47", 5, COBRA_CLASS_READ },
+    { 0x50, "\x00\x01", 2, "\x50\x00\x01\x51", 4, COBRA_CLASS_READ },
+};
+
+static unsigned class_flag(cobra_tx_class_t c)
+{
+    return c == COBRA_CLASS_SETTINGS ? COBRA_TX_AUTH_SETTINGS : c == COBRA_CLASS_FIRING ? COBRA_TX_AUTH_FIRING
+           : c == COBRA_CLASS_MAINT ? COBRA_TX_AUTH_MAINT : COBRA_TX_AUTH_NONE;
+}
+
+static bool class_on(cobra_tx_class_t c)
+{
+    return c == COBRA_CLASS_SETTINGS ? cobra_settings_enabled() : c == COBRA_CLASS_FIRING ? cobra_firing_enabled()
+           : c == COBRA_CLASS_MAINT ? cobra_maint_enabled() : true;
+}
+
+static void test_added_messages(void)
+{
+    uint8_t out[COBRA_MAX_TX];
+    size_t n;
+    for (size_t i = 0; i < sizeof ADDED / sizeof ADDED[0]; i++) {
+        const doc_t *d = &ADDED[i];
+        const uint8_t *p = (const uint8_t *)d->p;
+        CHECK(cobra_tx_class(d->op) == d->cls);
+        CHECK(strcmp(cobra_tx_name(d->op), "?") != 0);
+        unsigned own = class_flag(d->cls);
+        /* Every flag combination: only its own flag (or none for reads) builds it, and only if compiled in. */
+        for (unsigned fl = 0; fl <= 7; fl++) {
+            memset(out, 0xa5, sizeof out);
+            cobra_tx_result_t r = cobra_build_tx_auth(d->op, p, d->len, fl, out, sizeof out, &n);
+            bool want_ok = class_on(d->cls) && (own == COBRA_TX_AUTH_NONE || (fl & own));
+            if (want_ok) {
+                CHECK(r == COBRA_TX_OK && n == d->flen && memcmp(out, d->frame, n) == 0);
+            } else {
+                CHECK(r == (class_on(d->cls) ? COBRA_TX_REFUSED_UNAUTHORISED : COBRA_TX_REFUSED_DISABLED));
+                CHECK(n == 0 && out[0] == 0xa5);
+            }
+        }
+        /* Wrong length (0x6B also takes 2 bytes: 3 is wrong). */
+        uint8_t pl[8] = { 0 };
+        CHECK(cobra_build_tx_auth(d->op, pl, d->len + (d->op == 0x6B ? 2u : 1u), 7, out, sizeof out, &n) != COBRA_TX_OK &&
+              n == 0);
+    }
+    CHECK(strncmp(cobra_tx_name(0x24), "MAINT ", 6) == 0 && strncmp(cobra_tx_name(0x77), "MAINT ", 6) == 0);
+    CHECK(cobra_tx_class(0x21) == COBRA_CLASS_FIRING && cobra_tx_class(0x22) == COBRA_CLASS_FIRING);
+
+    /* Field values. */
+    const unsigned ALL = COBRA_TX_AUTH_SETTINGS | COBRA_TX_AUTH_FIRING | COBRA_TX_AUTH_MAINT;
+#define OK(op, len, ...) (cobra_build_tx_auth(op, (const uint8_t[]){ __VA_ARGS__ }, len, ALL, out, sizeof out, &n) == COBRA_TX_OK)
+    CHECK(OK(0x6B, 2, 0, 199) && !OK(0x6B, 2, 0, 200) && !OK(0x6B, 2, 1, 0));   /* BE16 form (fw 7.0+, assumed) */
+    CHECK(OK(0x6B, 1, 0) && OK(0x6B, 1, 199) && !OK(0x6B, 1, 200) && !OK(0x6B, 1, 0xFF));
+    CHECK(cobra_build_tx(0x6B, NULL, 0, out, sizeof out, &n) == COBRA_TX_REFUSED_LENGTH);
+    CHECK(!OK(0x6B, 3, 0, 0, 5));
+    if (cobra_firing_enabled()) {
+        CHECK(OK(0x78, 5, 0xFE, 1, 0xFF, 0xFF, 0) && !OK(0x78, 5, 0xFF, 0, 0, 0, 0));
+        CHECK(!OK(0x78, 5, 0, 2, 0, 0, 0) && !OK(0x78, 5, 0, 0, 0, 0, 1));
+        CHECK(OK(0x68, 2, 3, 1) && !OK(0x68, 2, 0xFF, 0) && !OK(0x68, 2, 0, 2));
+        CHECK(OK(0x73, 4, 0xFF, 0xFF, 0, 0xFE) && !OK(0x73, 4, 0, 1, 1, 0) && !OK(0x73, 4, 0, 1, 0, 0xFF));
+        CHECK(OK(0x72, 4, 0xFF, 0xFF, 0xFF, 0xFF));
+    }
+    if (cobra_settings_enabled()) {
+        int dm = 0;
+        for (int v = 0; v < 256; v++) dm += OK(0x29, 2, 0, (uint8_t)v);
+        CHECK(dm == 21 && OK(0x29, 2, 0, 23) && OK(0x29, 2, 0, 29) && !OK(0x29, 2, 0, 19) && !OK(0x29, 2, 0xFF, 0));
+        CHECK(OK(0x2A, 2, 0, 2) && !OK(0x2A, 2, 0, 3) && !OK(0x2A, 2, 0xFF, 0));
+        CHECK(OK(0x28, 3, 9, 0, 1) && !OK(0x28, 3, 1, 0xFF, 0) && !OK(0x28, 3, 1, 0, 2));
+        CHECK(OK(0x32, 3, 0xFF, 0xFD, 1) && !OK(0x32, 3, 0xFF, 0xFE, 0) && !OK(0x32, 3, 0, 2, 2));
+    }
+#undef OK
+}
+
+static void test_firmware_gate(void)
+{
+    cobra_devinfo_t d = { .device_type = 1, .fw_major = 6, .fw_minor = 1, .fw_rev = 9, .fw_sub = 'r' };
+    char why[96] = "";
+    CHECK(!cobra_tx_fw_check(0x80, &d, why, sizeof why));
+    CHECK(strstr(why, "needs remote firmware 7.2 or later") && strstr(why, "6.1.9"));
+    CHECK(!cobra_tx_fw_check(0x81, &d, NULL, 0));
+    CHECK(cobra_tx_fw_check(0x23, &d, why, sizeof why) && cobra_tx_fw_check(0x67, &d, NULL, 0));
+    d.fw_major = 7, d.fw_minor = 1, d.fw_rev = 99;
+    CHECK(!cobra_tx_fw_check(0x80, &d, NULL, 0));
+    d.fw_minor = 2, d.fw_rev = 0;
+    CHECK(cobra_tx_fw_check(0x80, &d, NULL, 0) && cobra_tx_fw_check(0x81, &d, NULL, 0));
+    d.fw_major = 8, d.fw_minor = 0;
+    CHECK(cobra_tx_fw_check(0x81, &d, NULL, 0));
+    CHECK(!cobra_tx_fw_check(0x81, NULL, why, sizeof why) && strstr(why, "not known"));
+    uint8_t ma, mi, re;
+    CHECK(cobra_tx_min_fw(0x80, &ma, &mi, &re) && ma == 7 && mi == 2 && re == 0);
+    CHECK(!cobra_tx_min_fw(0x6B, &ma, &mi, &re));
+
+    /* 0x6B payload by remote firmware: 1 byte below 7.0 and while unknown, BE16 from 7.0. */
+    uint8_t p[2];
+    d.fw_major = 6, d.fw_minor = 1, d.fw_rev = 9;
+    CHECK(cobra_fired_request(5, NULL, p) == 1 && p[0] == 5);
+    CHECK(cobra_fired_request(199, &d, p) == 1 && p[0] == 199);
+    d.fw_minor = 99, d.fw_rev = 99;
+    CHECK(cobra_fired_request(2, &d, p) == 1 && p[0] == 2);
+    d.fw_major = 7, d.fw_minor = 0, d.fw_rev = 0;
+    CHECK(cobra_fired_request(2, &d, p) == 2 && p[0] == 0 && p[1] == 2);
+    d.fw_major = 6;
+    CHECK(cobra_fired_request(300, &d, p) == 1 && p[0] == 0xFF);   /* out of range: refused by the policy */
+    uint8_t out[COBRA_MAX_TX];
+    size_t n;
+    CHECK(cobra_build_tx(0x6B, p, 1, out, sizeof out, &n) == COBRA_TX_REFUSED_VALUE);
+}
+
+/* A message from frames through the assembler (frames need not carry valid checksums here). */
+static const cobra_msg_t *msg_of(cobra_assembler_t *a, const uint8_t *f, size_t n)
+{
+    cobra_asm_init(a, COBRA_ASM_TIMEOUT_MS);
+    return cobra_asm_push(a, f, n, 1) == COBRA_ASM_COMPLETE ? &a->msg : NULL;
+}
+
+/* 0x46 script progress, frames from the fw 6.1.9 remote playing "BridgeTest" (5 events, 5.00 s). */
+static void test_progress_decode(void)
+{
+    static const uint8_t P1[] = { 0x46, 0x13, 0x01, 0x01, 0x00, 0x00, 0x01, 0xe3, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+                                  0x00, 0x00, 0x05, 0x57, 0x9e };
+    static const uint8_t P2[] = { 0x46, 0x13, 0x01, 0x01, 0x00, 0x00, 0x01, 0xed, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+                                  0x00, 0x00, 0x05, 0x57, 0xa8 };
+    static const uint8_t P3[] = { 0x46, 0x13, 0x01, 0x01, 0x00, 0x00, 0x01, 0xf7, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+                                  0x00, 0x00, 0x05, 0x57, 0xb2 };
+    static const uint8_t P4[] = { 0x46, 0x13, 0x01, 0x01, 0x00, 0x00, 0x01, 0xf7, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
+                                  0x00, 0xff, 0xff, 0x9d, 0xf3 };
+    static const uint8_t P5[] = { 0x46, 0x13, 0x01, 0x01, 0x00, 0x00, 0x02, 0x5b, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00,
+                                  0x00, 0xff, 0xff, 0x5f, 0x13 };
+    static const struct { const uint8_t *f; uint32_t cs; uint16_t next; } W[] = {
+        { P1, 483, 3 }, { P2, 493, 3 }, { P3, 503, 3 }, { P4, 503, 5 }, { P5, 603, COBRA_PROGRESS_NONE },
+    };
+    for (size_t i = 0; i < sizeof W / sizeof W[0]; i++) {
+        cobra_progress_t p;
+        CHECK(cobra_checksum(W[i].f, 18) == W[i].f[18]);
+        CHECK(cobra_decode_progress(W[i].f, 19, &p) && p.elapsed_cs == W[i].cs && p.next_event == W[i].next);
+    }
+    /* The reader accepts them back to back (they arrive ~100 ms apart). */
+    uint8_t stream[5 * 19];
+    for (size_t i = 0; i < 5; i++) memcpy(stream + 19 * i, W[i].f, 19);
+    cobra_reader_t r;
+    cobra_reader_init(&r);
+    ngot = 0;
+    feed(&r, stream, sizeof stream);
+    CHECK(ngot == 5 && r.junk == 0 && got_is(0, P1, sizeof P1) && got_is(4, P5, sizeof P5));
+    cobra_progress_t p;
+    CHECK(!cobra_decode_progress(P1, 11, &p));          /* too short (and the length byte disagrees) */
+    CHECK(!cobra_decode_progress(NOTICE_SET, sizeof NOTICE_SET, &p));
+    CHECK(!strcmp(cobra_rx_name(0x46), "script progress"));
+    /* Never sent: 0x46 is not in the policy table. */
+    uint8_t out[COBRA_MAX_TX];
+    size_t n;
+    CHECK(cobra_build_tx_auth(0x46, NULL, 0, 7, out, sizeof out, &n) == COBRA_TX_REFUSED_OPCODE);
+}
+
+static void test_fired_decode(void)
+{
+    static cobra_assembler_t a;
+    cobra_fired_t f;
+    /* 2-byte channel (13-byte frame): channel 2, fired cues 1 and 18, last cue 1. */
+    static const uint8_t W2[] = { 0x42, 0x0d, 0x01, 0x01, 0x00, 0x02, 0x01, 0x00, 0x20, 0x01, 0x00, 0x00, 0x00 };
+    CHECK(cobra_decode_fired(msg_of(&a, W2, sizeof W2), &f));
+    CHECK(f.width == 2 && f.channel == 2 && !f.end && f.fired == (1u | 1u << 17) && f.last == 1u);
+    /* 1-byte channel (12-byte frame): channel 7, cues 6, 7, 12 and 13. */
+    static const uint8_t W1[] = { 0x42, 0x0c, 0x01, 0x01, 0x07, 0x20, 0x21, 0x01, 0x00, 0x00, 0x00, 0x00 };
+    CHECK(cobra_decode_fired(msg_of(&a, W1, sizeof W1), &f));
+    CHECK(f.width == 1 && f.channel == 7 && !f.end && f.fired == (1u << 5 | 1u << 6 | 1u << 11 | 1u << 12) && !f.last);
+    /* Only 6 bits of each byte count. */
+    static const uint8_t HI[] = { 0x42, 0x0d, 0x01, 0x01, 0x00, 0x03, 0xc0, 0xc0, 0xc0, 0xff, 0x00, 0x00, 0x00 };
+    CHECK(cobra_decode_fired(msg_of(&a, HI, sizeof HI), &f) && f.fired == 0 && f.last == 0x3f);
+    /* End markers, both widths. */
+    static const uint8_t E2[] = { 0x42, 0x0d, 0x01, 0x01, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0 };
+    static const uint8_t E1[] = { 0x42, 0x0c, 0x01, 0x01, 0xff, 0, 0, 0, 0, 0, 0, 0 };
+    CHECK(cobra_decode_fired(msg_of(&a, E2, sizeof E2), &f) && f.end);
+    CHECK(cobra_decode_fired(msg_of(&a, E1, sizeof E1), &f) && f.end && f.width == 1);
+    /* 14-byte form, as the fw 6.1.9 remote answers `6b 00 02` and the 0x6D walk: 1-byte channel. */
+    static const uint8_t B0[] = { 0x42, 0x0e, 0x01, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x52 };
+    static const uint8_t BE[] = { 0x42, 0x0e, 0x01, 0x01, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0x51 };
+    CHECK(cobra_checksum(B0, 13) == 0x52 && cobra_checksum(BE, 13) == 0x51);
+    CHECK(cobra_decode_fired(msg_of(&a, B0, sizeof B0), &f));
+    CHECK(f.width == 1 && f.channel == 0 && !f.end && !f.fired && !f.last);
+    CHECK(cobra_decode_fired(msg_of(&a, BE, sizeof BE), &f) && f.end && f.width == 1);   /* not "channel 65280" */
+    /* Masks at the documented offsets shifted for the 1-byte channel (unconfirmed): channel 5, cues 1 and 18
+       fired, cue 18 last; raw[11-12] ignored. */
+    static const uint8_t B5[] = { 0x42, 0x0e, 0x01, 0x01, 0x05, 0x01, 0x00, 0x20, 0x00, 0x00, 0x20, 0x7f, 0x7f, 0 };
+    CHECK(cobra_decode_fired(msg_of(&a, B5, sizeof B5), &f));
+    CHECK(f.width == 1 && f.channel == 5 && !f.end && f.fired == (1u | 1u << 17) && f.last == 1u << 17);
+    /* 2-byte layout: 0xFF in the first channel byte is an end marker too. */
+    static const uint8_t E3[] = { 0x42, 0x0d, 0x01, 0x01, 0xff, 0x00, 0, 0, 0, 0, 0, 0, 0 };
+    CHECK(cobra_decode_fired(msg_of(&a, E3, sizeof E3), &f) && f.end);
+    /* The end marker is never stored. */
+    static cobra_fired_table_t ft;
+    cobra_fired_clear(&ft);
+    CHECK(cobra_decode_fired(msg_of(&a, BE, sizeof BE), &f) && !cobra_fired_merge(&ft, &f, 1) && ft.n == 0);
+    /* Too short, wrong type. */
+    static const uint8_t SHORT[] = { 0x42, 0x0b, 0x01, 0x01, 0x02, 0, 0, 0, 0, 0, 0 };
+    CHECK(!cobra_decode_fired(msg_of(&a, SHORT, sizeof SHORT), &f));
+    CHECK(!cobra_decode_fired(msg_of(&a, NOTICE_SET, sizeof NOTICE_SET), &f));
+
+    /* The table: sorted by channel, updated in place, end markers ignored, full = refused. */
+    static cobra_fired_table_t t;
+    cobra_fired_clear(&t);
+    cobra_fired_t x = { .channel = 9, .fired = 1, .width = 2 };
+    CHECK(cobra_fired_merge(&t, &x, 10));
+    x.channel = 2;
+    CHECK(cobra_fired_merge(&t, &x, 20));
+    x.fired = 3;
+    CHECK(cobra_fired_merge(&t, &x, 30));
+    CHECK(t.n == 2 && t.e[0].channel == 2 && t.e[0].fired == 3 && t.e[0].heard_ms == 30 && t.e[1].channel == 9);
+    x.end = true;
+    CHECK(!cobra_fired_merge(&t, &x, 40) && t.n == 2);
+    x.end = false;
+    for (uint16_t c = 100; c < 100 + COBRA_FIRED_MAX; c++) {
+        x.channel = c;
+        cobra_fired_merge(&t, &x, 50);
+    }
+    CHECK(t.n == COBRA_FIRED_MAX && t.refused == 2);
+}
+
+static void test_scripts(void)
+{
+    static cobra_assembler_t a;
+    cobra_asm_init(&a, COBRA_ASM_TIMEOUT_MS);
+    /* The real two-fragment header from verified.md. */
+    CHECK(cobra_asm_push(&a, S44_FRAG1, sizeof S44_FRAG1, 1) == COBRA_ASM_PARTIAL);
+    CHECK(cobra_asm_push(&a, S44_FRAG2_A, sizeof S44_FRAG2_A, 2) == COBRA_ASM_COMPLETE);
+    cobra_script_hdr_t h;
+    CHECK(cobra_decode_script(&a.msg, &h));
+    CHECK(!h.end && h.id == 0 && h.events == 5 && h.length_cs == 500 && !h.step && h.groups == 0);
+    CHECK(h.trig_channel == 0 && h.button2 == -1 && strcmp(h.name, "BridgeTest") == 0);
+    static const uint8_t END44[] = { 0x44, 0x06, 0x01, 0x01, 0xff, 0x00 };
+    CHECK(cobra_decode_script(msg_of(&a, END44, sizeof END44), &h) && h.end);
+
+    /* The real first event: 1.00 s, channel 0, cue 1, row 2, "test A1". */
+    static const uint8_t EV0[] = { 0x65, 0x1e, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00,
+                                   0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x02, 0x74, 0x65, 0x73, 0x74, 0x20, 0x41,
+                                   0x31, 0x00, 0x00, 0x3e };
+    CHECK(cobra_checksum(EV0, sizeof EV0 - 1) == EV0[sizeof EV0 - 1]);
+    cobra_script_event_t e;
+    CHECK(cobra_decode_event(msg_of(&a, EV0, sizeof EV0), &e));
+    CHECK(e.script == 0 && e.index == 0 && e.time_cs == 100 && !e.step && e.channel == 0 && e.cues == 1);
+    CHECK(e.group == 0 && e.row == 2 && strcmp(e.desc, "test A1") == 0);
+    /* Cue 18 is 00 02 00 00 (verified.md, event 5). */
+    uint8_t ev18[sizeof EV0];
+    memcpy(ev18, EV0, sizeof EV0);
+    ev18[13] = 0x00, ev18[14] = 0x02, ev18[15] = 0x00, ev18[16] = 0x00;
+    CHECK(cobra_decode_event(msg_of(&a, ev18, sizeof ev18), &e) && e.cues == 1u << 17);
+    /* End of list: index above 60000. */
+    static const uint8_t EVEND[] = { 0x65, 0x08, 0x01, 0x01, 0x00, 0xff, 0xff, 0x00 };
+    CHECK(cobra_decode_event(msg_of(&a, EVEND, sizeof EVEND), &e) && e.index > COBRA_EVENT_END_ABOVE);
+
+    /* Store: 8 scripts kept, the 9th flags truncated; 200 events kept per script, then truncated. */
+    static cobra_script_index_t ix;
+    static cobra_script_events_t ev;
+    cobra_scripts_clear(&ix);
+    cobra_script_hdr_t sh = { 0 };
+    for (int i = 0; i < COBRA_SCRIPTS_MAX; i++) {
+        sh.id = (uint8_t)(i * 2);
+        CHECK(cobra_scripts_add(&ix, &sh) == i);
+    }
+    CHECK(!ix.truncated && ix.n == COBRA_SCRIPTS_MAX);
+    sh.id = 99;
+    CHECK(cobra_scripts_add(&ix, &sh) == -1 && ix.truncated && ix.n == COBRA_SCRIPTS_MAX);
+    CHECK(cobra_scripts_find(&ix, 14) == 7 && cobra_scripts_find(&ix, 99) == -1);
+    sh.end = true;
+    CHECK(cobra_scripts_add(&ix, &sh) == -1);
+    int kept = 0;
+    for (int k = 0; k < COBRA_SCRIPT_EVENTS_MAX + 5; k++) {
+        e.index = (uint16_t)k;
+        kept += cobra_scripts_add_event(&ix, &ev, 3, &e);
+    }
+    CHECK(kept == COBRA_SCRIPT_EVENTS_MAX && ix.s[3].stored == COBRA_SCRIPT_EVENTS_MAX && ix.s[3].events_truncated);
+    CHECK(ev.e[3][199].index == 199 && !ix.s[2].events_truncated);
+    CHECK(cobra_scripts_add_event(&ix, NULL, 2, &e) && ix.s[2].stored == 1);   /* header-only store */
+    CHECK(!cobra_scripts_add_event(&ix, &ev, 8, &e) && !cobra_scripts_add_event(&ix, &ev, -1, &e));
+
+    /* Group name. */
+    static const uint8_t G[] = { 0x50, 0x0b, 0x01, 0x01, 'F', 'r', 'o', 'n', 't', 0x00, 0x00 };
+    char name[COBRA_GROUP_NAME_MAX];
+    CHECK(cobra_decode_group_name(msg_of(&a, G, sizeof G), name, sizeof name) && strcmp(name, "Front") == 0);
+
+    /* Script state from 0x41: the verified status (mode 1, TEST) has none; mode bit 0x20 = running. */
+    cobra_status_t st;
+    cobra_script_state_t ss;
+    CHECK(cobra_decode_status(STATUS, sizeof STATUS, &st) && !cobra_status_script(&st, &ss));
+    st.mode = 0x31;
+    CHECK(cobra_status_script(&st, &ss) && ss.running && ss.started && !ss.awaiting_deadman && ss.have_event_index);
+}
+
 int main(void)
 {
     DEVINFO[sizeof DEVINFO - 1] = cobra_checksum(DEVINFO, sizeof DEVINFO - 1);
@@ -931,10 +1247,16 @@ int main(void)
     test_walk_repeat_and_cap();
     test_table_ageing();
     test_ack_rule();
+    test_added_messages();
+    test_firmware_gate();
+    test_fired_decode();
+    test_progress_decode();
+    test_scripts();
 
-    printf("%d checks, %d failed (settings %s, firing %s)\n", passes + fails, fails,
+    printf("%d checks, %d failed (settings %s, firing %s, maint %s)\n", passes + fails, fails,
            cobra_settings_enabled() ? "compiled in" : "compiled out",
-           cobra_firing_enabled() ? "compiled in" : "compiled out");
+           cobra_firing_enabled() ? "compiled in" : "compiled out",
+           cobra_maint_enabled() ? "compiled in" : "compiled out");
     printf("%s\n", fails ? "FAILED" : "ALL PASSED");
     return fails ? 1 : 0;
 }

@@ -27,7 +27,22 @@
  * (control_*() below) takes one request at a time from control_slot.c and is
  * the only caller that passes COBRA_TX_AUTH_SETTINGS or COBRA_TX_AUTH_FIRING
  * (each command its own flag, ctl_cmd_auth()). Firing messages are sent as
- * requested: no armed check here (what the remote does is under test).
+ * requested: no armed check here (what the remote does is under test). The
+ * remote cannot be armed over USB, so a person at the remote always arms.
+ *
+ * Fired cues: 0x6D walks (from 0xFF, feeding back each returned channel) run
+ * on a 0x30 with the fired byte set, 1 s after a fire / step / play /
+ * alternate command, and on {"cmd":"fired_walk"}; 0x42 replies are merged
+ * into the fired table. Scripts: read once after the first module walk and on
+ * {"cmd":"scripts"} (0x48 index, 0x49 events, 0x50 group names, as
+ * tools/probe.py walk_scripts), never while a control request is in flight.
+ * 0x6B is sent with a 1-byte channel below remote firmware 7.0 (verified on
+ * 6.1.9), BE16 from 7.0 (assumed; cobra_fired_request()).
+ *
+ * Script progress: while a script plays the remote sends 0x46 about every
+ * 100 ms by itself. Each one updates bridge_state.show and is counted, but
+ * at most one a second goes into the 50-frame log (it would flush everything
+ * else out); the start and end of a run go to the event log.
  */
 #include "usb_bridge.h"
 
@@ -64,6 +79,16 @@ static const char *TAG = "usb";
 #define NOTICE_STATUS_MS   2000  /* at most one heartbeat-triggered status request this often */
 #define AGE_EVERY_MS       1000  /* how often the module table is aged */
 #define POST_WALK_MS       600   /* after a firing-class control send: module walk this long after it */
+#define POST_FIRED_MS      1000  /* after a fire / step / play / alternate send: fired-cue walk this long after it */
+#define FIRED_REPLY_MS     1500  /* no 0x42 this long after a 0x6D: the fired walk ends ("no reply") */
+#define FIRED_WALK_MAX     20    /* 0x42 replies per fired walk */
+#define FIRED_NOTICE_MS    3000  /* at most one heartbeat-triggered fired walk this often */
+#define SCRIPT_REPLY_MS    2000  /* script read: no reply this long, ask again ... */
+#define SCRIPT_TRIES       2     /* ... this many times in all, then stop */
+#define SCRIPT_INDEX_MAX   32    /* 0x44 replies per index walk (loop guard; COBRA_SCRIPTS_MAX are kept) */
+#define CLEAR_REREAD_MS    10000 /* after clear_scripts: read the scripts again this long after */
+#define REBOOT_GRACE_MS    30000 /* after 0x24: a silent or failed link is the reboot, not a fault */
+#define PROGRESS_LOG_MS    1000  /* at most one 0x46 into the frame log this often */
 
 /* After a firing-class control send: status requests (0x66) this long after it. */
 static const uint32_t POST_STATUS_MS[] = { 300, 1500 };
@@ -325,9 +350,12 @@ typedef struct {
     uint8_t op, len, payload[3];
 } tx_item_t;
 
+typedef enum { SC_IDLE, SC_INDEX, SC_EVENTS, SC_GROUPS } script_phase_t;
+
 typedef struct {
     cdc_acm_dev_hdl_t dev;
     cobra_reader_t reader;
+    cobra_assembler_t asm_;      /* joins multi-fragment 0x42 / 0x44 / 0x50 / 0x65 replies */
     uint32_t opened_ms, last_tx_ms, last_byte_ms, last_frame_ms;
     esp_err_t tx_err;            /* a USB write failed: the session is broken (ends at once) */
 
@@ -354,6 +382,12 @@ typedef struct {
 
     uint8_t last_fired;          /* 0x30 fired byte last seen (changes go to the event log) */
 
+    /* Script progress (0x46). */
+    bool prog_running;           /* a run is in progress (a 0x46 within SHOW_RUNNING_MS) */
+    uint32_t prog_ms;            /* last 0x46 */
+    uint32_t prog_logged_ms;     /* last 0x46 put in the frame log, 0 = none yet */
+    uint32_t play_ms;            /* last play (0x78 / 0x68) sent */
+
     /* Bench control: one request at a time, taken from control_slot. */
     bool ctl_active;
     ctl_request_t ctl_req;
@@ -366,7 +400,30 @@ typedef struct {
     uint32_t post_t0_ms;
     uint8_t post_status_done;    /* POST_STATUS_MS entries done; POST_STATUS_N = none pending */
     bool post_walk;              /* a module walk is still to start */
+    bool post_fired;             /* a fired-cue walk is still to start (POST_FIRED_MS) */
+
+    /* Fired-cue walk (0x6D from 0xFF, feeding back each channel). */
+    bool fw_running;
+    uint8_t fw_replies;
+    uint16_t fw_last_channel;
+    uint32_t fw_sent_ms, fw_started_ms;
+
+    /* Script read: index (0x48), then per script events (0x49) and group names (0x50). */
+    script_phase_t sc_phase;
+    bool sc_want;                /* a read is to start at sc_due_ms */
+    uint32_t sc_due_ms;
+    bool sc_need_send;           /* sc_op/sc_p are to be sent (held while a control request runs) */
+    uint8_t sc_op, sc_p[3], sc_len;
+    uint32_t sc_sent_ms;
+    uint8_t sc_tries;
+    uint8_t sc_slot;             /* script being read (store slot) */
+    uint8_t sc_index_replies;
+    uint16_t sc_got;             /* events read for this script */
+    uint16_t sc_last_index;
+    uint8_t sc_group;            /* group asked (1-based) */
 } session_t;
+
+static uint32_t s_reboot_ms;     /* last 0x24 sent, 0 = never (survives the session) */
 
 static void hex(char *out, size_t cap, const uint8_t *b, size_t n)
 {
@@ -504,8 +561,15 @@ static void start_walk(session_t *s, const char *why)
     request_module(s, s->walk.next_id);   /* 0xFFFF asks for the first record */
 }
 
+static void script_read_schedule(session_t *s, uint32_t delay_ms)
+{
+    s->sc_want = true;
+    s->sc_due_ms = bridge_now_ms() + delay_ms;
+}
+
 static void end_walk(session_t *s)
 {
+    if (!s->first_walk_done) script_read_schedule(s, 0);   /* connect: scripts after the first module walk */
     s->first_walk_done = true;
     bridge_state_t *st = bridge_state_lock();
     st->walk_running = false;
@@ -539,6 +603,284 @@ static void request_status(session_t *s)
     enqueue(s, COBRA_TX_STATUS, NULL, 0);
 }
 
+/* ------------------------------------------------------ fired-cue walk */
+
+static void fired_walk_end(session_t *s, const char *why)
+{
+    s->fw_running = false;
+    bridge_state_t *st = bridge_state_lock();
+    st->fired_walk_running = false;
+    st->fired_walk_t_ms = bridge_now_ms();
+    st->fired_walk_replies = s->fw_replies;
+    snprintf(st->fired_walk_end, sizeof(st->fired_walk_end), "%s", why);
+    uint8_t n = st->fired.n;
+    bridge_state_unlock();
+    ESP_LOGI(TAG, "fired walk ended (%s): %u repl%s, %u channel(s) in the table", why, s->fw_replies,
+             s->fw_replies == 1 ? "y" : "ies", n);
+}
+
+/* already_sent: the control path sent the first 0x6D FF itself. */
+static void fired_walk_start(session_t *s, const char *why, bool already_sent)
+{
+    if (s->fw_running) return;
+    s->fw_running = true;
+    s->fw_replies = 0;
+    s->fw_last_channel = 0xFFFF;
+    s->fw_sent_ms = s->fw_started_ms = bridge_now_ms();
+    bridge_state_lock()->fired_walk_running = true;
+    bridge_state_unlock();
+    ESP_LOGI(TAG, "fired walk (%s)", why);
+    if (!already_sent) {
+        uint8_t first = 0xFF;
+        enqueue(s, COBRA_TX_FIRED_NEXT, &first, 1);
+    }
+}
+
+static void on_fired(session_t *s, const cobra_msg_t *m)
+{
+    cobra_fired_t f;
+    if (!cobra_decode_fired(m, &f)) {
+        bridge_log_event("0x42 not decoded (%u data bytes)", (unsigned)m->len);
+        if (s->fw_running) fired_walk_end(s, "bad reply");
+        return;
+    }
+    if (!f.end) {
+        bridge_state_t *st = bridge_state_lock();
+        cobra_fired_merge(&st->fired, &f, bridge_now_ms());
+        bridge_state_unlock();
+        /* Something fired: the raw reply goes to the event log too, to confirm the mask offsets (cobra_proto.h). */
+        if (f.fired || f.last) {
+            char raw[3 * 16 + 1];
+            hex(raw, sizeof(raw), m->data, m->len < 16 ? m->len : 16);
+            bridge_log_event("0x42 channel %u fired 0x%05" PRIX32 " last 0x%05" PRIX32 ", data %s", f.channel,
+                             f.fired, f.last, raw);
+        }
+    }
+    if (!s->fw_running) return;
+    s->fw_replies++;
+    if (f.end) fired_walk_end(s, "end marker");
+    else if (f.channel == s->fw_last_channel) fired_walk_end(s, "repeat");
+    else if (s->fw_replies >= FIRED_WALK_MAX) fired_walk_end(s, "20 replies");
+    else {
+        s->fw_last_channel = f.channel;
+        uint8_t ch = (uint8_t)f.channel;   /* 0x6D takes one byte: channels are 0-199 */
+        s->fw_sent_ms = bridge_now_ms();
+        enqueue(s, COBRA_TX_FIRED_NEXT, &ch, 1);
+    }
+}
+
+/* --------------------------------------------------------- script read */
+
+static void script_ask(session_t *s, uint8_t op, const uint8_t *p, uint8_t len)
+{
+    s->sc_op = op;
+    memcpy(s->sc_p, p, len);
+    s->sc_len = len;
+    s->sc_tries = 0;
+    s->sc_need_send = true;
+}
+
+static void script_read_end(session_t *s, const char *why)
+{
+    s->sc_phase = SC_IDLE;
+    s->sc_need_send = false;
+    bridge_state_t *st = bridge_state_lock();
+    st->scripts_running = false;
+    st->scripts_t_ms = bridge_now_ms();
+    snprintf(st->scripts_end, sizeof(st->scripts_end), "%s", why);
+    uint8_t n = st->scripts.n;
+    bool trunc = st->scripts.truncated;
+    bridge_state_unlock();
+    ESP_LOGI(TAG, "script read ended (%s): %u script(s)%s", why, n, trunc ? ", more not kept" : "");
+}
+
+/* already_sent: the control path sent the first 0x48 FF itself. */
+static void script_read_start(session_t *s, const char *why, bool already_sent)
+{
+    s->sc_want = false;
+    s->sc_phase = SC_INDEX;
+    s->sc_index_replies = 0;
+    s->sc_slot = 0;
+    bridge_state_t *st = bridge_state_lock();
+    cobra_scripts_clear(&st->scripts);
+    st->scripts_running = true;
+    st->scripts_end[0] = 0;
+    bridge_state_unlock();
+    ESP_LOGI(TAG, "script read (%s)", why);
+    uint8_t first = 0xFF;
+    script_ask(s, COBRA_TX_SCRIPT_NEXT, &first, 1);
+    if (already_sent) {
+        s->sc_need_send = false;
+        s->sc_tries = 1;
+        s->sc_sent_ms = bridge_now_ms();
+    }
+}
+
+/* Events, then group names, of store slot s->sc_slot; past the last slot: done. */
+static void script_next_slot(session_t *s)
+{
+    bridge_state_t *st = bridge_state_lock();
+    uint8_t n = st->scripts.n;
+    uint8_t id = s->sc_slot < n ? st->scripts.s[s->sc_slot].hdr.id : 0;
+    bridge_state_unlock();
+    if (s->sc_slot >= n) {
+        script_read_end(s, "done");
+        return;
+    }
+    s->sc_phase = SC_EVENTS;
+    s->sc_got = 0;
+    uint8_t p[3] = { id, 0xFF, 0xFF };   /* 0xFFFF = first event */
+    script_ask(s, COBRA_TX_EVENT_NEXT, p, 3);
+}
+
+static void script_groups_or_next(session_t *s)
+{
+    bridge_state_t *st = bridge_state_lock();
+    cobra_script_info_t *si = &st->scripts.s[s->sc_slot];
+    si->events_done = true;
+    uint8_t id = si->hdr.id, groups = si->hdr.groups;
+    bridge_state_unlock();
+    if (groups && s->sc_phase == SC_EVENTS) {
+        s->sc_phase = SC_GROUPS;
+        s->sc_group = 1;
+        uint8_t p[2] = { id, 1 };
+        script_ask(s, COBRA_TX_GROUP_NAME, p, 2);
+        return;
+    }
+    s->sc_slot++;
+    script_next_slot(s);
+}
+
+static void on_script_msg(session_t *s, const cobra_msg_t *m)
+{
+    switch (s->sc_phase) {
+    case SC_IDLE:
+        return;
+    case SC_INDEX: {
+        if (m->type != COBRA_RX_SCRIPT) return;
+        s->sc_need_send = false;
+        cobra_script_hdr_t h;
+        if (!cobra_decode_script(m, &h)) {
+            bridge_log_event("0x44 not decoded (%u data bytes, %u fragment(s))", (unsigned)m->len, m->frags);
+            s->sc_slot = 0;
+            script_next_slot(s);
+            return;
+        }
+        if (h.end || ++s->sc_index_replies > SCRIPT_INDEX_MAX) {
+            s->sc_slot = 0;
+            script_next_slot(s);
+            return;
+        }
+        bridge_state_t *st = bridge_state_lock();
+        bool repeat = cobra_scripts_find(&st->scripts, h.id) >= 0;
+        int slot = repeat ? -1 : cobra_scripts_add(&st->scripts, &h);
+        bridge_state_unlock();
+        if (repeat || slot < 0) {   /* id repeated, or the store is full (truncated set) */
+            s->sc_slot = 0;
+            script_next_slot(s);
+            return;
+        }
+        script_ask(s, COBRA_TX_SCRIPT_NEXT, &h.id, 1);
+        return;
+    }
+    case SC_EVENTS: {
+        if (m->type != COBRA_RX_EVENT) return;
+        s->sc_need_send = false;
+        cobra_script_event_t e;
+        bridge_state_t *st = bridge_state_lock();
+        cobra_script_info_t *si = &st->scripts.s[s->sc_slot];
+        uint8_t id = si->hdr.id;
+        uint16_t count = si->hdr.events;
+        bridge_state_unlock();
+        if (!cobra_decode_event(m, &e) || e.index > COBRA_EVENT_END_ABOVE || e.script != id ||
+            (s->sc_got && e.index == s->sc_last_index)) {
+            script_groups_or_next(s);
+            return;
+        }
+        s->sc_got++;
+        s->sc_last_index = e.index;
+        cobra_script_events_t *ev = script_store_lock();
+        st = bridge_state_lock();
+        bool kept = cobra_scripts_add_event(&st->scripts, ev, s->sc_slot, &e);
+        if (kept && st->scripts.s[s->sc_slot].stored >= COBRA_SCRIPT_EVENTS_MAX && s->sc_got < count) {
+            st->scripts.s[s->sc_slot].events_truncated = true;   /* more in the header than kept */
+            kept = false;
+        }
+        bridge_state_unlock();
+        script_store_unlock();
+        if (!kept || s->sc_got >= count) {
+            script_groups_or_next(s);
+            return;
+        }
+        uint8_t p[3] = { id, (uint8_t)(e.index >> 8), (uint8_t)e.index };
+        script_ask(s, COBRA_TX_EVENT_NEXT, p, 3);
+        return;
+    }
+    case SC_GROUPS: {
+        if (m->type != COBRA_RX_GROUP) return;
+        s->sc_need_send = false;
+        char name[COBRA_GROUP_NAME_MAX];
+        bool ok = cobra_decode_group_name(m, name, sizeof(name));
+        bridge_state_t *st = bridge_state_lock();
+        cobra_script_info_t *si = &st->scripts.s[s->sc_slot];
+        if (ok && si->n_groups < COBRA_SCRIPT_GROUPS) memcpy(si->group[si->n_groups++], name, sizeof(name));
+        uint8_t id = si->hdr.id;
+        unsigned want = si->hdr.groups < COBRA_SCRIPT_GROUPS ? si->hdr.groups : COBRA_SCRIPT_GROUPS;
+        bridge_state_unlock();
+        if (ok && s->sc_group < want) {
+            s->sc_group++;
+            uint8_t p[2] = { id, s->sc_group };
+            script_ask(s, COBRA_TX_GROUP_NAME, p, 2);
+            return;
+        }
+        s->sc_slot++;
+        script_next_slot(s);
+        return;
+    }
+    }
+}
+
+/* A complete 0x42 / 0x44 / 0x50 / 0x65 message from the assembler. */
+static void on_message(session_t *s, const cobra_msg_t *m)
+{
+    if (m->type == COBRA_RX_FIRED) on_fired(s, m);
+    else on_script_msg(s, m);
+}
+
+/* Script read: send the pending request (not while a control request runs), retry, give up. */
+static void script_timers(session_t *s, uint32_t now)
+{
+    if (s->sc_want && s->sc_phase == SC_IDLE && (int32_t)(now - s->sc_due_ms) >= 0 && !s->ctl_active)
+        script_read_start(s, "scheduled", false);
+    if (s->sc_phase == SC_IDLE) return;
+    if (!s->sc_need_send && now - s->sc_sent_ms >= SCRIPT_REPLY_MS) {
+        if (s->sc_tries >= SCRIPT_TRIES) {
+            /* No reply: this part ends, the read goes on with the next part. */
+            if (s->sc_phase == SC_INDEX) {
+                s->sc_slot = 0;
+                bridge_log_event("script index: no reply to 0x48 after %d tries", SCRIPT_TRIES);
+                script_next_slot(s);
+            } else if (s->sc_phase == SC_EVENTS) {
+                bridge_log_event("script events: no reply to 0x49 after %d tries", SCRIPT_TRIES);
+                script_groups_or_next(s);
+            } else {
+                s->sc_slot++;
+                script_next_slot(s);
+            }
+            if (s->sc_phase == SC_IDLE) return;
+        } else {
+            s->sc_need_send = true;   /* ask again */
+        }
+    }
+    if (s->sc_need_send && !s->ctl_active && !queued(s, s->sc_op)) {
+        uint8_t tries = s->sc_tries;
+        enqueue(s, s->sc_op, s->sc_p, s->sc_len);
+        s->sc_need_send = false;
+        s->sc_tries = (uint8_t)(tries + 1);
+        s->sc_sent_ms = now;
+    }
+}
+
 static void on_notice(session_t *s, const cobra_notice_t *n)
 {
     uint8_t ack[3];
@@ -559,7 +901,9 @@ static void on_notice(session_t *s, const cobra_notice_t *n)
     if (n->module && s->first_walk_done && !walking(s) && !s->refresh_waiting &&
         now - s->walk_started_ms >= WALK_MIN_INTERVAL_MS)
         start_walk(s, "heartbeat module byte set");
-    /* fired-cue flag: logged above; not acted on (0x42 retrieval is unknown) */
+    /* Fired-cue flag set: walk the fired cues (0x6D), rate-limited. */
+    if (n->fired && !s->fw_running && now - s->fw_started_ms >= FIRED_NOTICE_MS)
+        fired_walk_start(s, "heartbeat fired byte set", false);
 }
 
 static void on_module(session_t *s, const uint8_t *f, size_t len)
@@ -573,17 +917,51 @@ static void on_module(session_t *s, const uint8_t *f, size_t len)
     else end_walk(s);
 }
 
+/* The first 0x46 of a run (the last one was more than SHOW_RUNNING_MS ago). */
+static void progress_started(session_t *s)
+{
+    bridge_state_t *st = bridge_state_lock();
+    show_status_t sh = st->show;
+    bridge_state_unlock();
+    s->prog_running = true;
+    if (sh.decoded)
+        bridge_log_event("script progress (0x46) started: %" PRIu32 ".%02" PRIu32 " s, next event %d",
+                         sh.p.elapsed_cs / 100, sh.p.elapsed_cs % 100,
+                         sh.p.next_event == COBRA_PROGRESS_NONE ? -1 : (int)sh.p.next_event);
+    else
+        bridge_log_event("script progress (0x46) started, %u bytes, not decoded", sh.raw_n);
+}
+
+/* No 0x46 for SHOW_RUNNING_MS: the run ended (finished, stopped or paused). */
+static void progress_stopped(session_t *s)
+{
+    s->prog_running = false;
+    bridge_state_t *st = bridge_state_lock();
+    show_status_t sh = st->show;
+    bool finished = sh.decoded && sh.p.next_event == COBRA_PROGRESS_NONE;
+    /* A paused run keeps its script id; so does a play sent after the run's last frame. */
+    if (finished && (int32_t)(s->prog_ms - s->play_ms) >= 0) st->show.have_script = false;
+    bridge_state_unlock();
+    bridge_log_event("script progress (0x46) stopped at %" PRIu32 ".%02" PRIu32 " s, next event %s (%" PRIu32
+                     " frames so far)", sh.p.elapsed_cs / 100, sh.p.elapsed_cs % 100,
+                     finished ? "none (finished)" : "not none (stopped or paused?)", sh.count);
+}
+
 static void on_frame(const uint8_t *f, size_t len, void *ctx)
 {
     session_t *s = ctx;
     uint32_t now = bridge_now_ms();
     s->last_frame_ms = now;
-    bridge_log_frame(false, f, len);
+    /* 0x46 comes ~10 times a second while a script plays: at most one a second into the frame log. */
+    bool progress = f[0] == COBRA_RX_PROGRESS;
+    bool logged = !progress || !s->prog_logged_ms || now - s->prog_logged_ms >= PROGRESS_LOG_MS;
+    if (logged) bridge_log_frame(false, f, len);
+    if (progress && logged) s->prog_logged_ms = now ? now : 1;
 
     char h[3 * 24 + 1];
     hex(h, sizeof(h), f, len < 24 ? len : 24);
     bool quiet_heartbeat = f[0] == COBRA_RX_NOTICE && len >= 7 && !(f[4] | f[5] | f[6]);
-    if (quiet_heartbeat) ESP_LOGD(TAG, "RX %s  (%s)", h, cobra_rx_name(f[0]));
+    if (quiet_heartbeat || !logged) ESP_LOGD(TAG, "RX %s  (%s)", h, cobra_rx_name(f[0]));
     else ESP_LOGI(TAG, "RX %s%s  (%s)", h, len > 24 ? " ..." : "", cobra_rx_name(f[0]));
 
     if (s_rec.cycles) {   /* a valid frame ends a recovery */
@@ -624,6 +1002,24 @@ static void on_frame(const uint8_t *f, size_t len, void *ctx)
         st->rx_by_type_module++;
         kind = 4;
         break;
+    case COBRA_RX_FIRED:
+    case COBRA_RX_SCRIPT:
+    case COBRA_RX_GROUP:
+    case COBRA_RX_EVENT:
+        st->rx_other++;
+        kind = 6;
+        break;
+    case COBRA_RX_PROGRESS: {
+        st->rx_other++;
+        show_status_t *sh = &st->show;
+        sh->count++;
+        sh->t_ms = now;
+        sh->decoded = cobra_decode_progress(f, len, &sh->p);
+        sh->raw_n = (uint8_t)len;
+        memcpy(sh->raw, f, len < SHOW_RAW_MAX ? len : SHOW_RAW_MAX);
+        kind = 7;
+        break;
+    }
     default:
         st->rx_other++;
         kind = 5;
@@ -653,6 +1049,23 @@ static void on_frame(const uint8_t *f, size_t len, void *ctx)
     case 4:
         on_module(s, f, len);
         break;
+    case 7:
+        s->prog_ms = now;
+        if (!s->prog_running) progress_started(s);
+        break;
+    case 6: {
+        if (f[0] == COBRA_RX_FIRED) {   /* layout partly inferred: the raw frame, whole (also in the frame log) */
+            char raw[3 * 40 + 1];
+            hex(raw, sizeof(raw), f, len < 40 ? len : 40);
+            ESP_LOGW(TAG, "0x42 fired cues, %u bytes: %s", (unsigned)len, raw);
+        }
+        uint32_t abandoned = s->asm_.abandoned;
+        cobra_asm_result_t r = cobra_asm_push(&s->asm_, f, len, now);
+        if (s->asm_.abandoned != abandoned)
+            bridge_log_event("partial message abandoned (%s)", cobra_abandon_str(s->asm_.last_abandon));
+        if (r == COBRA_ASM_COMPLETE) on_message(s, &s->asm_.msg);
+        break;
+    }
     }
 }
 
@@ -740,10 +1153,30 @@ static void control_poll(session_t *s, uint32_t now)
     }
 
     ctl_kind_t kind = s->ctl_req.cmd.kind;
+    uint8_t op = ctl_cmd_op(&s->ctl_req.cmd);
+    /* Remote firmware gates (0x80 / 0x81 need 7.2.0): nothing is sent below them. */
+    if (res->sends == 0) {
+        bridge_state_t *st = bridge_state_lock();
+        cobra_devinfo_t d = st->devinfo;
+        bool have = st->have_devinfo;
+        bridge_state_unlock();
+        if (!cobra_tx_fw_check(op, have ? &d : NULL, res->detail, sizeof(res->detail))) {
+            res->code = CTL_RES_FIRMWARE;
+            s->ctl_active = false;
+            control_finish(&s->ctl_req, res);
+            return;
+        }
+        /* 0x6B: 1-byte channel below remote firmware 7.0 (and while it is not known), BE16 from 7.0. */
+        if (kind == CTL_CMD_FIRED) s->ctl_len = cobra_fired_request(s->ctl_req.cmd.channel, have ? &d : NULL,
+                                                                    s->ctl_payload);
+    }
     /* Refresh: this send replaces any 0x63 still waiting in the queue (periodic refresh). */
     if (kind == CTL_CMD_REFRESH) unqueue(s, COBRA_TX_REFRESH);
+    /* The walks' own requests give way to the same request from the control path. */
+    if (kind == CTL_CMD_FIRED_WALK) unqueue(s, COBRA_TX_FIRED_NEXT);
+    if (kind == CTL_CMD_SCRIPTS) unqueue(s, COBRA_TX_SCRIPT_NEXT);
     tx_report_t rep;
-    bool ok = bridge_transmit(s, ctl_cmd_opcode(kind), s->ctl_payload, s->ctl_len, ctl_cmd_auth(kind), &rep);
+    bool ok = bridge_transmit(s, op, s->ctl_payload, s->ctl_len, ctl_cmd_auth(kind), &rep);
     if (rep.n) {
         memcpy(res->frame, rep.frame, rep.n);
         res->frame_len = rep.n;
@@ -780,11 +1213,41 @@ static void control_poll(session_t *s, uint32_t now)
         s->post_t0_ms = s->last_tx_ms;
         s->post_status_done = 0;
         s->post_walk = true;
-        snprintf(res->detail, sizeof(res->detail), "status read at 0.3 s and 1.5 s, module walk at 0.6 s");
+        s->post_fired = ctl_cmd_fires(kind);
+        snprintf(res->detail, sizeof(res->detail), "status read at 0.3 s and 1.5 s, module walk at 0.6 s%s",
+                 s->post_fired ? ", fired-cue walk at 1 s" : "");
+    }
+    /* The script id for the show line: the one the bridge asked to play, until stop or the run finishes. */
+    if (kind == CTL_CMD_PLAY || kind == CTL_CMD_PLAY_LEGACY || kind == CTL_CMD_STOP) {
+        bridge_state_t *st = bridge_state_lock();
+        st->show.have_script = kind != CTL_CMD_STOP;
+        st->show.script = s->ctl_req.cmd.script;
+        bridge_state_unlock();
+        if (kind != CTL_CMD_STOP) s->play_ms = s->last_tx_ms;
+    }
+    bool reads_only = kind == CTL_CMD_REFRESH || kind == CTL_CMD_FIRED || kind == CTL_CMD_FIRED_WALK ||
+                      kind == CTL_CMD_SCRIPTS;
+    if (kind == CTL_CMD_FIRED_WALK) {
+        if (s->fw_running) s->fw_running = false;   /* restart from the first channel */
+        fired_walk_start(s, "control request", true);
+        snprintf(res->detail, sizeof(res->detail), "walk runs until 0xFF, %d replies or no reply", FIRED_WALK_MAX);
+    }
+    if (kind == CTL_CMD_FIRED) snprintf(res->detail, sizeof(res->detail), "reply goes to the fired table");
+    if (kind == CTL_CMD_SCRIPTS) {
+        script_read_start(s, "control request", true);
+        snprintf(res->detail, sizeof(res->detail), "script read started: GET /api/scripts");
+    }
+    if (kind == CTL_CMD_REBOOT) {
+        s_reboot_ms = s->last_tx_ms ? s->last_tx_ms : 1;
+        snprintf(res->detail, sizeof(res->detail), "remote restarts; the bridge reconnects when it is back");
+    }
+    if (kind == CTL_CMD_CLEAR_SCRIPTS) {
+        script_read_schedule(s, CLEAR_REREAD_MS);
+        snprintf(res->detail, sizeof(res->detail), "scripts read again in %d s", CLEAR_REREAD_MS / 1000);
     }
     s->ctl_active = false;
     control_finish(&s->ctl_req, res);
-    if (!ctl_cmd_is_firing(kind) && kind != CTL_CMD_REFRESH)
+    if (!ctl_cmd_is_firing(kind) && !reads_only && kind != CTL_CMD_REBOOT)
         request_status(s);   /* read-only: lets the page show a channel change sooner */
 }
 
@@ -835,6 +1298,19 @@ static void timers(session_t *s, uint32_t now)
         s->status_pending = false;   /* a fresh request even if one is still being retried */
         request_status(s);
     }
+    if (s->post_fired && now - s->post_t0_ms >= POST_FIRED_MS) {
+        s->post_fired = false;
+        fired_walk_start(s, "after fire / step / play / alternate", false);
+    }
+    if (s->fw_running && !queued(s, COBRA_TX_FIRED_NEXT) && now - s->fw_sent_ms >= FIRED_REPLY_MS)
+        fired_walk_end(s, "no reply");
+    if (s->prog_running && now - s->prog_ms >= SHOW_RUNNING_MS) progress_stopped(s);
+    if (cobra_asm_expire(&s->asm_, now)) {
+        cobra_reader_break_chain(&s->reader);
+        bridge_log_event("partial message abandoned (%s)", cobra_abandon_str(s->asm_.last_abandon));
+    }
+    script_timers(s, now);
+
     if (s->post_walk && now - s->post_t0_ms >= POST_WALK_MS) {
         if (s->refresh_waiting) {
             s->post_walk = false;    /* the refresh's own walk follows */
@@ -846,7 +1322,7 @@ static void timers(session_t *s, uint32_t now)
 
 #if CONFIG_BRIDGE_PERIODIC_REFRESH_S > 0
     /* Not while a control request is being sent or its follow-up reads are still pending. */
-    bool ctl_busy = s->ctl_active || s->post_walk || s->post_status_done < POST_STATUS_N;
+    bool ctl_busy = s->ctl_active || s->post_walk || s->post_status_done < POST_STATUS_N || s->post_fired;
     if (s->first_walk_done && !s->refresh_waiting && !walking(s) && !ctl_busy &&
         now - s->refresh_ms >= PERIODIC_REFRESH_MS) {
         ESP_LOGI(TAG, "periodic module refresh");
@@ -875,6 +1351,16 @@ static void reset_modules(void)
     st->walk_records = 0;
     st->walks = 0;
     st->refresh_t_ms = 0;
+    cobra_fired_clear(&st->fired);
+    st->fired_walk_running = false;
+    st->fired_walk_t_ms = 0;
+    st->fired_walk_replies = 0;
+    st->fired_walk_end[0] = 0;
+    cobra_scripts_clear(&st->scripts);
+    st->scripts_running = false;
+    st->scripts_t_ms = 0;
+    st->scripts_end[0] = 0;
+    memset(&st->show, 0, sizeof(st->show));
     bridge_state_unlock();
 }
 
@@ -1118,6 +1604,7 @@ static void cobra_task(void *arg)
         s.last_tx_ms = s.opened_ms - TX_GAP_MS;
         s.post_status_done = POST_STATUS_N;   /* no follow-up reads pending */
         cobra_reader_init(&s.reader);
+        cobra_asm_init(&s.asm_, COBRA_ASM_TIMEOUT_MS);
         enqueue(&s, COBRA_TX_DEVINFO, NULL, 0);
 
         session_end_t end = run_session(&s);
@@ -1129,8 +1616,16 @@ static void cobra_task(void *arg)
         uint32_t lost = (uint32_t)atomic_exchange(&s_rx_overflow, 0);
         if (lost) ESP_LOGW(TAG, "%" PRIu32 " received byte(s) were lost (rx buffer full)", lost);
 
-        if (end == END_DISCONNECTED) {
-            bridge_log_event("device disconnected");
+        /* After a 0x24 the remote restarts: it drops off USB (a disconnect) or goes silent first.
+           Either way that is the reboot, not a fault: reconnect without a power cycle. */
+        bool rebooting = s_reboot_ms && bridge_now_ms() - s_reboot_ms < REBOOT_GRACE_MS;
+        if (end == END_DISCONNECTED || rebooting) {
+            if (rebooting)
+                bridge_log_event("remote rebooting (0x24 sent %" PRIu32 " s ago): %s, reconnecting",
+                                 (bridge_now_ms() - s_reboot_ms) / 1000,
+                                 end == END_DISCONNECTED ? "disconnected" : end == END_WATCHDOG ? "silent" : "write failed");
+            else
+                bridge_log_event("device disconnected");
             s_rec.cycles = 0;
             publish_recovery();
             continue;

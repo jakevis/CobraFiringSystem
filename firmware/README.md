@@ -18,11 +18,16 @@ Scope of this milestone:
 - Signed over-the-air updates with rollback (see "Over-the-air updates"),
   pushed from a Mac with `tools/deploy.py`.
 - Bench control over HTTP, driven from a Mac with `tools/bridge_ctl.py`:
-  `POST /api/control/send` sends one of four settings messages (Kconfig
-  `BRIDGE_CONTROL_SETTINGS`), one of five **firing** messages (TEST/ARM
-  mode, fire cues, stop, fire disable; Kconfig `BRIDGE_CONTROL_FIRING`), or a
-  module refresh. Both on by default. **Unauthenticated, trusted network and
-  bench only; firing commands go straight to the remote** (see "Control").
+  `POST /api/control/send` sends settings messages (Kconfig
+  `BRIDGE_CONTROL_SETTINGS`), **firing and script-control** messages (fire
+  cues, play, pause, step, ...; Kconfig `BRIDGE_CONTROL_FIRING`), two
+  maintenance messages (reboot remote, clear all scripts; Kconfig
+  `BRIDGE_CONTROL_MAINT`) and reads (module refresh, fired cues, scripts).
+  All on by default. **Unauthenticated, trusted network and bench only;
+  messages go straight to the remote.** The remote cannot be armed over USB:
+  a person at the remote always arms it (see "Control").
+- Fired cues (0x42) and the scripts stored on the remote (0x44/0x65/0x50)
+  are read and shown (status page, `/api/status`, `/api/scripts`).
 - No phone app yet.
 
 **Status: builds, host unit tests pass. Not yet run on hardware.** Nothing
@@ -31,9 +36,10 @@ questions.
 
 ## What it can send
 
-Exactly fifteen messages, fixed at compile time in
-`components/cobra_proto/cobra_proto.c` (`POLICY[]`), in three classes. The
-read class, which the status session sends by itself:
+Thirty-five messages, fixed at compile time in
+`components/cobra_proto/cobra_proto.c` (`POLICY[]`), in four classes, each
+with an exact payload length and value checks. The read class, which the
+status session sends by itself:
 
 | Opcode | Payload | Meaning |
 |---|---|---|
@@ -43,6 +49,11 @@ read class, which the status session sends by itself:
 | 0x63 | none | request module refresh (at connect, every 30 s, and on request) |
 | 0x66 | none | request device status |
 | 0x6C | 2 bytes (module id) | request module data |
+| 0x48 | script id (0xFF = first) | request the next script header (0x44 reply) |
+| 0x49 | script id, event index BE16 (0xFFFF = first) | request the next pyro event (0x65 reply) |
+| 0x50 | script id, group number | request a group name (0x50 reply) |
+| 0x6B | channel 0-199: 1 byte below remote firmware 7.0 (verified on 6.1.9), BE16 from 7.0 (assumed) | request the fired cues of one channel (0x42 reply) |
+| 0x6D | channel (0xFF = first) | request the next channel's fired cues (0x42 reply) |
 
 The settings class, sent only on request through "Control" below,
 and only in a build with `BRIDGE_CONTROL_SETTINGS` (payloads for remote
@@ -50,10 +61,14 @@ firmware 6.1.9, same ranges as `tools/probe.py`):
 
 | Opcode | Payload | Meaning |
 |---|---|---|
-| 0x81 | module address BE16 (0-0xFFFD), enabled 0/1 | flash a module's cue LEDs (identify) |
+| 0x81 | module address BE16 (0-0xFFFD), enabled 0/1 | flash a module's cue LEDs (identify); remote firmware 7.2+ |
 | 0x23 | channel BE16, 0-199 | set the remote's radio channel |
-| 0x80 | module address BE16, channel BE16 0-199, bank 0-4 | move a module (bank) to a channel |
+| 0x80 | module address BE16, channel BE16 0-199, bank 0-4 | move a module (bank) to a channel; remote firmware 7.2+ |
 | 0x27 | module address BE16, mode 0-4 or 8-12 (voltage code, +8 e-match) | module output type and voltage |
+| 0x28 | group, script 0-254, flag 0/1 | disable a group of a script (`28 01 00 01 2A`) |
+| 0x29 | script 0-254, source 0, 1-18, 23 or 29 | script deadman source (`29 00 03 2C`) |
+| 0x2A | script 0-254, source 0-2 | script timecode source (`2A 00 01 2B`) |
+| 0x32 | module address BE16 (0-0xFFFD), flag 0/1 | disable a module (`32 00 12 01 45`) |
 
 The firing class, sent only on request through "Control" below, and only in
 a build with `BRIDGE_CONTROL_FIRING` (firmware 6.x forms, host-to-remote.md
@@ -62,13 +77,33 @@ sections 6 and 7). Bench testing only:
 | Opcode | Payload | Meaning |
 |---|---|---|
 | 0x21 | none | set TEST mode (`21 21`) |
-| 0x22 | none | set ARM/FIRE mode (`22 22`) |
+| 0x22 | none | set ARM/FIRE mode (`22 22`); the remote ignores it over USB |
 | 0x67 | channel BE16 0-199, cue mask c0 c1 c2 (24-bit little-endian, cue n = bit n-1, cues 1-18, at least one) | fire cues (`67 00 05 01 00 02 6F` = channel 5, cues 1 and 18) |
 | 0x71 | none | stop (`71 71`) |
 | 0x25 | 0/1 | fire disable on (`25 01 26`) / off (`25 00 25`) |
+| 0x78 | script 0-254, paused 0/1, row BE16, event type 0 | play from a row (`78 01 00 00 00 00 79`) |
+| 0x68 | script 0-254, paused 0/1 | play, older form (`68 00 00 68`) |
+| 0x69 | none | pause (`69 69`) |
+| 0x70 | none | resume (`70 70`) |
+| 0x64 | none | step (`64 64`) |
+| 0x72 | time BE32 | jump to time (`72 00 00 02 58 CC`; unit not verified) |
+| 0x73 | row BE16, 0, script 0-254 | jump to event, firmware 6.1 form (`73 00 03 00 00 76`) |
+| 0x74 / 0x75 | none | alternate event 1 / 2 |
 
-Every other opcode (scripts: play, pause, resume, step, jump; clear, upload,
-reboot, ...) is refused.
+The maintenance class, sent only on request, only in a build with
+`BRIDGE_CONTROL_MAINT`:
+
+| Opcode | Payload | Meaning |
+|---|---|---|
+| 0x24 | none | reboot the remote (`24 24`) |
+| 0x77 | none | clear all scripts on the remote (`77 77`) |
+
+0x80 and 0x81 are also refused below remote firmware 7.2.0 (COBRA's app
+hides them there): `firmware_too_old`, "needs remote firmware 7.2 or later".
+Every other opcode is refused, among them 0x26, 0x2B, 0x2C (script upload and
+settings), 0x46, 0x62, 0x65, 0x6A, 0x6E, 0x6F, 0x51 and 0x79. (Older docs list
+0x46 as a host-side "script ping"; the remote also sends 0x46 by itself as
+script progress, see "Script progress" below. The bridge never sends it.)
 
 ### Acknowledging
 
@@ -327,17 +362,32 @@ authentication:
 
 | Request | Reply |
 |---|---|
-| `GET /api/status` | newline-delimited JSON (`application/x-ndjson`): `hello`, `net`, `bridge`, `remote`, one `module` per module, `modules_end`, one `usbdev` per USB device |
+| `GET /api/status` | newline-delimited JSON (`application/x-ndjson`): `hello`, `net`, `bridge`, `remote`, `show`, one `module` per module, `modules_end`, one `fired` per channel with fired cues read, one `usbdev` per USB device |
+| `GET /api/scripts` | the scripts read from the remote: per script a `script` line and its `event` lines, then `scripts_end` |
 | `GET /api/frames` | the raw frame log, oldest first: `frame` lines, then `frames_end` |
 | `GET /api/version` | one JSON object, see below |
 | `POST /api/ota` | signed firmware update, see "Over-the-air updates" |
-| `POST /api/control/send` | one control message, see "Control" (404 in a build with neither class) |
+| `POST /api/control/send` | one control message, see "Control" (404 in a build with no control class) |
+| `POST /api/restart` | restart the bridge: USB taken down cleanly (as before an OTA reboot), restart 1 s later; `{"ok":true,"restarting_in_ms":1000}` |
+| `POST /api/restart?hard=1` | full chip reset through the RTC watchdog (USB PHY and pads too, as the RESET button); `{"ok":true,"hard":true}` |
+| `OPTIONS /api/...` | CORS preflight: 204 with `Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Content-Type` (not for `/api/ota`) |
+
+**CORS.** Every `/api/*` response except `/api/ota` (errors included, e.g. a
+refused control request or a 404/405 under `/api/`) carries
+`Access-Control-Allow-Origin: *`, so a browser build of the phone app can
+use the API from any origin. Preflights are cached for 10 minutes
+(`Access-Control-Max-Age: 600`). The WiFi forms and `/api/ota` send no CORS
+headers. An unknown path under `/api/` answers 405, not 404 (the
+`OPTIONS /api/*` handler matches every path).
+
+`/api/restart` is unauthenticated, like the rest; the status page footer
+lists both forms.
 
 The status lines are exactly the Bluetooth LE ones (see "Messages" below),
 made by the same code (`ble_json.c`), so `tools/ble_status.py`'s parsing
 applies. `hello.fw_ver` is the build version. Line order: `hello`, `net`,
-`control`, `bridge`, `remote`, `module`..., `modules_end`, `usbdev`... Two
-extra line types, only here:
+`control`, `bridge`, `remote`, `show`, `module`..., `modules_end`, `fired`...,
+`usbdev`... Two extra line types, only here:
 
 ```
 {"t":"net","sta":"connected","ssid":"Home","ip":"192.168.1.50","rssi":-61,
@@ -351,16 +401,43 @@ extra line types, only here:
 connected); `reason` is the last disconnect reason (`wifi_err_reason_t`).
 
 ```
-{"t":"control","enabled":true,"settings":true,"firing":true,"auth":"none","accepted":2,"refused":1,
+{"t":"control","enabled":true,"settings":true,"firing":true,"maint":true,"auth":"none","accepted":2,"refused":1,
  "last":{"cmd":"fire channel 5 cues 1,18","result":"sent 1x; status read at 0.3 s and 1.5 s, module walk at 0.6 s",
          "frame":"67 00 05 01 00 02 6f","src":"192.168.1.20","ago_ms":30000}}
 ```
 
-`enabled` is whether the firmware has the control endpoint, `settings` and
-`firing` which classes it was built with;
+`enabled` is whether the firmware has the control endpoint, `settings`,
+`firing` and `maint` which classes it was built with;
 `accepted`/`refused` count requests since boot; `last` is the latest request
 (null if none): what it was, the result, the frame sent (null if nothing was
 sent), who sent it and when.
+
+Fired cues (one line per channel read, cues 1-based; `last` is the 0x42's
+"last fired" mask):
+
+```
+{"t":"fired","channel":2,"fired":[1,18],"last":[1],"heard_ms":1200}
+```
+
+`/api/scripts` (not in `/api/status`):
+
+```
+{"t":"script","id":0,"name":"BridgeTest","trigger_channel":0,"button":null,"button2_raw":-1,"events":5,
+ "length_cs":500,"step":false,"timecode":0,"stored":5,"events_truncated":false,"groups":[]}
+{"t":"event","script":0,"index":0,"time_cs":100,"step":false,"channel":0,"cues":[1],"group":0,"row":2,
+ "desc":"test A1"}
+{"t":"scripts_end","n":1,"truncated":false,"reading":false,"end":"done"}
+```
+
+Times and lengths are hundredths of a second. Up to 8 scripts and 200
+events per script are kept; beyond that `truncated` / `events_truncated` is
+set. `trigger_channel` (bytes 7-8 as BE16) and `button` are decoded but not
+verified on hardware. The `remote` line has a `script` object when the last
+0x41 shows a started or running script (mode bits 0x10/0x20), otherwise
+null: `{"started":true,"running":true,"awaiting_timecode":false,
+"awaiting_deadman":false,"alt1":0,"alt2":0,"event_index":3}`. `alt1`/`alt2`
+(bytes 8-9) and `event_index` (bytes 10-11, little-endian as the app reads
+it) are not verified; `status_hex` still carries the raw bytes.
 
 `/api/version`:
 
@@ -389,10 +466,11 @@ python3 tools/deploy.py --status --host 192.168.1.50   # if .local does not reso
 unauthenticated, read-only data: anyone on the home LAN (or on the soft-AP)
 can read the remote's state, module list and raw frames. **`POST
 /api/control/send` is unauthenticated too**: anyone who can reach the bridge
-can make it send the settings messages and **arm the remote and fire cues**
-(see "Control"). It is a bench tool for a trusted network with modules on a
-bench and no live product; build with `BRIDGE_CONTROL_FIRING` (and
-`BRIDGE_CONTROL_SETTINGS`) off for anything else. Real control needs proper
+can make it send the settings messages, **fire cues, play scripts, reboot
+the remote and erase its scripts** (see "Control"). It is a bench tool for a
+trusted network with modules on a bench and no live product; build with
+`BRIDGE_CONTROL_FIRING`, `BRIDGE_CONTROL_SETTINGS` and `BRIDGE_CONTROL_MAINT`
+off for anything else. Real control needs proper
 pairing and authentication, planned with the phone control channel. The
 other write endpoints are the WiFi form (soft-AP only) and `POST /api/ota`
 (accepts only images signed with the OTA key; see below for what that does
@@ -402,23 +480,39 @@ and does not protect against).
 
 An **unauthenticated bench control path**, for testing on a trusted home
 network with modules on a bench (a bare wire on a cue, no live product).
-Two Kconfig options, both on by default (`main/Kconfig.projbuild`, `pio run
--t menuconfig` -> "Cobra bridge"): `BRIDGE_CONTROL_SETTINGS` and
-`BRIDGE_CONTROL_FIRING`. With both off, `POST /api/control/send` answers
-404; with one off, its commands are refused (`disabled`, 403) and the policy
-refuses its opcodes.
+Three Kconfig options, all on by default (`main/Kconfig.projbuild`, `pio run
+-t menuconfig` -> "Cobra bridge"): `BRIDGE_CONTROL_SETTINGS`,
+`BRIDGE_CONTROL_FIRING` and `BRIDGE_CONTROL_MAINT`. With all three off,
+`POST /api/control/send` answers 404; with one off, its commands are refused
+(`disabled`, 403) and the policy refuses its opcodes. Each class has its own
+flag: one class's flag never unlocks another's messages.
 
-**Enabled:** settings: 0x81 flash cues, 0x23 remote channel, 0x80 module
-channel, 0x27 module mode. Firing: 0x21 TEST mode, 0x22 ARM/FIRE mode, 0x67
-fire cues, 0x71 stop, 0x25 fire disable. Read: 0x63 module refresh (tables
-in "What it can send"). **Firing commands go straight to the remote:** the
-bridge does not check that the remote is armed, asks for no confirmation
-and has no other gate beyond the value checks. Whether the remote itself
-refuses 0x67 in TEST, or accepts 0x22 over USB at all, is what the bench
-tests are for. **Not enabled:** script play, pause, resume, step and jump
-(0x64, 0x68, 0x69, 0x70, 0x72-0x75, 0x78), 0x28, 0x29, 0x32, script
-upload/clear (0x26, 0x2A, 0x2B, 0x77), reboot (0x24) and everything else in
-host-to-remote.md.
+**Safety model, plainly.** The remote cannot be armed over USB: it ignores
+the USB arm command (0x22), so a person at the remote always arms it with
+its key. On this bench path the bridge sends whatever it is asked, exactly
+as asked: no authentication, no confirmation prompts, no armed check, no
+other gate beyond the policy's value checks and the remote firmware gate.
+What the remote does with a message is up to the remote.
+
+**Enabled:**
+
+- settings: 0x81 flash cues, 0x23 remote channel, 0x80 module channel, 0x27
+  module mode, 0x28 group disable, 0x29 deadman, 0x2A timecode, 0x32 module
+  disable;
+- firing and script control: 0x21 TEST mode, 0x22 ARM/FIRE mode (ignored by
+  the remote over USB), 0x67 fire cues, 0x71 stop, 0x25 fire disable, 0x78
+  play from row, 0x68 play (older form), 0x69 pause, 0x70 resume, 0x64 step,
+  0x72 jump to time, 0x73 jump to event, 0x74/0x75 alternate event 1/2;
+- maintenance: 0x24 reboot remote, 0x77 clear all scripts (the only command
+  that needs `"confirm":"erase"` in its JSON);
+- reads: 0x63 module refresh, 0x6B fired cues of one channel, 0x6D fired-cue
+  walk, 0x48 script read (tables in "What it can send").
+
+**Deliberately not enabled:** 0x26, 0x2B and 0x2C (script upload and its
+settings), 0x46, 0x62, 0x65, 0x6A, 0x6E, 0x6F, DMX and alternate-event
+reads (0x51, 0x79), and everything else in host-to-remote.md. 0x80 and 0x81
+are refused when the remote reports firmware below 7.2.0 (`firmware_too_old`,
+412; also while device info has not arrived).
 
 **Request:** `POST /api/control/send`, body one flat JSON object, one of:
 
@@ -432,35 +526,108 @@ host-to-remote.md.
 {"cmd":"stop"}
 {"cmd":"fire_disable","on":true}             (true -> 25 01, false -> 25 00)
 {"cmd":"refresh"}
+{"cmd":"fired","channel":2}                  (0x6B)
+{"cmd":"fired_walk"}                         (0x6D from 0xFF)
+{"cmd":"scripts"}                            (read the scripts again: GET /api/scripts)
+{"cmd":"play","script":0,"row":0,"paused":false}
+{"cmd":"play_legacy","script":0,"paused":false}
+{"cmd":"pause"}  {"cmd":"resume"}  {"cmd":"step"}
+{"cmd":"jump_time","t":600}                  (raw BE32; the unit is not verified)
+{"cmd":"jump_event","script":0,"row":3}
+{"cmd":"alternate","n":1}                    (1 -> 0x74, 2 -> 0x75)
+{"cmd":"group_disable","script":0,"group":1,"on":true}
+{"cmd":"deadman","script":0,"value":3}       (0, 1-18, 23 or 29)
+{"cmd":"timecode","script":0,"value":1}      (0-2)
+{"cmd":"module_disable","module":2,"on":true}
+{"cmd":"reboot_remote"}
+{"cmd":"clear_scripts","confirm":"erase"}    (refused without that exact field)
 ```
 
 The parser (`main/control.c`) is strict: unknown keys, duplicate keys, wrong
 types, missing fields, non-integer or out-of-range numbers (module 0-65533,
 channel 0-199, bank 0-4, volts `9` `12` `14.8` `18` `24`, mode `test`/`arm`,
-cues 1-18 and not empty), arrays anywhere but `cues` and anything after the
-object are refused with 400 and nothing is sent.
+cues 1-18 and not empty, script 0-254, row 0-65535, t 0-1000000, n 1-2,
+group 0-255), arrays anywhere but `cues` and anything after the object are
+refused with 400 and nothing is sent.
 
 **What happens:** the web handler never transmits. It parses the request and
 places it in a single slot (`main/control_slot.c`) owned by the USB task,
 then waits. The USB task takes it, checks the 18R2 is open over USB
 (otherwise `usb_down`, 503), resolves the module address, and sends the
 message **exactly once** through `bridge_transmit()` with the command's own
-flag (`COBRA_TX_AUTH_SETTINGS` or `COBRA_TX_AUTH_FIRING`), where the policy
-checks it again. No retries; the one exception is "flash off", sent three
+flag (`COBRA_TX_AUTH_SETTINGS`, `COBRA_TX_AUTH_FIRING` or
+`COBRA_TX_AUTH_MAINT`; none for reads), where the policy checks it again. No retries; the one exception is "flash off", sent three
 times 500 ms apart as COBRA's app does. A second request while one is
 waiting or running gets `busy` (409). Afterwards:
 
 - settings: one status request (0x66), so a channel change shows sooner;
-- firing (mode, fire, stop, fire_disable): status requests at 0.3 s and
-  1.5 s, so the remote's mode shows promptly, and a module walk at 0.6 s;
+- firing class: status requests at 0.3 s and 1.5 s, so the remote's mode
+  shows promptly, and a module walk at 0.6 s; after fire, step, play,
+  play_legacy and alternate also a fired-cue walk at 1 s;
 - refresh: the 0x63 is the frame sent; the module walk follows after
-  `BRIDGE_REFRESH_WAIT_MS`, as at connect.
+  `BRIDGE_REFRESH_WAIT_MS`, as at connect;
+- fired: the 0x42 reply goes into the fired table; fired_walk: the walk
+  continues (below);
+- scripts: the script read continues (below);
+- reboot_remote: the remote restarts and drops off USB. The bridge treats
+  that as a normal disconnect and reopens it when it is back; a silent link
+  or failed write within 30 s of the 0x24 is treated the same way (no root
+  port power cycle);
+- clear_scripts: the scripts are read again 10 s later.
+
+**Fired cues.** A fired-cue walk sends 0x6D FF, then 0x6D with each returned
+channel, until a 0xFF channel comes back, 20 replies, a repeated channel or
+no reply for 1.5 s. It runs on `{"cmd":"fired_walk"}`, when a 0x30 arrives
+with the fired byte non-zero (at most every 3 s), and 1 s after a fire,
+step, play or alternate command. Every 0x42 is merged into a per-channel
+table (32 channels; `fired` lines, the page's "Fired cues" table) and logged
+raw on the UART; a reply with any cue set also goes to the event log with
+its data bytes (to confirm the mask offsets after a real fire). 0x42 layouts,
+told apart by length: 14 bytes = 1-byte channel (what remote firmware 6.1.9
+sends, to 0x6B and 0x6D alike), 13 or 15+ bytes = 2-byte channel (documented,
+not seen), 12 bytes = 1-byte channel. In the 14-byte form the masks are taken
+at the documented offsets shifted for the 1-byte channel (fired bytes 5-7,
+last fired 8-10; bytes 11-12 unknown): **not yet confirmed after a real
+fire**. A first channel byte of 0xFF is the walk's end marker in every
+layout and is never stored (`42 0e 01 01 ff 00 .. 51` on 6.1.9).
+
+**0x6B channel width.** Remote firmware 6.1.9 reads one channel byte: it
+answered `6b 00 02` with the record for channel 0. The bridge sends 0x6B
+with a 1-byte channel below remote firmware 7.0.0 (and while the firmware
+is not known yet), and the BE16 form from 7.0.0. Which newer version (if
+any) reads two bytes is not known: 7.0.0 is a guess.
+
+**Script progress.** While a script plays, the remote (verified on 6.1.9)
+sends a 19-byte 0x46 by itself about every 100 ms, e.g.
+`46 13 01 01 00 00 01 e3 00 00 03 00 00 00 00 00 05 57 9e`. Bytes 4-7 are
+the elapsed time (BE32, hundredths of a second: 0x1e3 = 4.83 s), bytes 9-10
+the next event index (the event count once past the last one, 0xFFFF when
+finished). Byte 8, bytes 11-14, bytes 15-16 (5, then 0xFFFF: the event
+count?) and byte 17 are unknown. Every 0x46 updates the `show` line and is
+counted; at most one a second goes into the 50-frame log, and the start and
+end of a run go to the event log. `running` is true while a 0x46 arrived
+within the last second. `script` is the id the bridge last sent play
+(0x78 / 0x68) for, cleared by stop (0x71) or when a run ends with next
+event 0xFFFF; null if not known (for example a script started at the
+remote).
+
+**Scripts.** Read once after the first module walk of a connection and on
+`{"cmd":"scripts"}`, as `tools/probe.py` walk_scripts does: the index with
+0x48 (from 0xFF, feeding back each id), then per script its events with 0x49
+(from 0xFFFF, feeding back each index, up to the header's count) and its
+group names with 0x50 (when the header has groups). Multi-fragment replies
+are joined (chained checksums). DMX events and alternates are not read. Each
+request waits 2 s for its reply and is asked twice at most; nothing is sent
+while a control request is in flight. Up to 8 scripts x 200 events are kept
+(about 70 KB, allocated on first use); beyond that the truncation flags are
+set. Script headers are in the page's "Scripts" table; headers and events in
+`GET /api/scripts`.
 
 Every 0x30 heartbeat whose fired byte changes is written to the event log
 (`heartbeat fired byte 0 -> 1 ...`), and so is every frame of a type the
-session does not ask for (`rx unrequested type 0x42 ...`); all frames are in
-the frame log (`/api/frames`). The `remote` status line carries `mode_raw`
-and `status_hex` (bytes 8-15 of the last 0x41) for diffing.
+session does not ask for (`rx unrequested type ...`); all frames are in the
+frame log (`/api/frames`). The `remote` status line carries `mode_raw`,
+`status_hex` (bytes 8-15 of the last 0x41) and the `script` object.
 
 **Module address:** for a bank of a multi-bank module (36M-90M, banks B-E)
 the parent's address from the record (bytes 15-16) is sent, as COBRA's app
@@ -478,22 +645,24 @@ bank the module id is, the reply's `detail` says so.
 ```
 
 Errors: `bad_json`, `unknown_key`, `duplicate_key`, `missing_field`,
-`wrong_type`, `out_of_range`, `unknown_cmd`, `too_long` (400); `disabled`
-(403, class not built in); `busy` (409);
-`usb_down` (503); `policy_refused` (500); `tx_failed` (502); `not_taken`,
-`timeout` (504; after `timeout` the outcome is in the event log).
+`wrong_type`, `out_of_range`, `unknown_cmd`, `too_long`, `confirm_required`
+(400); `disabled` (403, class not built in); `busy` (409);
+`firmware_too_old` (412); `usb_down` (503); `policy_refused` (500);
+`tx_failed` (502); `not_taken`, `timeout` (504; after `timeout` the outcome
+is in the event log).
 
 **Visibility:** every request, sent or refused, goes to the event log
 (`ctl <source address> <command>: <result>`), the page's "Control" table
 (enabled, counts, last command, result, frame sent) and the `control` status
-line. The `hello` line says `"read_only":false,"control":"settings,firing"`
-(or `"settings"` / `"firing"`) when this is built in
+line. The `hello` line says
+`"read_only":false,"control":"settings,firing,maint"` (or the classes built
+in, comma-joined) when this is built in
 (`"read_only":true,"control":"none"` otherwise), over HTTP and Bluetooth
 alike; the Bluetooth link itself stays read-only.
 
 **Limits:** no authentication. Anyone on the LAN or the soft-AP can send
-these messages, including arm and fire, and plain HTTP means requests are
-visible on the network. A module channel change alters which modules later
+these messages, including fire, play, reboot and clear all scripts, and
+plain HTTP means requests are visible on the network. A module channel change alters which modules later
 firing commands reach, so check the module table afterwards. Proper pairing
 and authentication come with the real phone control channel.
 
@@ -510,19 +679,33 @@ python3 tools/bridge_ctl.py fire 5 1 18                # channel 5, cues 1 and 1
 python3 tools/bridge_ctl.py stop
 python3 tools/bridge_ctl.py fire-disable on            # or off
 python3 tools/bridge_ctl.py --wait 8 refresh           # walk comes after the 5 s refresh wait
+python3 tools/bridge_ctl.py fired 2                    # 0x6B, fired lines in the diff
+python3 tools/bridge_ctl.py fired-walk                 # 0x6D walk
+python3 tools/bridge_ctl.py play 0 --row 3 --paused    # 0x78
+python3 tools/bridge_ctl.py pause                      # also resume, step
+python3 tools/bridge_ctl.py jump-time 600              # 0x72 (raw value)
+python3 tools/bridge_ctl.py jump-event 0 3             # 0x73
+python3 tools/bridge_ctl.py alt 1                      # 0x74 (2 -> 0x75)
+python3 tools/bridge_ctl.py group 0 1 on               # 0x28
+python3 tools/bridge_ctl.py deadman 0 3                # 0x29
+python3 tools/bridge_ctl.py timecode 0 1               # 0x2A
+python3 tools/bridge_ctl.py module-disable 2 on        # 0x32
+python3 tools/bridge_ctl.py --wait 15 reboot-remote    # 0x24
+python3 tools/bridge_ctl.py clear-scripts --erase      # 0x77, erases every script
+python3 tools/bridge_ctl.py --wait 8 scripts           # re-read, then prints /api/scripts
 python3 tools/bridge_ctl.py --confirm --host 192.168.1.50 remote-channel 5
 python3 tools/bridge_ctl.py --selftest                 # offline, against a fake bridge
 ```
 
 It reads `/api/status` (before), prints the frame and the expected effect,
 sends immediately (`--confirm` asks for a typed `yes` first), prints the
-bridge's reply (frame sent, address used), waits 8 s (`--wait`; 4 s for
-mode, fire, stop, fire-disable and refresh), reads the status again and
-prints the changed fields of the remote line (mode, `mode_raw`,
-`status_hex`, heartbeat bytes) and each module line. For mode, fire, stop,
-fire-disable and refresh it also prints every frame from `/api/frames`
-received since the send that is not 0x30/0x41/0x45, and the 0x30 heartbeat
-bytes seen. Exit status: 0 sent, 1 bad arguments / not confirmed, 2 bridge
+bridge's reply (frame sent, address used), waits 8 s for settings and 4 s
+for everything else (`--wait`), reads the status again and prints the
+changed fields of the remote line (mode, `mode_raw`, `status_hex`, heartbeat
+bytes, script state), each module line and each fired line. For everything
+but settings it also prints every frame from `/api/frames` received since
+the send that is not 0x30/0x41/0x45 (0x42 replies and unknown types
+included), and the 0x30 heartbeat bytes seen. Exit status: 0 sent, 1 bad arguments / not confirmed, 2 bridge
 unreachable or without that control class, 3 refused or not sent.
 
 ## Over-the-air updates
@@ -620,7 +803,12 @@ Join the `cobra-bridge-XXXX` network and open `http://192.168.4.1/`. It
 refreshes every 2 seconds and shows: USB state and VID:PID, remote firmware,
 channel, mode and battery, the module table (type, bank, channel, batteries,
 signal, igniter mode and voltage, key, armed, continuity per cue, when last
-heard; modules not heard for 30 s are dimmed), frame counters,
+heard; modules not heard for 30 s are dimmed), the remote's script state
+when one is started or running, a "Script progress" table (from the 0x46
+frames: running, script, elapsed time, next event, the last frame), a
+"Fired cues" table (per channel: cues
+fired, last fired, when read), a "Scripts" table (one row per script: id,
+name, trigger, events, length, groups, events read), frame counters,
 watchdog and connection events, and the last 50 frames in hex with direction
 and time since boot.
 
@@ -629,13 +817,16 @@ Batteries are the remote's 0-9 levels.
 
 A "Bluetooth" table shows the advertised name, whether a client is
 connected (with its MTU), and how many lines were sent and commands received.
-A "Control" table shows whether settings and firing control are built in, how many
+A "Control" table shows whether settings, firing and maintenance control are built in, how many
 requests were sent and refused, and the last command, its result and the
 frame sent. A "Network" table shows the soft-AP and the home-network station
 (state, SSID, IP address, RSSI, the access point's BSSID and channel,
 hostname) with a link to the WiFi settings, and a "Firmware" table the
 running version and OTA state. Over the home network
 the same page is at `http://cobra-bridge.local/`.
+
+The footer names the two restart requests, `POST /api/restart` and
+`POST /api/restart?hard=1` (text only, no buttons).
 
 The top of the page also shows the status LED's current state in words
 (for example `LED: green (remote answering)`), so the page and the light can
@@ -716,7 +907,7 @@ are ignored; blank lines are ignored). Lines over 32 bytes are rejected.
 
 | Command | Reply |
 |---|---|
-| `snapshot` | `bridge`, `remote`, one `usbdev` per USB device, one `module` per module, `modules_end` |
+| `snapshot` | `bridge`, `remote`, `show`, one `usbdev` per USB device, one `fired` per channel read, one `module` per module, `modules_end` |
 | `frames` | one `frame` per logged frame (up to 50, oldest first), then `frames_end` |
 | `ping` | `pong` |
 | anything else | `{"t":"error","msg":"unknown command","cmd":"..."}` (or `"command too long"`) |
@@ -729,7 +920,9 @@ are ignored; blank lines are ignored). Lines over 32 bytes are rejected.
   `remote` and `module` line with the last one sent (leaving out uptime, ages
   and frame counters, which change all the time) and sends the ones that
   changed. If a module was added or removed, it sends the whole module list
-  and `modules_end` again.
+  and `modules_end` again. The `show` line changes about every 100 ms while
+  a script plays; it is sent at most 5 times a second (in practice at each
+  check, about 4).
 - **Heartbeat:** a `bridge` line at least every 5 s, so a client can tell a
   dead link (nothing for 15 s) from a quiet one.
 
@@ -775,6 +968,17 @@ last 0x41 as hex, meaning mostly unknown; for diffing), `status_age_ms`;
 
 ```
 {"t":"remote","type":1,"type_name":"18R2","fw":"6.1.9r","channel":0,"mode":"TEST","mode_raw":1,"battery":9,"status_hex":"00 00 00 00 01 00 65 c3","status_age_ms":400,"hb":{"device":0,"module":2,"fired":0,"extra":32}}
+```
+
+**show**: script progress from the remote's 0x46 frames (see "Script
+progress" under "Control"). `running` (a 0x46 within the last second),
+`script` (id the bridge last sent play for, or null), `elapsed_cs`
+(hundredths of a second), `next_event` (null when finished), `age_ms` since
+the last 0x46, `count` (0x46 frames since the USB open), `raw` (the last
+0x46 in hex). The numbers are null, and `raw` null, before any 0x46.
+
+```
+{"t":"show","running":true,"script":0,"elapsed_cs":483,"next_event":3,"age_ms":40,"count":48,"raw":"46 13 01 01 00 00 01 e3 00 00 03 00 00 00 00 00 05 57 9e"}
 ```
 
 **module** (one per module): `id`, `type` (`18M`, `36M`, ..., `WSQP`,

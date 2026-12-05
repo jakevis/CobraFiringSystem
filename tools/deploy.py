@@ -508,6 +508,8 @@ def build_parser():
     p.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for reboot + verification "
                                                                 "(default %(default)s)")
     p.add_argument("--status", action="store_true", help="print the board's status (GET /api/status) and exit")
+    p.add_argument("--restart", action="store_true", help="restart the board (POST /api/restart) and exit")
+    p.add_argument("--hard-restart", action="store_true", help="full chip reset, like pressing RESET, and exit")
     p.add_argument("--frames", action="store_true", help="with --status: also print the raw frame log")
     p.add_argument("--json", action="store_true", help="with --status: print the raw JSON lines")
     p.add_argument("--selftest", action="store_true", help="run offline self-checks (fake board on 127.0.0.1)")
@@ -519,6 +521,12 @@ def main(argv=None):
     try:
         if args.selftest:
             return selftest()
+        if args.restart or args.hard_restart:
+            import urllib.request
+            req = urllib.request.Request("http://%s/api/restart%s" % (args.host, "?hard=1" if args.hard_restart else ""),
+                                         data=b"", method="POST")
+            print(urllib.request.urlopen(req, timeout=8).read().decode().strip())
+            return 0
         if args.status:
             return show_status(args.host, frames=args.frames, raw=args.json)
         if not args.no_build:

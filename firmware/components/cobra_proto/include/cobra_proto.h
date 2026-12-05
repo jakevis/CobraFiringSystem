@@ -43,6 +43,21 @@ extern "C" {
 #define COBRA_TX_REFRESH  0x63
 #define COBRA_TX_STATUS   0x66
 #define COBRA_TX_MODULE   0x6C
+/* Script and fired-cue reads (host-to-remote.md section 3; firmware 6.1 forms). */
+#define COBRA_TX_SCRIPT_NEXT 0x48   /* script id (0xFF = first) -> 0x44 */
+#define COBRA_TX_EVENT_NEXT  0x49   /* script id, event index BE16 (0xFFFF = first) -> 0x65 */
+#define COBRA_TX_GROUP_NAME  0x50   /* script, group number -> 0x50 */
+#define COBRA_TX_FIRED       0x6B   /* channel 0-199 -> 0x42: 1 byte below remote fw 7.0 (verified on 6.1.9),
+                                       BE16 from 7.0 (an ASSUMPTION); build it with cobra_fired_request() */
+#define COBRA_TX_FIRED_NEXT  0x6D   /* channel, 0xFF = first -> 0x42 */
+
+/* Inbound replies to those. */
+#define COBRA_RX_FIRED   0x42
+#define COBRA_RX_SCRIPT  0x44
+#define COBRA_RX_GROUP   0x50
+#define COBRA_RX_EVENT   0x65
+/* Sent by the remote by itself while a script plays (see cobra_decode_progress()). */
+#define COBRA_RX_PROGRESS 0x46
 
 /*
  * Settings messages (host-to-remote.md section 4, payloads for firmware
@@ -55,6 +70,11 @@ extern "C" {
 #define COBRA_TX_SET_MODULE_MODE    0x27   /* module address BE16, mode 0-4 or 8-12 */
 #define COBRA_TX_SET_MODULE_CHANNEL 0x80   /* module address BE16, channel BE16 0-199, bank 0-4 */
 #define COBRA_TX_SET_FLASH_CUES     0x81   /* module address BE16, enabled 0/1 */
+/* Script attributes and module disable (host-to-remote.md section 5), also the settings class. */
+#define COBRA_TX_SET_DISABLE_GROUP  0x28   /* group, script, flag 0/1 (1 = disable, inferred) */
+#define COBRA_TX_SET_DEADMAN        0x29   /* script, source 0, 1-18, 23 or 29 */
+#define COBRA_TX_SET_TIMECODE       0x2A   /* script, source 0-2 */
+#define COBRA_TX_SET_MODULE_DISABLE 0x32   /* module address BE16, flag 0/1 (1 = disable, inferred) */
 
 #define COBRA_SET_CHANNEL_MAX  199
 #define COBRA_SET_BANK_MAX     4
@@ -73,12 +93,34 @@ extern "C" {
 #define COBRA_TX_FIRE_DISABLE   0x25   /* 1 byte: 1 = disable all firing, 0 = allow */
 #define COBRA_TX_FIRE_CUES      0x67   /* channel BE16 0-199, cue mask c0 c1 c2 (24-bit LE, cues 1-18, >= 1 cue) */
 #define COBRA_TX_STOP           0x71   /* no payload: stop the running script */
+/* Script control (host-to-remote.md section 7, fw >= 610 forms where they differ). */
+#define COBRA_TX_STEP           0x64   /* no payload: step to the next event (fires it) */
+#define COBRA_TX_PLAY_LEGACY    0x68   /* script, paused 0/1 */
+#define COBRA_TX_PAUSE          0x69   /* no payload */
+#define COBRA_TX_RESUME         0x70   /* no payload */
+#define COBRA_TX_JUMP_TIME      0x72   /* time BE32 (unit unverified: see README) */
+#define COBRA_TX_JUMP_EVENT     0x73   /* row BE16, 0, script */
+#define COBRA_TX_ALT1           0x74   /* no payload: alternate event 1 */
+#define COBRA_TX_ALT2           0x75   /* no payload: alternate event 2 */
+#define COBRA_TX_PLAY           0x78   /* script, paused 0/1, row BE16, event type 0 */
+
+/*
+ * Maintenance messages (host-to-remote.md section 8). Fourth class: only built
+ * with COBRA_TX_AUTH_MAINT, and only when the firmware was built with
+ * COBRA_MAINT_ENABLED=1 (Kconfig BRIDGE_CONTROL_MAINT).
+ */
+#define COBRA_TX_REBOOT         0x24   /* no payload: reboot the remote (`24 24`) */
+#define COBRA_TX_CLEAR_SCRIPTS  0x77   /* no payload: erase every script on the remote (`77 77`) */
+
+#define COBRA_SCRIPT_ID_MAX 0xFE       /* 0xFF is the walk's "first" / "end" marker */
 
 #define COBRA_FIRE_CUES     18
 #define COBRA_FIRE_CUE_MASK 0x3FFFFu   /* cue n = bit n-1 */
 
 #define COBRA_MODULE_START 0xFFFE
 #define COBRA_MODULE_END   0xFFFF
+
+struct cobra_devinfo_s;
 
 uint8_t cobra_checksum(const uint8_t *data, size_t len);
 
@@ -176,20 +218,22 @@ typedef enum {
     COBRA_TX_REFUSED_VALUE,    /* a field out of range (0x31 flag > 1, settings and firing fields) */
     COBRA_TX_NO_ROOM,          /* output buffer too small */
     COBRA_TX_REFUSED_UNAUTHORISED, /* settings / firing opcode without its own COBRA_TX_AUTH_* flag */
-    COBRA_TX_REFUSED_DISABLED, /* settings / firing opcode, but that class is compiled out */
+    COBRA_TX_REFUSED_DISABLED, /* settings / firing / maintenance opcode, but that class is compiled out */
 } cobra_tx_result_t;
 
 typedef enum {
     COBRA_CLASS_NONE = 0,      /* not in the table: never sent */
     COBRA_CLASS_READ,          /* read-only queries and acknowledgements */
     COBRA_CLASS_SETTINGS,      /* the four settings messages above */
-    COBRA_CLASS_FIRING,        /* the five firing messages above */
+    COBRA_CLASS_FIRING,        /* the firing and script-control messages above */
+    COBRA_CLASS_MAINT,         /* reboot, clear scripts */
 } cobra_tx_class_t;
 
 /* Flags for cobra_build_tx_auth(). */
 #define COBRA_TX_AUTH_NONE     0u
 #define COBRA_TX_AUTH_SETTINGS 1u   /* the caller is the control path, for a settings message */
 #define COBRA_TX_AUTH_FIRING   2u   /* the caller is the control path, for a firing message */
+#define COBRA_TX_AUTH_MAINT    4u   /* the caller is the control path, for a maintenance message */
 
 /*
  * The only way to produce an outbound frame. Checks the compile-time policy
@@ -207,6 +251,30 @@ cobra_tx_result_t cobra_build_tx_auth(uint8_t op, const uint8_t *payload, size_t
 cobra_tx_class_t cobra_tx_class(uint8_t op);
 bool cobra_settings_enabled(void);       /* built with COBRA_SETTINGS_ENABLED=1 */
 bool cobra_firing_enabled(void);         /* built with COBRA_FIRING_ENABLED=1 */
+bool cobra_maint_enabled(void);          /* built with COBRA_MAINT_ENABLED=1 */
+
+/*
+ * Remote firmware gates. Some messages only do something on newer remote
+ * firmware (0x80 and 0x81: 7.2.0 and later; COBRA's app hides them below).
+ * cobra_tx_fw_check() returns true if `op` may be sent to a remote reporting
+ * `d` (NULL = device info not received yet). On false, `why` (may be NULL)
+ * gets a sentence such as "needs remote firmware 7.2 or later (remote
+ * reports 6.1.9)". Opcodes without a gate always pass.
+ */
+bool cobra_tx_min_fw(uint8_t op, uint8_t *major, uint8_t *minor, uint8_t *rev);
+bool cobra_fw_at_least(const struct cobra_devinfo_s *d, uint8_t major, uint8_t minor, uint8_t rev);
+bool cobra_tx_fw_check(uint8_t op, const struct cobra_devinfo_s *d, char *why, size_t cap);
+
+/*
+ * 0x6B payload for `channel` on a remote reporting `d` (NULL = not known yet).
+ * Verified on 6.1.9: the remote reads ONE channel byte (`6b 00 02` was
+ * answered for channel 0). Below COBRA_FIRED_WIDE_FW_MAJOR.0.0 (and when the
+ * firmware is not known) the 1-byte form is built; from 7.0.0 the BE16 form,
+ * an ASSUMPTION (which newer version switched, if any, is not known).
+ * Returns the payload length (1 or 2).
+ */
+#define COBRA_FIRED_WIDE_FW_MAJOR 7
+size_t cobra_fired_request(uint16_t channel, const struct cobra_devinfo_s *d, uint8_t out[2]);
 const char *cobra_tx_result_str(cobra_tx_result_t r);
 const char *cobra_tx_name(uint8_t op);   /* "?" if not in the policy table */
 const char *cobra_rx_name(uint8_t type); /* "?" if unknown */
@@ -233,7 +301,23 @@ typedef struct {
 } cobra_status_t;
 bool cobra_decode_status(const uint8_t *f, size_t n, cobra_status_t *out);
 
+/*
+ * Script state from a decoded 0x41 (remote-to-host.md 3.2): mode byte bits
+ * 0x10 started, 0x20 running, 0x40 awaiting timecode, 0x80 awaiting deadman;
+ * raw[8]/raw[9] alternate event 1/2 fired numbers (inferred from the app's
+ * names); raw[10-11] the app's "EventIndex", read little-endian as the app
+ * does (layout unknown). Returns true if a script is started or running.
+ */
 typedef struct {
+    bool started, running, awaiting_timecode, awaiting_deadman;
+    bool have_alt;          /* raw[8], raw[9] present */
+    uint8_t alt1, alt2;
+    bool have_event_index;  /* raw[10], raw[11] present */
+    uint16_t event_index;
+} cobra_script_state_t;
+bool cobra_status_script(const cobra_status_t *st, cobra_script_state_t *out);
+
+typedef struct cobra_devinfo_s {
     uint8_t device_type;  /* raw[4]: 1 = 18R2 */
     uint8_t fw_major, fw_minor, fw_rev; /* raw[5..7] */
     char fw_sub;          /* raw[8], an ASCII character */
@@ -263,6 +347,158 @@ typedef struct {
 } cobra_module_t;
 bool cobra_decode_module(const uint8_t *f, size_t n, cobra_module_t *out);
 const char *cobra_module_type_name(cobra_module_type_t t);
+
+/* ------------------------------------------------------------ fired cues */
+
+/*
+ * 0x42 fired cues (remote-to-host.md 3.3). Layouts, told apart by length:
+ *   frame == 14 bytes: channel raw[4],        fired raw[5-7], last raw[8-10],
+ *                      raw[11-12] unknown (0 so far). Seen on fw 6.1.9:
+ *                      `42 0e 01 01 00 00 .. 00 52` (channel 0); the masks'
+ *                      offsets are the documented ones shifted for the
+ *                      1-byte channel, NOT yet confirmed after a real fire.
+ *   frame == 13 or >= 15: channel BE16 raw[4-5], fired raw[6-8], last raw[9-11]
+ *                      (documented, not seen on hardware)
+ *   frame == 12 bytes: channel raw[4],        fired raw[5-7], last raw[8-10]
+ * Masks are 6 bits per byte (cues 1-6, 7-12, 13-18), as module continuity.
+ * End marker of a 0x6D walk: raw[4] == 0xFF in any layout (channels are
+ * 0-199, so 0xFF never starts a real one; seen on 6.1.9 as
+ * `42 0e 01 01 ff 00 .. 00 51`), or 0x00FF in the 2-byte layout. Works on a
+ * joined message (data[0] = raw[4]); frame length = data length + 5.
+ */
+typedef struct {
+    uint16_t channel;
+    bool end;              /* end marker: no channel data */
+    uint8_t width;         /* channel bytes: 1 or 2 */
+    uint32_t fired;        /* cue n = bit n-1 */
+    uint32_t last;
+} cobra_fired_t;
+bool cobra_decode_fired(const cobra_msg_t *m, cobra_fired_t *out);
+
+#define COBRA_FIRED_MAX 32   /* channels kept */
+
+typedef struct {
+    uint16_t channel;
+    uint32_t fired, last;
+    uint32_t heard_ms;
+} cobra_fired_entry_t;
+
+typedef struct {
+    uint8_t n;                               /* sorted by channel */
+    cobra_fired_entry_t e[COBRA_FIRED_MAX];
+    uint32_t refused;                        /* new channels not stored: table full */
+} cobra_fired_table_t;
+
+void cobra_fired_clear(cobra_fired_table_t *t);
+/* Insert or update by channel; an end marker is ignored (false). */
+bool cobra_fired_merge(cobra_fired_table_t *t, const cobra_fired_t *f, uint32_t now_ms);
+
+/* -------------------------------------------------------- script progress */
+
+/*
+ * 0x46 script progress. Verified on the real remote (fw 6.1.9): while a
+ * script plays it sends this by itself about every 100 ms, 19 bytes, e.g.
+ *   46 13 01 01 00 00 01 e3 00 00 03 00 00 00 00 00 05 57 9e
+ *   46 13 01 01 00 00 02 5b 00 ff ff 00 00 00 00 ff ff 5f 13   (finished)
+ * (script "BridgeTest": 5 events at 1.00, 2.00, 3.50, 5.00, 5.00 s, length 5.00 s).
+ *   raw[4-7]   elapsed time BE32, hundredths of a second (decoded)
+ *   raw[9-10]  next event index BE16; the event count once past the last
+ *              event; 0xFFFF = finished (decoded)
+ *   raw[8]     unknown (0 so far; maybe the high byte of a 24-bit index)
+ *   raw[11-14] unknown (0 so far)
+ *   raw[15-16] unknown BE16: 5 while running (the event count?), 0xFFFF at the end
+ *   raw[17]    unknown (0x57, 0x9d, 0x5f seen)
+ * Older docs list 0x46 as a host-side "script ping" opcode; it is (also)
+ * this inbound frame. The bridge never sends 0x46.
+ */
+#define COBRA_PROGRESS_NONE 0xFFFF   /* next_event: no next event (finished) */
+
+typedef struct {
+    uint32_t elapsed_cs;
+    uint16_t next_event;   /* COBRA_PROGRESS_NONE = none */
+} cobra_progress_t;
+bool cobra_decode_progress(const uint8_t *f, size_t n, cobra_progress_t *out);
+
+/* ---------------------------------------------------------------- scripts */
+
+/*
+ * 0x44 script header (remote-to-host.md 3.5, fw 6.1 path; verified fields:
+ * id, event count, length in hundredths, name). Decoded from the joined
+ * message (multi-fragment replies are normal).
+ */
+#define COBRA_SCRIPT_NAME_MAX  24   /* bytes kept incl. NUL */
+#define COBRA_GROUP_NAME_MAX   16
+#define COBRA_SCRIPT_GROUPS    10   /* group names asked per script (the format allows 10) */
+
+typedef struct {
+    uint8_t id;            /* 0xFF = end of list */
+    bool end;
+    int8_t button1;        /* raw[5] signed: -1 none, 0-17 = button n+1 */
+    int8_t button2;        /* raw[6]: deadman / second trigger, same coding (22 autofire, 28 external) */
+    uint16_t trig_channel; /* raw[7-8] BE16 (the app ORs the bytes; BE16 inferred) */
+    uint8_t groups;        /* raw[12] */
+    uint8_t timecode;      /* raw[15] */
+    uint16_t events;       /* raw[16-17] pyro event count */
+    uint32_t length_cs;    /* raw[18-21], step bit removed; hundredths of a second */
+    bool step;             /* raw[18-21] >= 2^24 */
+    char name[COBRA_SCRIPT_NAME_MAX];
+} cobra_script_hdr_t;
+bool cobra_decode_script(const cobra_msg_t *m, cobra_script_hdr_t *out);
+
+#define COBRA_EVENT_DESC_MAX 24
+#define COBRA_EVENT_END_ABOVE 60000u   /* event index above this ends the walk (probe.py rule) */
+
+/* 0x65 one pyro event (remote-to-host.md 3.12, verified on 6.1.9). */
+typedef struct {
+    uint8_t script;
+    uint16_t index;
+    uint32_t time_cs;      /* hundredths of a second; step bit removed */
+    bool step;             /* time >= 2^24 and index < 6000 */
+    uint16_t channel;
+    uint32_t cues;         /* cue n = bit n-1 */
+    uint8_t group;
+    uint16_t row;          /* CSV line number */
+    char desc[COBRA_EVENT_DESC_MAX];
+} cobra_script_event_t;
+bool cobra_decode_event(const cobra_msg_t *m, cobra_script_event_t *out);
+
+/* 0x50 group name: the string from raw[4]. */
+bool cobra_decode_group_name(const cobra_msg_t *m, char *out, size_t cap);
+
+/*
+ * Script store: up to COBRA_SCRIPTS_MAX scripts, COBRA_SCRIPT_EVENTS_MAX
+ * events each. More scripts or events are dropped and flagged (truncated).
+ */
+#define COBRA_SCRIPTS_MAX        8
+#define COBRA_SCRIPT_EVENTS_MAX  200
+
+typedef struct {
+    cobra_script_hdr_t hdr;
+    uint16_t stored;               /* events in the store */
+    bool events_truncated;         /* more events than COBRA_SCRIPT_EVENTS_MAX */
+    bool events_done;              /* the event walk ended (any reason) */
+    uint8_t n_groups;              /* group names read */
+    char group[COBRA_SCRIPT_GROUPS][COBRA_GROUP_NAME_MAX];
+} cobra_script_info_t;
+
+typedef struct {
+    uint8_t n;
+    bool truncated;                /* more scripts than COBRA_SCRIPTS_MAX */
+    cobra_script_info_t s[COBRA_SCRIPTS_MAX];
+} cobra_script_index_t;
+
+typedef struct {
+    cobra_script_event_t e[COBRA_SCRIPTS_MAX][COBRA_SCRIPT_EVENTS_MAX];
+} cobra_script_events_t;
+
+void cobra_scripts_clear(cobra_script_index_t *ix);
+/* Add a header (not an end marker). Returns the slot, or -1 (full: truncated set, or end marker). */
+int cobra_scripts_add(cobra_script_index_t *ix, const cobra_script_hdr_t *h);
+/* Slot of script id, or -1. */
+int cobra_scripts_find(const cobra_script_index_t *ix, uint8_t id);
+/* Store one event for slot (ev may be NULL: header-only store). False if full (flag set) or bad slot. */
+bool cobra_scripts_add_event(cobra_script_index_t *ix, cobra_script_events_t *ev, int slot,
+                             const cobra_script_event_t *e);
 
 /* ---------------------------------------------------------- acknowledgement */
 

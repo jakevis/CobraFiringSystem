@@ -24,6 +24,7 @@ typedef enum {
     CTL_RES_USB_DOWN,           /* the 18R2 is not open: nothing sent */
     CTL_RES_POLICY,             /* cobra_build_tx_auth() refused it: nothing sent */
     CTL_RES_TX_FAILED,          /* the USB write failed (on the first send: nothing sent) */
+    CTL_RES_FIRMWARE,           /* the remote's firmware is too old for this message: nothing sent */
 } ctl_res_code_t;
 
 typedef struct {

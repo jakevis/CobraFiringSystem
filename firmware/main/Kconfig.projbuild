@@ -74,14 +74,14 @@ config BRIDGE_CONTROL_SETTINGS
     bool "Settings control over HTTP (POST /api/control/send), unauthenticated"
     default y
     help
-        Lets POST /api/control/send ask the bridge to send ONE of four settings
-        messages to the remote: 0x81 flash cues, 0x23 remote channel, 0x80
-        module channel, 0x27 module mode. Nothing that arms, fires, clears,
-        uploads or reboots. There is NO authentication: anyone who can reach
-        the bridge over HTTP (home LAN or soft-AP) can send these. For bench
-        testing on a trusted network only. When off (and firing control is
-        off too), the endpoint answers 404; the protocol policy refuses the
-        four opcodes.
+        Lets POST /api/control/send ask the bridge to send ONE settings
+        message to the remote: 0x81 flash cues, 0x23 remote channel, 0x80
+        module channel, 0x27 module mode, 0x28 disable group, 0x29 script
+        deadman, 0x2A script timecode, 0x32 module disable. There is NO
+        authentication: anyone who can reach the bridge over HTTP (home LAN
+        or soft-AP) can send these. For bench testing on a trusted network
+        only. When off (and the other control classes are off too), the
+        endpoint answers 404; the protocol policy refuses these opcodes.
 
 config BRIDGE_CONTROL_FIRING
     bool "Firing control over HTTP (POST /api/control/send), unauthenticated"
@@ -89,12 +89,24 @@ config BRIDGE_CONTROL_FIRING
     help
         Lets POST /api/control/send ask the bridge to send ONE firing-class
         message to the remote: 0x21 TEST mode, 0x22 ARM/FIRE mode, 0x67 fire
-        cues (channel 0-199, cues 1-18), 0x71 stop, 0x25 fire disable. Sent
-        straight to the remote: the bridge does not check that the remote is
-        armed and asks for no confirmation. There is NO authentication:
-        anyone who can reach the bridge over HTTP (home LAN or soft-AP) can
-        fire. For bench testing on a trusted network only (modules on a
-        bench, no live product). When off, the protocol policy refuses the
-        five opcodes.
+        cues (channel 0-199, cues 1-18), 0x25 fire disable, and the script
+        controls 0x78 / 0x68 play, 0x69 pause, 0x70 resume, 0x71 stop, 0x64
+        step, 0x72 jump to time, 0x73 jump to event, 0x74 / 0x75 alternate
+        events. Sent straight to the remote: the bridge does not check that
+        the remote is armed and asks for no confirmation. The remote itself
+        cannot be armed over USB (verified on 6.1.9): a person arms it at the
+        remote. There is NO authentication: anyone who can reach the bridge
+        over HTTP (home LAN or soft-AP) can fire an armed remote. For bench
+        testing on a trusted network only. When off, the protocol policy
+        refuses these opcodes.
+
+config BRIDGE_CONTROL_MAINT
+    bool "Maintenance control over HTTP (reboot remote, clear scripts), unauthenticated"
+    default y
+    help
+        Lets POST /api/control/send ask the bridge to send 0x24 (reboot the
+        remote) or 0x77 (erase ALL scripts on the remote; the request must
+        carry "confirm":"erase"). There is NO authentication. When off, the
+        protocol policy refuses both opcodes.
 
 endmenu

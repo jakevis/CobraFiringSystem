@@ -14,7 +14,13 @@
  *   GET  /api/frames    raw frame log as newline-delimited JSON
  *   GET  /api/version   running firmware (ota.c)
  *   POST /api/ota       signed firmware update (ota.c)
+ *   POST /api/restart   restart the bridge; ?hard=1 full chip reset (ota.c)
  *   POST /api/control/send   one control message (only with BRIDGE_CONTROL_SETTINGS or _FIRING)
+ *   OPTIONS /api/...    CORS preflight (204), every /api path except /api/ota
+ *
+ * CORS: every /api/... response except /api/ota (errors included) carries
+ * Access-Control-Allow-Origin: *, so a browser build of the phone app can
+ * use the API from any origin. The WiFi forms (/wifi, /wifi/forget) do not.
  *
  * Nothing here includes usb_bridge.h and nothing here transmits.
  * POST /api/control/send parses the request (control.c) and hands it to the
@@ -191,6 +197,44 @@ static const char *wifi_change_refused(httpd_req_t *req)
     return NULL;
 }
 
+/* ---------------------------------------------------------------------- CORS */
+
+void web_cors(httpd_req_t *req)
+{
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+}
+
+/* /api/ota (and below): no CORS, no preflight answer. */
+static bool is_ota_uri(const char *uri)
+{
+    return !strncmp(uri, "/api/ota", 8) && (uri[8] == 0 || uri[8] == '/' || uri[8] == '?');
+}
+
+static bool is_api_uri(const char *uri)
+{
+    return !strncmp(uri, "/api/", 5) && !is_ota_uri(uri);
+}
+
+/* OPTIONS /api/...: the preflight a browser sends before a POST with a JSON body. */
+static esp_err_t api_options(httpd_req_t *req)
+{
+    if (!is_api_uri(req->uri)) return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, NULL);
+    web_cors(req);
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type");
+    httpd_resp_set_hdr(req, "Access-Control-Max-Age", "600");
+    httpd_resp_set_status(req, "204 No Content");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+/* 404 / 405 under /api/ (GET on a POST-only path; an unknown /api/ path is a 405 too, as OPTIONS /api/...
+   matches every path): with CORS, so the app sees the status. */
+static esp_err_t api_err(httpd_req_t *req, httpd_err_code_t err)
+{
+    if (is_api_uri(req->uri)) web_cors(req);
+    return httpd_resp_send_err(req, err, NULL);
+}
+
 /* --------------------------------------------------------------------- pages */
 
 typedef struct {
@@ -315,6 +359,7 @@ static void api_free(api_buf_t *b)
 
 static esp_err_t api_status_get(httpd_req_t *req)
 {
+    web_cors(req);
     wifi_sta_refresh();
     api_buf_t b;
     if (!api_alloc(&b)) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
@@ -331,6 +376,7 @@ static esp_err_t api_status_get(httpd_req_t *req)
 
 static esp_err_t api_frames_get(httpd_req_t *req)
 {
+    web_cors(req);
     api_buf_t b;
     if (!api_alloc(&b)) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
     bridge_state_snapshot(b.snap);
@@ -342,9 +388,44 @@ static esp_err_t api_frames_get(httpd_req_t *req)
     return end_chunks(req, &c);
 }
 
+/* GET /api/scripts: the script store (read from the remote at connect and on {"cmd":"scripts"}). */
+static size_t fetch_events(void *ctx, int slot, cobra_script_event_t *out, size_t max)
+{
+    (void)ctx;
+    size_t n = 0;
+    cobra_script_events_t *ev = script_store_lock();   /* copy one script under the lock, send without it */
+    if (ev && slot >= 0 && slot < COBRA_SCRIPTS_MAX) {
+        n = max < COBRA_SCRIPT_EVENTS_MAX ? max : COBRA_SCRIPT_EVENTS_MAX;
+        memcpy(out, ev->e[slot], n * sizeof(*out));
+    }
+    script_store_unlock();
+    return n;
+}
+
+static esp_err_t api_scripts_get(httpd_req_t *req)
+{
+    web_cors(req);
+    api_buf_t b;
+    if (!api_alloc(&b)) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+    cobra_script_event_t *buf = malloc(sizeof(cobra_script_event_t) * COBRA_SCRIPT_EVENTS_MAX);
+    if (!buf) {
+        api_free(&b);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+    }
+    bridge_state_snapshot(b.snap);
+    httpd_resp_set_type(req, "application/x-ndjson");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    chunk_ctx_t c = { .req = req, .failed = false };
+    api_scripts_lines(b.snap, fetch_events, NULL, buf, COBRA_SCRIPT_EVENTS_MAX, b.line, BLEJ_LINE_MAX + 1,
+                      send_chunk, &c);
+    free(buf);
+    api_free(&b);
+    return end_chunks(req, &c);
+}
+
 /* ------------------------------------------------------------ bench control */
 
-#if CONFIG_BRIDGE_CONTROL_SETTINGS || CONFIG_BRIDGE_CONTROL_FIRING
+#if CONFIG_BRIDGE_CONTROL_SETTINGS || CONFIG_BRIDGE_CONTROL_FIRING || CONFIG_BRIDGE_CONTROL_MAINT
 static esp_err_t control_reply(httpd_req_t *req, const char *status, const api_ctl_reply_t *r)
 {
     char body[512];
@@ -352,6 +433,7 @@ static esp_err_t control_reply(httpd_req_t *req, const char *status, const api_c
     httpd_resp_set_status(req, status);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    web_cors(req);
     return httpd_resp_send(req, body, (ssize_t)n);
 }
 
@@ -398,10 +480,12 @@ static esp_err_t control_send_post(httpd_req_t *req)
     const char *cmd = ctl_cmd_name(cr.cmd.kind);
     unsigned auth = ctl_cmd_auth(cr.cmd.kind);
     if ((auth == COBRA_TX_AUTH_SETTINGS && !cobra_settings_enabled()) ||
-        (auth == COBRA_TX_AUTH_FIRING && !cobra_firing_enabled()))
+        (auth == COBRA_TX_AUTH_FIRING && !cobra_firing_enabled()) ||
+        (auth == COBRA_TX_AUTH_MAINT && !cobra_maint_enabled()))
         return control_refuse(req, src, "403 Forbidden", cmd_text, cmd, "disabled",
-                              auth == COBRA_TX_AUTH_FIRING ? "firing control is not built into this firmware"
-                                                           : "settings control is not built into this firmware");
+                              auth == COBRA_TX_AUTH_FIRING  ? "firing control is not built into this firmware"
+                              : auth == COBRA_TX_AUTH_MAINT ? "maintenance control is not built into this firmware"
+                                                            : "settings control is not built into this firmware");
     ctl_result_t res;
     ctl_slot_rc_t rc = ctl_slot_submit(&cr, &res);
     if (rc == CTL_SLOT_BUSY)
@@ -436,7 +520,8 @@ static esp_err_t control_send_post(httpd_req_t *req)
     };
     const char *status = res.code == CTL_RES_SENT ? "200 OK"
                          : res.code == CTL_RES_USB_DOWN ? "503 Service Unavailable"
-                         : res.code == CTL_RES_TX_FAILED ? "502 Bad Gateway" : "500 Internal Server Error";
+                         : res.code == CTL_RES_TX_FAILED ? "502 Bad Gateway"
+                         : res.code == CTL_RES_FIRMWARE ? "412 Precondition Failed" : "500 Internal Server Error";
     return control_reply(req, status, &r);
 }
 #endif
@@ -447,7 +532,8 @@ void web_start(void)
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;          /* ECDSA verify in POST /api/ota */
-    cfg.max_uri_handlers = 12;
+    cfg.max_uri_handlers = 16;      /* 12 used: 9 here (OPTIONS /api/... and control/send included), 3 in ota.c */
+    cfg.uri_match_fn = httpd_uri_match_wildcard;   /* for OPTIONS /api/...; the other URIs have no wildcard */
     cfg.lru_purge_enable = true;    /* a stale browser socket must not lock deploy.py out */
     cfg.recv_wait_timeout = 10;
     httpd_handle_t server = NULL;
@@ -459,12 +545,16 @@ void web_start(void)
         { .uri = "/wifi/forget", .method = HTTP_POST, .handler = wifi_forget_post },
         { .uri = "/api/status", .method = HTTP_GET, .handler = api_status_get },
         { .uri = "/api/frames", .method = HTTP_GET, .handler = api_frames_get },
-#if CONFIG_BRIDGE_CONTROL_SETTINGS || CONFIG_BRIDGE_CONTROL_FIRING
-        /* Not registered when both options are off: the server answers 404. */
+        { .uri = "/api/scripts", .method = HTTP_GET, .handler = api_scripts_get },
+        { .uri = "/api/*", .method = HTTP_OPTIONS, .handler = api_options },
+#if CONFIG_BRIDGE_CONTROL_SETTINGS || CONFIG_BRIDGE_CONTROL_FIRING || CONFIG_BRIDGE_CONTROL_MAINT
+        /* Not registered when all three options are off: the server answers 404. */
         { .uri = "/api/control/send", .method = HTTP_POST, .handler = control_send_post },
 #endif
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++)
         ESP_ERROR_CHECK(httpd_register_uri_handler(server, &uris[i]));
-    ota_register(server);           /* POST /api/ota, GET /api/version */
+    ota_register(server);           /* POST /api/ota, GET /api/version, POST /api/restart */
+    ESP_ERROR_CHECK(httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, api_err));
+    ESP_ERROR_CHECK(httpd_register_err_handler(server, HTTPD_405_METHOD_NOT_ALLOWED, api_err));
 }

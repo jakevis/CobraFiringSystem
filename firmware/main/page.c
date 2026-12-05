@@ -286,6 +286,9 @@ static void render_control(out_t *o, const bridge_state_t *s, uint32_t now)
     outf(o, "<tr><th>firing control</th><td>%s</td></tr>",
          c->firing ? "<span class=w>ENABLED, no authentication, no armed check</span> (POST /api/control/send)"
                    : "no (not built in)");
+    outf(o, "<tr><th>maintenance</th><td>%s</td></tr>",
+         c->maint ? "<span class=w>ENABLED, no authentication</span> (reboot remote, clear all scripts)"
+                  : "no (not built in)");
     outf(o, "<tr><th>requests</th><td>%" PRIu32 " sent, %" PRIu32 " refused</td></tr>", c->accepted, c->refused);
     if (c->have_last) {
         char t[24];
@@ -302,9 +305,12 @@ static void render_control(out_t *o, const bridge_state_t *s, uint32_t now)
         outf(o, "<tr><th>last command</th><td>none since boot</td></tr>");
     }
     outf(o, "</table><small>Settings: flash cues (0x81), remote channel (0x23), module channel (0x80), module "
-            "mode (0x27). Firing (bench only): TEST/ARM mode (0x21/0x22), fire cues (0x67), stop (0x71), fire "
-            "disable (0x25), sent straight to the remote. Refresh (0x63) then a module walk. Anyone on this "
-            "network can use it.</small>");
+            "mode (0x27), group disable (0x28), deadman (0x29), timecode (0x2A), module disable (0x32). Firing "
+            "(bench only): TEST/ARM mode (0x21/0x22), fire cues (0x67), stop (0x71), fire disable (0x25), play "
+            "(0x78/0x68), pause (0x69), resume (0x70), step (0x64), jump (0x72/0x73), alternates (0x74/0x75). "
+            "Maintenance: reboot remote (0x24), clear all scripts (0x77). Reads: fired cues (0x6B/0x6D), "
+            "scripts, refresh. All sent straight to the remote. The remote ignores the USB arm command: a "
+            "person at the remote always arms. Anyone on this network can use it.</small>");
 }
 
 static void render_firmware(out_t *o, const bridge_state_t *s)
@@ -401,8 +407,8 @@ void page_render(const bridge_state_t *s, uint32_t now, page_write_fn write, voi
     page_head(o, "cobra bridge", true);
     fmt_time(t, sizeof(t), now);
     outf(o, "<b>COBRA 18R2 bridge</b> &middot; milestone 1, %s &middot; uptime %s s",
-         s->ctl.firing     ? "status + <span class=w>FIRING and settings control (no auth)</span>"
-         : s->ctl.enabled ? "read-only status + <span class=w>settings control (no auth)</span>"
+         s->ctl.firing     ? "status + <span class=w>FIRING, script and settings control (no auth)</span>"
+         : s->ctl.enabled ? "status + <span class=w>bench control (no auth)</span>"
                           : "read-only", t);
     outf(o, "<br>firmware ");
     out_attr(o, s->fw.version[0] ? s->fw.version : "?", sizeof(s->fw.version));
@@ -451,7 +457,36 @@ void page_render(const bridge_state_t *s, uint32_t now, page_write_fn write, voi
     if (s->have_notice)
         outf(o, "<tr><th>last 0x30 flags</th><td>device %u, module %u, fired %u, byte 7 0x%02X</td></tr>",
              s->notice.device, s->notice.module, s->notice.fired, s->notice.extra);
+    cobra_script_state_t ss;
+    if (s->have_status && cobra_status_script(&s->status, &ss)) {
+        outf(o, "<tr><th>script</th><td class=w>%s%s%s</td></tr>", ss.running ? "running" : "started (not running)",
+             ss.awaiting_timecode ? ", awaiting timecode" : "", ss.awaiting_deadman ? ", awaiting deadman" : "");
+        if (ss.have_event_index)
+            outf(o, "<tr><th>script detail</th><td>event index %u (layout unverified), alternates %u / %u</td></tr>",
+                 ss.event_index, ss.alt1, ss.alt2);
+    }
     outf(o, "</table>");
+
+    /* Script progress: the remote's own 0x46 frames while a script plays. */
+    const show_status_t *sh = &s->show;
+    outf(o, "<h2>Script progress</h2><table><tr><th>running</th><td>%s</td></tr>",
+         show_running(sh, now) ? "<b class=w>yes</b>" : sh->count ? "no" : "no (no 0x46 since the USB open)");
+    if (sh->have_script) outf(o, "<tr><th>script</th><td>%u <small>(as sent in play)</small></td></tr>", sh->script);
+    if (sh->count) {
+        if (sh->decoded) {
+            outf(o, "<tr><th>elapsed</th><td>%" PRIu32 ".%02" PRIu32 " s</td></tr><tr><th>next event</th><td>",
+                 sh->p.elapsed_cs / 100, sh->p.elapsed_cs % 100);
+            if (sh->p.next_event == COBRA_PROGRESS_NONE) outf(o, "none (finished)</td></tr>");
+            else outf(o, "%u</td></tr>", sh->p.next_event);
+        }
+        fmt_time(t, sizeof(t), now - sh->t_ms);
+        outf(o, "<tr><th>last 0x46</th><td>%s s ago, %" PRIu32 " since the USB open</td></tr>"
+                "<tr><th>last frame</th><td><code>", t, sh->count);
+        for (unsigned i = 0; i < sh->raw_n && i < SHOW_RAW_MAX; i++) outf(o, i ? " %02x" : "%02x", sh->raw[i]);
+        outf(o, "</code></td></tr>");
+    }
+    outf(o, "</table><small>Elapsed time (bytes 4-7) and next event (bytes 9-10) are decoded; the other bytes "
+            "are unknown. At most one 0x46 a second goes into the frame log.</small>");
 
     /* Modules: merged by id; entries not heard for 30 s stay, dimmed, until 5 min. */
     outf(o, "<h2>Modules</h2>");
@@ -489,6 +524,59 @@ void page_render(const bridge_state_t *s, uint32_t now, page_write_fn write, voi
             "Dimmed rows have not been heard for %u s or more: they show the last values heard and are "
             "removed after %u minutes.</small>",
          (unsigned)(COBRA_MODULE_STALE_MS / 1000), (unsigned)(COBRA_MODULE_DROP_MS / 60000));
+
+    /* Fired cues: 0x42 replies to 0x6B / 0x6D walks. */
+    outf(o, "<h2>Fired cues</h2>%u channel(s)", s->fired.n);
+    if (s->fired_walk_running) outf(o, " &middot; walk in progress");
+    else if (s->fired_walk_t_ms) {
+        fmt_time(t, sizeof(t), now - s->fired_walk_t_ms);
+        outf(o, " &middot; last walk %s s ago, %u repl%s (", t, s->fired_walk_replies,
+             s->fired_walk_replies == 1 ? "y" : "ies");
+        out_attr(o, s->fired_walk_end, sizeof(s->fired_walk_end));
+        outf(o, ")");
+    }
+    outf(o, "<table><tr><th>channel</th><th>fired</th><th>last fired</th><th>heard</th></tr>");
+    for (unsigned i = 0; i < s->fired.n && i < COBRA_FIRED_MAX; i++) {
+        const cobra_fired_entry_t *e = &s->fired.e[i];
+        char f[64], l[64];
+        continuity(f, sizeof(f), e->fired);
+        continuity(l, sizeof(l), e->last);
+        outf(o, "<tr><td>%u</td><td>%s</td><td>%s</td><td>%" PRIu32 " s ago</td></tr>", e->channel, f, l,
+             (now - e->heard_ms) / 1000);
+    }
+    if (!s->fired.n) outf(o, "<tr><td colspan=4>none read yet</td></tr>");
+    outf(o, "</table>");
+
+    /* Scripts: headers only here; events at GET /api/scripts. */
+    outf(o, "<h2>Scripts</h2>%u script(s)%s", s->scripts.n, s->scripts.truncated ? " <span class=w>(more on the "
+                                                                                    "remote, not kept)</span>" : "");
+    if (s->scripts_running) outf(o, " &middot; read in progress");
+    else if (s->scripts_t_ms) {
+        fmt_time(t, sizeof(t), now - s->scripts_t_ms);
+        outf(o, " &middot; read %s s ago (", t);
+        out_attr(o, s->scripts_end, sizeof(s->scripts_end));
+        outf(o, ")");
+    }
+    outf(o, "<table><tr><th>id</th><th>name</th><th>trigger</th><th>events</th><th>length (s)</th>"
+            "<th>groups</th><th>events read</th></tr>");
+    for (unsigned i = 0; i < s->scripts.n && i < COBRA_SCRIPTS_MAX; i++) {
+        const cobra_script_info_t *si = &s->scripts.s[i];
+        const cobra_script_hdr_t *h = &si->hdr;
+        outf(o, "<tr><td>%u</td><td>", h->id);
+        out_attr(o, h->name, sizeof(h->name));
+        outf(o, "</td><td>channel %u", h->trig_channel);
+        if (h->button1 >= 0) outf(o, ", button %d", h->button1 + 1);
+        outf(o, "</td><td>%u%s</td><td>%" PRIu32 ".%02" PRIu32 "</td><td>", h->events, h->step ? " (step)" : "",
+             h->length_cs / 100, h->length_cs % 100);
+        for (unsigned g = 0; g < si->n_groups && g < COBRA_SCRIPT_GROUPS; g++) {
+            if (g) outf(o, ", ");
+            out_attr(o, si->group[g], COBRA_GROUP_NAME_MAX);
+        }
+        if (!si->n_groups) outf(o, "%u", h->groups);
+        outf(o, "</td><td>%u%s</td></tr>", si->stored, si->events_truncated ? " <span class=w>(truncated)</span>" : "");
+    }
+    if (!s->scripts.n) outf(o, "<tr><td colspan=7>none read</td></tr>");
+    outf(o, "</table><small>Events: <a href=/api/scripts>/api/scripts</a>.</small>");
 
     /* Counters */
     outf(o, "<h2>Counters</h2><table><tr><th>rx frames</th><td>%" PRIu32 "</td><th>tx frames</th><td>%" PRIu32
@@ -553,6 +641,8 @@ void page_render(const bridge_state_t *s, uint32_t now, page_write_fn write, voi
         if (f->len > LOG_FRAME_BYTES) outf(o, "... (%u bytes)", f->len);
         outf(o, "</code></td></tr>");
     }
-    outf(o, "</table></body></html>");
+    outf(o, "</table><p><small>Restart the bridge: <code>POST /api/restart</code> (USB taken down cleanly, then a "
+            "restart in 1 s); <code>POST /api/restart?hard=1</code> (full chip reset, as the RESET button)."
+            "</small></p></body></html>");
     flush_out(o);
 }

@@ -30,14 +30,23 @@
  * all the time (uptime, ages, frame counters), for change detection: compare
  * the cmp form, send the full form.
  */
-/* control: "settings", "firing" or "settings,firing" (the HTTP control path is built in: read_only false), or
-   "none" (read_only true). See control_word(). */
+/* control: the enabled classes ("settings", "firing", "maint", comma-joined; the HTTP control path is built
+   in: read_only false), or "none" (read_only true). See control_word(). */
 size_t blej_hello(char *out, size_t cap, const char *fw_name, const char *fw_version, uint32_t now_ms,
                   const char *control);
 size_t blej_bridge(char *out, size_t cap, const bridge_state_t *s, uint32_t now_ms, bool cmp);
 size_t blej_remote(char *out, size_t cap, const bridge_state_t *s, uint32_t now_ms, bool cmp);
 size_t blej_module(char *out, size_t cap, const cobra_module_entry_t *e, uint32_t now_ms, bool cmp);
 size_t blej_modules_end(char *out, size_t cap, const cobra_module_table_t *t);
+/* {"t":"fired","channel":2,"fired":[1,18],"last":[1],"heard_ms":...} (cues 1-based) */
+size_t blej_fired(char *out, size_t cap, const cobra_fired_entry_t *e, uint32_t now_ms, bool cmp);
+/* {"t":"show","running":true,"script":0,"elapsed_cs":483,"next_event":3,"age_ms":40,"count":48,"raw":"46 13 .."}
+   Script progress from the 0x46 frames; running = one within SHOW_RUNNING_MS. cmp leaves out age_ms and count. */
+size_t blej_show(char *out, size_t cap, const show_status_t *sh, uint32_t now_ms, bool cmp);
+/* GET /api/scripts only: script, event, scripts_end. */
+size_t blej_script(char *out, size_t cap, const cobra_script_info_t *si);
+size_t blej_event(char *out, size_t cap, const cobra_script_event_t *e);
+size_t blej_scripts_end(char *out, size_t cap, const cobra_script_index_t *ix, bool running, const char *end);
 size_t blej_frame(char *out, size_t cap, const frame_log_t *f);
 size_t blej_frames_end(char *out, size_t cap, uint32_t n);
 size_t blej_usbdev(char *out, size_t cap, const usb_dev_entry_t *e);

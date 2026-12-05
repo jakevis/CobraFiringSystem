@@ -112,6 +112,12 @@ static void test_messages(void)
     CHECK(!strcmp(control_word(&cw), "settings,firing"));
     cw.settings = false;
     CHECK(!strcmp(control_word(&cw), "firing"));
+    cw.maint = true;
+    CHECK(!strcmp(control_word(&cw), "firing,maint"));
+    cw.settings = true;
+    CHECK(!strcmp(control_word(&cw), "settings,firing,maint"));
+    cw.settings = cw.firing = false;
+    CHECK(!strcmp(control_word(&cw), "maint"));
     cw.enabled = false;
     CHECK(!strcmp(control_word(&cw), "none"));
     n = blej_hello(line, sizeof(line), "a\"b\\c\x01\xff", NULL, 0, NULL);   /* escaped, sanitised, NULL ok */
@@ -242,6 +248,117 @@ static void test_messages(void)
     char small[16];
     CHECK(blej_bridge(small, sizeof(small), &st, NOW, false) == 0 && small[0] == 0);
     CHECK(blej_pong(small, 0, 1) == 0);
+}
+
+/* Script progress (0x46): never seen, running, finished, gone quiet; worst case length. */
+static void test_show(void)
+{
+    static const uint8_t P1[] = { 0x46, 0x13, 0x01, 0x01, 0x00, 0x00, 0x01, 0xe3, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+                                  0x00, 0x00, 0x05, 0x57, 0x9e };
+    static const uint8_t P5[] = { 0x46, 0x13, 0x01, 0x01, 0x00, 0x00, 0x02, 0x5b, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00,
+                                  0x00, 0xff, 0xff, 0x5f, 0x13 };
+    show_status_t sh;
+    memset(&sh, 0, sizeof(sh));
+    size_t n = blej_show(line, sizeof(line), &sh, NOW, false);
+    CHECK(valid_line(line, n) && !strcmp(line, "{\"t\":\"show\",\"running\":false,\"script\":null,\"elapsed_cs\":null,"
+                                               "\"next_event\":null,\"age_ms\":null,\"count\":0,\"raw\":null}\n"));
+
+    sh.count = 48;
+    sh.t_ms = NOW - 40;
+    sh.raw_n = sizeof P1;
+    memcpy(sh.raw, P1, sizeof P1);
+    sh.decoded = cobra_decode_progress(P1, sizeof P1, &sh.p);
+    sh.have_script = true;
+    sh.script = 0;
+    n = blej_show(line, sizeof(line), &sh, NOW, false);
+    CHECK(valid_line(line, n) && !strcmp(line, "{\"t\":\"show\",\"running\":true,\"script\":0,\"elapsed_cs\":483,"
+                                               "\"next_event\":3,\"age_ms\":40,\"count\":48,"
+                                               "\"raw\":\"46 13 01 01 00 00 01 e3 00 00 03 00 00 00 00 00 05 57 9e\"}\n"));
+    n = blej_show(line, sizeof(line), &sh, NOW, true);   /* change detection: no age, no count */
+    CHECK(valid_line(line, n) && !has(line, "age_ms") && !has(line, "count") && has(line, "\"elapsed_cs\":483,"));
+
+    memcpy(sh.raw, P5, sizeof P5);
+    sh.decoded = cobra_decode_progress(P5, sizeof P5, &sh.p);
+    n = blej_show(line, sizeof(line), &sh, NOW, false);
+    CHECK(valid_line(line, n) && has(line, "\"running\":true,") && has(line, "\"elapsed_cs\":603,\"next_event\":null,"));
+    n = blej_show(line, sizeof(line), &sh, sh.t_ms + SHOW_RUNNING_MS, false);   /* quiet for 1 s: not running */
+    CHECK(valid_line(line, n) && has(line, "\"running\":false,") && has(line, "\"age_ms\":1000,"));
+    n = blej_show(line, sizeof(line), &sh, sh.t_ms + SHOW_RUNNING_MS - 1, false);
+    CHECK(valid_line(line, n) && has(line, "\"running\":true,"));
+
+    /* Not decoded (short frame), longest raw, largest numbers. */
+    sh.decoded = false;
+    n = blej_show(line, sizeof(line), &sh, NOW, false);
+    CHECK(valid_line(line, n) && has(line, "\"elapsed_cs\":null,\"next_event\":null,"));
+    sh.decoded = true;
+    sh.p.elapsed_cs = 0xFFFFFFFFu;
+    sh.p.next_event = 0xFFFE;
+    sh.count = 0xFFFFFFFFu;
+    sh.script = 255;
+    sh.raw_n = 255;
+    memset(sh.raw, 0xff, sizeof(sh.raw));
+    n = blej_show(line, sizeof(line), &sh, NOW, false);
+    CHECK(valid_line(line, n) && n < 256 && has(line, "\"next_event\":65534,") && has(line, "\"script\":255,"));
+}
+
+static void test_fired_and_scripts(void)
+{
+    size_t n;
+    cobra_fired_entry_t e = { .channel = 2, .fired = 1u | 1u << 17, .last = 1u, .heard_ms = NOW - 1500 };
+    n = blej_fired(line, sizeof(line), &e, NOW, false);
+    CHECK(valid_line(line, n) && !strcmp(line, "{\"t\":\"fired\",\"channel\":2,\"fired\":[1,18],\"last\":[1],"
+                                               "\"heard_ms\":1500}\n"));
+    n = blej_fired(line, sizeof(line), &e, NOW, true);
+    CHECK(valid_line(line, n) && !strcmp(line, "{\"t\":\"fired\",\"channel\":2,\"fired\":[1,18],\"last\":[1]}\n"));
+    e.fired = e.last = 0;
+    n = blej_fired(line, sizeof(line), &e, NOW, true);
+    CHECK(valid_line(line, n) && has(line, "\"fired\":[],\"last\":[]"));
+
+    /* Worst-case script line: every string full of characters that need escaping, 10 groups. */
+    cobra_script_info_t si;
+    memset(&si, 0, sizeof(si));
+    si.hdr.id = 254;
+    si.hdr.button1 = 17;
+    si.hdr.button2 = -128;
+    si.hdr.trig_channel = 65535;
+    si.hdr.events = 65535;
+    si.hdr.length_cs = 0xFFFFFFFFu;
+    si.hdr.step = true;
+    memset(si.hdr.name, '"', sizeof(si.hdr.name) - 1);
+    si.n_groups = COBRA_SCRIPT_GROUPS;
+    for (unsigned g = 0; g < COBRA_SCRIPT_GROUPS; g++) memset(si.group[g], '\\', COBRA_GROUP_NAME_MAX - 1);
+    si.stored = 200;
+    si.events_truncated = true;
+    n = blej_script(line, sizeof(line), &si);
+    CHECK(valid_line(line, n) && n < BLEJ_LINE_MAX);
+    CHECK(has(line, "{\"t\":\"script\",\"id\":254,") && has(line, "\"button\":18,") &&
+          has(line, "\"stored\":200,\"events_truncated\":true"));
+    si.hdr.button1 = -1;
+    si.n_groups = 0;
+    n = blej_script(line, sizeof(line), &si);
+    CHECK(valid_line(line, n) && has(line, "\"button\":null,") && has(line, "\"groups\":[]}"));
+
+    cobra_script_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.script = 254, ev.index = 59999, ev.time_cs = 0xFFFFFFFFu, ev.channel = 65535, ev.cues = 0xFFFFFFFFu;
+    ev.group = 255, ev.row = 65535;
+    memset(ev.desc, '"', sizeof(ev.desc) - 1);
+    n = blej_event(line, sizeof(line), &ev);
+    CHECK(valid_line(line, n) && n < BLEJ_LINE_MAX && has(line, "\"cues\":[1,2,3,"));
+
+    /* Remote line: "script" object only when the 0x41 shows a started / running script. */
+    full_state();
+    st.have_status = true;
+    st.status.mode = 0x01;
+    n = blej_remote(line, sizeof(line), &st, NOW, false);
+    CHECK(valid_line(line, n) && has(line, "\"script\":null}"));
+    st.status.mode = 0x21;
+    st.status.raw8_n = 8;
+    st.status.raw8[0] = 1, st.status.raw8[1] = 2, st.status.raw8[2] = 0x05, st.status.raw8[3] = 0x00;
+    n = blej_remote(line, sizeof(line), &st, NOW, false);
+    CHECK(valid_line(line, n) && has(line, "\"mode_raw\":33,") && has(line, "\"status_hex\":\"01 02 05 00") &&
+          has(line, "\"script\":{\"started\":false,\"running\":true,\"awaiting_timecode\":false,"
+                    "\"awaiting_deadman\":false,\"alt1\":1,\"alt2\":2,\"event_index\":5}}"));
 }
 
 /* Every line of a full snapshot with 40 modules, as ble_link.c sends it, stays under 512. */
@@ -476,6 +593,8 @@ int main(void)
     test_validator();
     test_messages();
     test_full_snapshot_sizes();
+    test_fired_and_scripts();
+    test_show();
     test_chunks();
     test_commands();
     test_hash();

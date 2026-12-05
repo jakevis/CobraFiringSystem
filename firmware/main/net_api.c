@@ -298,20 +298,37 @@ void api_status_lines(const bridge_state_t *s, uint32_t now_ms, const char *fw_n
     emit(write, ctx, line, api_control_line(line, cap, &s->ctl, now_ms));
     emit(write, ctx, line, blej_bridge(line, cap, s, now_ms, false));
     emit(write, ctx, line, blej_remote(line, cap, s, now_ms, false));
+    emit(write, ctx, line, blej_show(line, cap, &s->show, now_ms, false));
     for (unsigned i = 0; i < s->modules.n && i < COBRA_TABLE_MAX; i++)
         emit(write, ctx, line, blej_module(line, cap, &s->modules.e[i], now_ms, false));
     emit(write, ctx, line, blej_modules_end(line, cap, &s->modules));
+    for (unsigned i = 0; i < s->fired.n && i < COBRA_FIRED_MAX; i++)
+        emit(write, ctx, line, blej_fired(line, cap, &s->fired.e[i], now_ms, false));
     for (unsigned i = 0; i < s->usb_dev_n && i < USB_DEVS_MAX; i++)
         emit(write, ctx, line, blej_usbdev(line, cap, &s->usb_devs[i]));
+}
+
+void api_scripts_lines(const bridge_state_t *s, api_events_fetch_fn fetch, void *fetch_ctx, cobra_script_event_t *buf,
+                       size_t buf_n, char *line, size_t cap, api_write_fn write, void *ctx)
+{
+    for (unsigned i = 0; i < s->scripts.n && i < COBRA_SCRIPTS_MAX; i++) {
+        const cobra_script_info_t *si = &s->scripts.s[i];
+        emit(write, ctx, line, blej_script(line, cap, si));
+        size_t n = fetch ? fetch(fetch_ctx, (int)i, buf, buf_n) : 0;
+        if (n > si->stored) n = si->stored;
+        for (size_t k = 0; k < n; k++) emit(write, ctx, line, blej_event(line, cap, &buf[k]));
+    }
+    emit(write, ctx, line, blej_scripts_end(line, cap, &s->scripts, s->scripts_running, s->scripts_end));
 }
 
 size_t api_control_line(char *out, size_t cap, const control_status_t *c, uint32_t now_ms)
 {
     jw_t b;
     jw_init(&b, out, cap);
-    jw_fmt(&b, "{\"t\":\"control\",\"enabled\":%s,\"settings\":%s,\"firing\":%s,\"auth\":\"none\",\"accepted\":%" PRIu32
-               ",\"refused\":%" PRIu32 ",\"last\":", c->enabled ? "true" : "false", c->settings ? "true" : "false",
-           c->firing ? "true" : "false", c->accepted, c->refused);
+    jw_fmt(&b, "{\"t\":\"control\",\"enabled\":%s,\"settings\":%s,\"firing\":%s,\"maint\":%s,\"auth\":\"none\","
+               "\"accepted\":%" PRIu32 ",\"refused\":%" PRIu32 ",\"last\":", c->enabled ? "true" : "false",
+           c->settings ? "true" : "false", c->firing ? "true" : "false", c->maint ? "true" : "false", c->accepted,
+           c->refused);
     if (!c->have_last) {
         jw_fmt(&b, "null}");
         return jw_end(&b);

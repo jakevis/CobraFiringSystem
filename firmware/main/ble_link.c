@@ -43,6 +43,7 @@ static const char *TAG = "ble";
 
 #define CHECK_EVERY_MS     250    /* change detection: at most 4 pushes a second per line */
 #define HEARTBEAT_MS       5000   /* a bridge line at least this often while subscribed */
+#define SHOW_MIN_MS        200    /* script progress (show line): at most 5 pushes a second */
 #define NOTIFY_RETRY_MS    10
 #define NOTIFY_TRIES       200    /* ~2 s without buffer space: give up on the line */
 
@@ -282,9 +283,12 @@ static bool send_line(const char *line, size_t len)
 /* What was last sent, as hashes of the change-detection form of each line. */
 typedef struct {
     bool primed;                 /* a snapshot has been sent on this subscription */
-    uint32_t bridge, remote, ids;
+    uint32_t bridge, remote, ids, show;
+    uint32_t show_ms;            /* last show line sent */
     uint8_t n;
     uint32_t mod[COBRA_TABLE_MAX];
+    uint8_t fired_n;
+    uint32_t fired[COBRA_FIRED_MAX];
     uint32_t last_bridge_ms;
 } sent_t;
 
@@ -302,6 +306,13 @@ static void send_bridge(const bridge_state_t *s, uint32_t now, sent_t *c)
     c->last_bridge_ms = now;
 }
 
+static void send_show(const bridge_state_t *s, uint32_t now, sent_t *c)
+{
+    c->show = cmp_hash(blej_show(s_line, sizeof(s_line), &s->show, now, true));
+    send_line(s_line, blej_show(s_line, sizeof(s_line), &s->show, now, false));
+    c->show_ms = now;
+}
+
 static void send_modules(const bridge_state_t *s, uint32_t now, sent_t *c)
 {
     for (unsigned i = 0; i < s->modules.n; i++) {
@@ -314,6 +325,19 @@ static void send_modules(const bridge_state_t *s, uint32_t now, sent_t *c)
     send_line(s_line, n);
 }
 
+/* Fired-cue lines: all of them (force), or the ones that changed. */
+static void send_fired(const bridge_state_t *s, uint32_t now, sent_t *c, bool force)
+{
+    if (s->fired.n != c->fired_n) force = true;
+    for (unsigned i = 0; i < s->fired.n && i < COBRA_FIRED_MAX; i++) {
+        uint32_t h = cmp_hash(blej_fired(s_line, sizeof(s_line), &s->fired.e[i], now, true));
+        if (!force && h == c->fired[i]) continue;
+        c->fired[i] = h;
+        send_line(s_line, blej_fired(s_line, sizeof(s_line), &s->fired.e[i], now, false));
+    }
+    c->fired_n = s->fired.n;
+}
+
 static void send_snapshot(bridge_state_t *s, sent_t *c)
 {
     bridge_state_snapshot(s);
@@ -321,8 +345,10 @@ static void send_snapshot(bridge_state_t *s, sent_t *c)
     send_bridge(s, now, c);
     c->remote = cmp_hash(blej_remote(s_line, sizeof(s_line), s, now, true));
     send_line(s_line, blej_remote(s_line, sizeof(s_line), s, now, false));
+    send_show(s, now, c);
     for (unsigned i = 0; i < s->usb_dev_n && i < USB_DEVS_MAX; i++)
         send_line(s_line, blej_usbdev(s_line, sizeof(s_line), &s->usb_devs[i]));
+    send_fired(s, now, c, true);
     send_modules(s, now, c);   /* modules_end comes last: the snapshot is complete */
     c->primed = true;
 }
@@ -350,6 +376,14 @@ static void push_changes(bridge_state_t *s, sent_t *c)
         c->remote = h;
         send_line(s_line, blej_remote(s_line, sizeof(s_line), s, now, false));
     }
+
+    /* Script progress changes about every 100 ms while a script plays: rate-limited. A change held back
+       here still differs at the next check, so the last state (running false) is always sent. */
+    if (now - c->show_ms >= SHOW_MIN_MS &&
+        cmp_hash(blej_show(s_line, sizeof(s_line), &s->show, now, true)) != c->show)
+        send_show(s, now, c);
+
+    send_fired(s, now, c, false);
 
     /* A module added or removed: the whole list again, ending in modules_end (its ids). */
     if (cmp_hash(blej_modules_end(s_line, sizeof(s_line), &s->modules)) != c->ids || c->n != s->modules.n) {

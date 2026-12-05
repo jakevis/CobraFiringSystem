@@ -199,6 +199,33 @@ int main(int argc, char **argv)
     st.ctl.enabled = true;
     st.ctl.settings = true;
     st.ctl.firing = true;
+    st.ctl.maint = true;
+    /* Fired cues read after the fire below, and the verified BridgeTest script. */
+    cobra_fired_t fc = { .channel = 5, .width = 2, .fired = 1u | 1u << 17, .last = 1u | 1u << 17 };
+    cobra_fired_merge(&st.fired, &fc, 1501000);
+    fc.channel = 2, fc.fired = 1u, fc.last = 0;
+    cobra_fired_merge(&st.fired, &fc, 1501000);
+    st.fired_walk_t_ms = 1501200;
+    st.fired_walk_replies = 3;
+    snprintf(st.fired_walk_end, sizeof(st.fired_walk_end), "end marker");
+    cobra_script_hdr_t sh = { .id = 0, .button1 = -1, .button2 = -1, .events = 5, .length_cs = 500 };
+    snprintf(sh.name, sizeof(sh.name), "BridgeTest");
+    int slot = cobra_scripts_add(&st.scripts, &sh);
+    st.scripts.s[slot].stored = 5;
+    st.scripts.s[slot].events_done = true;
+    st.scripts_t_ms = 1400000;
+    {   /* BridgeTest playing: the 0x46 frame verified on 6.1.9 (4.83 s, next event 3), 40 ms before the render. */
+        static const uint8_t P1[] = { 0x46, 0x13, 0x01, 0x01, 0x00, 0x00, 0x01, 0xe3, 0x00, 0x00, 0x03, 0x00, 0x00,
+                                      0x00, 0x00, 0x00, 0x05, 0x57, 0x9e };
+        st.show.count = 48;
+        st.show.t_ms = 1530860;
+        st.show.raw_n = sizeof P1;
+        memcpy(st.show.raw, P1, sizeof P1);
+        st.show.decoded = cobra_decode_progress(P1, sizeof P1, &st.show.p);
+        st.show.have_script = true;
+        st.show.script = 0;
+    }
+    snprintf(st.scripts_end, sizeof(st.scripts_end), "done");
     st.ctl.accepted = 2;
     st.ctl.refused = 1;
     st.ctl.have_last = true;

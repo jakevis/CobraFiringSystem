@@ -69,14 +69,24 @@ typedef void (*api_write_fn)(void *ctx, const char *data, size_t len);
 
 /*
  * GET /api/status: newline-delimited JSON, the same lines as the Bluetooth
- * link (ble_json.c) in this order: hello, net, control, bridge, remote, module...,
- * modules_end, usbdev... (net and control are HTTP-only) `line` is scratch space of at least BLEJ_LINE_MAX + 1
+ * link (ble_json.c) in this order: hello, net, control, bridge, remote, show, module...,
+ * modules_end, fired..., usbdev... (net and control are HTTP-only) `line` is scratch space of at least BLEJ_LINE_MAX + 1
  * bytes. Lines that do not fit are skipped (cannot happen with the limits).
  */
 void api_status_lines(const bridge_state_t *s, uint32_t now_ms, const char *fw_name, const char *fw_version,
                       char *line, size_t cap, api_write_fn write, void *ctx);
 
-/* The "control" line: {"t":"control","enabled":...,"settings":...,"firing":...,"auth":"none","accepted":...,
+/*
+ * GET /api/scripts: per script one "script" line and its "event" lines, then
+ * scripts_end. Events come from fetch (copies up to max events of store slot
+ * `slot` into out and returns the count; web.c copies under the store lock),
+ * using buf (buf_n entries) as scratch.
+ */
+typedef size_t (*api_events_fetch_fn)(void *ctx, int slot, cobra_script_event_t *out, size_t max);
+void api_scripts_lines(const bridge_state_t *s, api_events_fetch_fn fetch, void *fetch_ctx, cobra_script_event_t *buf,
+                       size_t buf_n, char *line, size_t cap, api_write_fn write, void *ctx);
+
+/* The "control" line: {"t":"control","enabled":...,"settings":...,"firing":...,"maint":...,"auth":"none","accepted":...,
    "refused":...,"last":{...}|null} */
 size_t api_control_line(char *out, size_t cap, const control_status_t *c, uint32_t now_ms);
 

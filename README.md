@@ -64,17 +64,18 @@ messages. See [docs/protocol/](docs/protocol/) and
 What the bridge and phone app actually *do* with that is a separate, explicit
 policy decided feature by feature as the software is built:
 
-- Every outbound message type is off until deliberately enabled. The
-  firmware holds the policy table; the phone app cannot widen it.
-- Firing, sequencing and arming messages are documented but start disabled.
-  Enabling any of them is its own decision, with its own safeguards
-  (pairing, hold-to-confirm, no replay on reconnect).
-- Module arming stays physical regardless: per the 18R2 manual it needs each
-  module's key turned to ARM.
+- **Arming is always a person at the hardware.** Verified on firmware
+  6.1.9: the 18R2 ignores the arm command over USB, and each module also
+  needs its key turned to ARM. Nothing fires unless someone has pressed ARM
+  on the remote and keyed the module.
+- Because of that, the phone app may be allowed everything else the official
+  software can do: settings, script control and firing. The firmware still
+  holds the table of messages that exist to be sent; the app cannot widen it.
+- The bench control path on the bridge is unauthenticated, for a trusted
+  network. The phone app's control channel will be paired.
 - The serial link has no authentication, so the bridge's policy table is the
   only gate between the phone and the remote.
-- Firmware updates are signed, and refused unless the device is idle. WiFi
-  is allowed for updates and downloads.
+- Firmware updates are signed. WiFi is allowed for updates and downloads.
 - The internet endpoint only receives status. The bridge never fetches
   commands from it.
 

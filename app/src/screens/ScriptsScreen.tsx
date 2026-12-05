@@ -1,0 +1,178 @@
+/**
+ * Scripts stored on the remote. Phone: list, tap for the script. iPad:
+ * master-detail. Re-read asks the bridge to read the list from the remote.
+ */
+import { useEffect, useState } from "react";
+import { RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
+import type { NativeStackScreenProps } from "@react-navigation/native-stack";
+
+import { readScriptsCommand } from "../api/commands";
+import { formatScriptTime, scriptLengthCs } from "../api/scripts";
+import { bridgeProblem } from "../components/BridgeBits";
+import { RehearseIcon, ScriptIcon } from "../components/icons";
+import { Screen, useOpenSettings } from "../components/Screen";
+import { Chip, EmptyState, IconButton, Section, Tap } from "../components/ui";
+import { useBridge } from "../hooks/useBridge";
+import { useCommand } from "../hooks/useCommand";
+import { useLayout } from "../hooks/useLayout";
+import { useScripts } from "../hooks/useScripts";
+import type { ScriptsStackParamList } from "../navigation/ScriptsStack";
+import { COLORS, RADIUS, SPACE, TYPE } from "../theme";
+import { ScriptDetailPanel } from "./ScriptDetailScreen";
+
+type Props = NativeStackScreenProps<ScriptsStackParamList, "ScriptList">;
+
+export default function ScriptsScreen({ navigation }: Props) {
+  const { scripts, loading, error, unsupported, load } = useScripts();
+  const { state } = useBridge();
+  const { run } = useCommand();
+  const { tablet, contentWidth } = useLayout();
+  const openSettings = useOpenSettings();
+  const [rereading, setRereading] = useState(false);
+  const [selected, setSelected] = useState<number | null>(null);
+  const status = state.status;
+  const show = status?.show ?? null;
+  const runningId = show?.running ? show.script : null;
+  const mode = status?.remote?.mode ?? null;
+  const list = scripts ?? [];
+  const split = tablet && contentWidth >= 680;
+  const selectedId = selected !== null && list.some((s) => s.id === selected) ? selected : (runningId ?? list[0]?.id ?? null);
+
+  // Asks the bridge to read the list from the remote again, then reloads it.
+  const reread = async () => {
+    setRereading(true);
+    try {
+      const reply = await run("Re-read scripts", readScriptsCommand());
+      if (reply.ok) setTimeout(() => void load(), 2000);
+    } finally {
+      setRereading(false);
+    }
+  };
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const refresh = <RefreshControl refreshing={loading} onRefresh={load} tintColor={COLORS.text2} />;
+  const right = unsupported ? null : (
+    <IconButton icon="refresh" onPress={reread} disabled={rereading} accessibilityLabel="Re-read scripts from the remote" />
+  );
+
+  let problem = bridgeProblem({ status, state, onOpenSettings: openSettings });
+  if (!problem && unsupported) {
+    problem = (
+      <EmptyState
+        icon="cloud-download-outline"
+        tone="warning"
+        title="Firmware too old for scripts"
+        message="Update the bridge firmware to one that lists scripts (version is in Settings)."
+      />
+    );
+  } else if (!problem && error && !scripts) {
+    problem = <EmptyState icon={ScriptIcon} tone="danger" title="Could not load scripts" message={`${error} Pull down to try again.`} />;
+  } else if (!problem && scripts && scripts.length === 0) {
+    problem = (
+      <EmptyState
+        icon={ScriptIcon}
+        title="No scripts on the remote"
+        message="Make a script on the remote, then re-read the list."
+        action={{ label: "Re-read scripts", icon: "refresh", onPress: reread }}
+      />
+    );
+  } else if (!problem && !scripts) {
+    problem = <EmptyState icon={ScriptIcon} title="Loading scripts" message="Reading the list from the bridge." />;
+  }
+  if (problem) {
+    return (
+      <Screen title="Scripts" right={right} refreshControl={refresh}>
+        {problem}
+      </Screen>
+    );
+  }
+
+  const listSection = (
+    <Section title={`${list.length} on the remote`} footer="Pull down to reload. The refresh button asks the bridge to read them from the remote again.">
+      {list.map((s) => {
+        const active = split && s.id === selectedId;
+        const isRunning = runningId === s.id;
+        return (
+          <Tap
+            key={s.id}
+            accessibilityRole="button"
+            accessibilityState={{ selected: active }}
+            accessibilityLabel={`${s.name || `Script ${s.id}`}, ${s.events ?? s.timeline.length} events${isRunning ? ", running" : ""}`}
+            onPress={() => (split ? setSelected(s.id) : navigation.navigate("ScriptDetail", { id: s.id }))}
+            style={[styles.item, active && styles.itemActive]}
+            pressedStyle={styles.itemPressed}
+          >
+            <View style={styles.icon}>
+              <ScriptIcon size={24} color={isRunning ? COLORS.accent : COLORS.text2} filled={isRunning} />
+            </View>
+            <View style={styles.texts}>
+              <Text style={styles.title} numberOfLines={1}>
+                {s.name || `Script ${s.id}`}
+                <Text style={styles.id}>  #{s.id}</Text>
+              </Text>
+              <Text style={styles.line}>
+                {s.events ?? s.timeline.length} events · {formatScriptTime(scriptLengthCs(s))}
+              </Text>
+            </View>
+            {isRunning ? (
+              show?.paused ? (
+                <Chip text="PAUSED" icon="pause" tone="warning" />
+              ) : mode === "ARMED" ? (
+                <Chip text="LIVE" icon="warning" tone="live" solid />
+              ) : (
+                <Chip text="REHEARSING" icon={RehearseIcon} tone="test" />
+              )
+            ) : null}
+          </Tap>
+        );
+      })}
+    </Section>
+  );
+
+  if (!split) {
+    return (
+      <Screen title="Scripts" right={right} refreshControl={refresh} dimWhenStale>
+        {listSection}
+      </Screen>
+    );
+  }
+
+  return (
+    <Screen title="Scripts" right={right} scroll={false} maxWidth={1400} dimWhenStale>
+      <View style={styles.split}>
+        <ScrollView style={styles.listCol} contentContainerStyle={styles.colContent} refreshControl={refresh}>
+          {listSection}
+        </ScrollView>
+        <ScrollView style={styles.detailCol} contentContainerStyle={styles.colContent}>
+          {selectedId !== null ? <ScriptDetailPanel id={selectedId} /> : null}
+        </ScrollView>
+      </View>
+    </Screen>
+  );
+}
+
+const styles = StyleSheet.create({
+  item: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: SPACE.md,
+    minHeight: 64,
+    marginHorizontal: -SPACE.sm,
+    paddingHorizontal: SPACE.sm,
+    borderRadius: RADIUS.md,
+  },
+  itemActive: { backgroundColor: COLORS.surface2, borderWidth: 1, borderColor: COLORS.accent },
+  itemPressed: { backgroundColor: COLORS.surface2 },
+  icon: { width: 40, height: 40, borderRadius: RADIUS.sm, backgroundColor: COLORS.surface2, alignItems: "center", justifyContent: "center" },
+  texts: { flex: 1, minWidth: 0, gap: 2 },
+  title: { ...TYPE.headline, color: COLORS.text, fontWeight: "700" },
+  id: { ...TYPE.callout, color: COLORS.text3, fontWeight: "500" },
+  line: { ...TYPE.caption, color: COLORS.text2, ...TYPE.num },
+  split: { flex: 1, flexDirection: "row", gap: SPACE.xl },
+  listCol: { flex: 4, minWidth: 0 },
+  detailCol: { flex: 7, minWidth: 0 },
+  colContent: { gap: SPACE.lg, paddingBottom: SPACE.xl },
+});

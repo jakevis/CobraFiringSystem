@@ -99,6 +99,7 @@ const char *ctl_res_code(ctl_res_code_t c)
     case CTL_RES_USB_DOWN:  return "usb_down";
     case CTL_RES_POLICY:    return "policy_refused";
     case CTL_RES_TX_FAILED: return "tx_failed";
+    case CTL_RES_FIRMWARE:  return "firmware_too_old";
     }
     return "?";
 }

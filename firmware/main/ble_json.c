@@ -210,6 +210,128 @@ size_t blej_remote(char *out, size_t cap, const bridge_state_t *s, uint32_t now_
                s->notice.module, s->notice.fired, s->notice.extra);
     else
         jb_fmt(&b, ",\"hb\":null");
+    /* Script state from the 0x41 (mode bits; alternates and event index inferred, see cobra_proto.h). */
+    cobra_script_state_t ss;
+    if (s->have_status && cobra_status_script(&s->status, &ss)) {
+        jb_fmt(&b, ",\"script\":{\"started\":%s,\"running\":%s,\"awaiting_timecode\":%s,\"awaiting_deadman\":%s",
+               ss.started ? "true" : "false", ss.running ? "true" : "false", ss.awaiting_timecode ? "true" : "false",
+               ss.awaiting_deadman ? "true" : "false");
+        if (ss.have_alt) jb_fmt(&b, ",\"alt1\":%u,\"alt2\":%u", ss.alt1, ss.alt2);
+        else jb_fmt(&b, ",\"alt1\":null,\"alt2\":null");
+        if (ss.have_event_index) jb_fmt(&b, ",\"event_index\":%u}", ss.event_index);
+        else jb_fmt(&b, ",\"event_index\":null}");
+    } else {
+        jb_fmt(&b, ",\"script\":null");
+    }
+    jb_ch(&b, '}');
+    return jb_end(&b);
+}
+
+size_t blej_show(char *out, size_t cap, const show_status_t *sh, uint32_t now_ms, bool cmp)
+{
+    jb_t b;
+    jb_init(&b, out, cap);
+    jb_fmt(&b, "{\"t\":\"show\",\"running\":%s,\"script\":", show_running(sh, now_ms) ? "true" : "false");
+    if (sh->have_script) jb_fmt(&b, "%u", sh->script);
+    else jb_fmt(&b, "null");
+    if (sh->count && sh->decoded) {
+        jb_fmt(&b, ",\"elapsed_cs\":%" PRIu32 ",\"next_event\":", sh->p.elapsed_cs);
+        if (sh->p.next_event == COBRA_PROGRESS_NONE) jb_fmt(&b, "null");
+        else jb_fmt(&b, "%u", sh->p.next_event);
+    } else {
+        jb_fmt(&b, ",\"elapsed_cs\":null,\"next_event\":null");
+    }
+    if (!cmp) {
+        if (sh->count) jb_fmt(&b, ",\"age_ms\":%" PRIu32, now_ms - sh->t_ms);
+        else jb_fmt(&b, ",\"age_ms\":null");
+        jb_fmt(&b, ",\"count\":%" PRIu32, sh->count);
+    }
+    jb_fmt(&b, ",\"raw\":");
+    if (sh->count) {
+        jb_ch(&b, '"');
+        unsigned shown = sh->raw_n < SHOW_RAW_MAX ? sh->raw_n : SHOW_RAW_MAX;
+        for (unsigned i = 0; i < shown; i++) jb_fmt(&b, i ? " %02x" : "%02x", sh->raw[i]);
+        jb_ch(&b, '"');
+    } else {
+        jb_fmt(&b, "null");
+    }
+    jb_ch(&b, '}');
+    return jb_end(&b);
+}
+
+static void jb_cues(jb_t *b, uint32_t mask)
+{
+    jb_ch(b, '[');
+    bool first = true;
+    for (unsigned cue = 0; cue < 32; cue++) {
+        if (!(mask & (1u << cue))) continue;
+        jb_fmt(b, "%s%u", first ? "" : ",", cue + 1);
+        first = false;
+    }
+    jb_ch(b, ']');
+}
+
+size_t blej_fired(char *out, size_t cap, const cobra_fired_entry_t *e, uint32_t now_ms, bool cmp)
+{
+    jb_t b;
+    jb_init(&b, out, cap);
+    jb_fmt(&b, "{\"t\":\"fired\",\"channel\":%u,\"fired\":", e->channel);
+    jb_cues(&b, e->fired);
+    jb_fmt(&b, ",\"last\":");
+    jb_cues(&b, e->last);
+    if (!cmp) jb_fmt(&b, ",\"heard_ms\":%" PRIu32, now_ms - e->heard_ms);
+    jb_ch(&b, '}');
+    return jb_end(&b);
+}
+
+size_t blej_script(char *out, size_t cap, const cobra_script_info_t *si)
+{
+    const cobra_script_hdr_t *h = &si->hdr;
+    jb_t b;
+    jb_init(&b, out, cap);
+    jb_fmt(&b, "{\"t\":\"script\",\"id\":%u,\"name\":", h->id);
+    jb_str_n(&b, h->name, sizeof(h->name));
+    jb_fmt(&b, ",\"trigger_channel\":%u,\"button\":", h->trig_channel);
+    if (h->button1 >= 0) jb_fmt(&b, "%d", h->button1 + 1); else jb_fmt(&b, "null");
+    jb_fmt(&b, ",\"button2_raw\":%d,\"events\":%u,\"length_cs\":%" PRIu32 ",\"step\":%s,\"timecode\":%u",
+           h->button2, h->events, h->length_cs, h->step ? "true" : "false", h->timecode);
+    jb_fmt(&b, ",\"stored\":%u,\"events_truncated\":%s,\"groups\":[", si->stored,
+           si->events_truncated ? "true" : "false");
+    bool cut = false;
+    for (unsigned g = 0; g < si->n_groups && g < COBRA_SCRIPT_GROUPS; g++) {
+        /* Worst case (every character escaped) a full set does not fit in one line: stop before it would. */
+        if (b.len + 2 * COBRA_GROUP_NAME_MAX + 4 + 24 > BLEJ_LINE_MAX) {
+            cut = true;
+            break;
+        }
+        if (g) jb_ch(&b, ',');
+        jb_str_n(&b, si->group[g], COBRA_GROUP_NAME_MAX);
+    }
+    jb_fmt(&b, "]%s}", cut ? ",\"groups_cut\":true" : "");
+    return jb_end(&b);
+}
+
+size_t blej_event(char *out, size_t cap, const cobra_script_event_t *e)
+{
+    jb_t b;
+    jb_init(&b, out, cap);
+    jb_fmt(&b, "{\"t\":\"event\",\"script\":%u,\"index\":%u,\"time_cs\":%" PRIu32 ",\"step\":%s,\"channel\":%u,"
+               "\"cues\":", e->script, e->index, e->time_cs, e->step ? "true" : "false", e->channel);
+    jb_cues(&b, e->cues);
+    jb_fmt(&b, ",\"group\":%u,\"row\":%u,\"desc\":", e->group, e->row);
+    jb_str_n(&b, e->desc, sizeof(e->desc));
+    jb_ch(&b, '}');
+    return jb_end(&b);
+}
+
+size_t blej_scripts_end(char *out, size_t cap, const cobra_script_index_t *ix, bool running, const char *end)
+{
+    jb_t b;
+    jb_init(&b, out, cap);
+    jb_fmt(&b, "{\"t\":\"scripts_end\",\"n\":%u,\"truncated\":%s,\"reading\":%s,\"end\":", ix->n,
+           ix->truncated ? "true" : "false", running ? "true" : "false");
+    if (end && end[0]) jb_str_n(&b, end, 32);
+    else jb_fmt(&b, "null");
     jb_ch(&b, '}');
     return jb_end(&b);
 }

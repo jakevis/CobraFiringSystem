@@ -72,7 +72,8 @@ static void test_parse_refused(void)
 
     /* Unknown command / keys. */
     CHECK(P("{\"cmd\":\"fire\",\"module\":2}") == CTL_PARSE_UNKNOWN_KEY && zeroed());
-    CHECK(P("{\"cmd\":\"play\",\"script\":0}") == CTL_PARSE_UNKNOWN_CMD && zeroed());
+    CHECK(P("{\"cmd\":\"play\",\"script\":0}") == CTL_PARSE_MISSING && zeroed());   /* row, paused */
+    CHECK(P("{\"cmd\":\"upload\"}") == CTL_PARSE_UNKNOWN_CMD && zeroed());
     CHECK(P("{\"cmd\":\"arm\"}") == CTL_PARSE_UNKNOWN_CMD);
     CHECK(P("{\"cmd\":\"FLASH\",\"module\":2,\"on\":true}") == CTL_PARSE_UNKNOWN_CMD);
     CHECK(P("{\"cmd\":\"flash\",\"module\":2,\"on\":true,\"x\":1}") == CTL_PARSE_UNKNOWN_KEY && zeroed());
@@ -182,7 +183,7 @@ static void frame_for(const char *json, uint16_t addr, const char *want, size_t 
     uint8_t p[8], out[COBRA_MAX_TX];
     size_t n = ctl_payload(&cmd, addr, p, sizeof p), fn = 0;
     CHECK(n + 2 == want_n);
-    cobra_tx_result_t r = cobra_build_tx_auth(ctl_cmd_opcode(cmd.kind), p, n, ctl_cmd_auth(cmd.kind), out,
+    cobra_tx_result_t r = cobra_build_tx_auth(ctl_cmd_op(&cmd), p, n, ctl_cmd_auth(cmd.kind), out,
                                               sizeof out, &fn);
     CHECK(r == COBRA_TX_OK && fn == want_n && memcmp(out, want, want_n) == 0);
 }
@@ -345,6 +346,100 @@ static void test_firing_frames(void)
     CHECK(strlen(tiny) == sizeof tiny - 1);
 }
 
+/* ------------------------------------------- script, maintenance and reads */
+
+static void test_script_commands(void)
+{
+    /* host-to-remote.md examples, end to end. */
+    frame_for("{\"cmd\":\"play\",\"script\":1,\"row\":0,\"paused\":false}", 0, "\x78\x01\x00\x00\x00\x00\x79", 7);
+    frame_for("{\"cmd\":\"play\",\"script\":0,\"row\":258,\"paused\":true}", 0, "\x78\x00\x01\x01\x02\x00\x7c", 7);
+    frame_for("{\"cmd\":\"play_legacy\",\"script\":0,\"paused\":false}", 0, "\x68\x00\x00\x68", 4);
+    frame_for("{\"cmd\":\"pause\"}", 0, "\x69\x69", 2);
+    frame_for("{\"cmd\":\"resume\"}", 0, "\x70\x70", 2);
+    frame_for("{\"cmd\":\"step\"}", 0, "\x64\x64", 2);
+    frame_for("{\"cmd\":\"jump_time\",\"t\":600}", 0, "\x72\x00\x00\x02\x58\xcc", 6);
+    frame_for("{\"cmd\":\"jump_event\",\"script\":0,\"row\":3}", 0, "\x73\x00\x03\x00\x00\x76", 6);
+    frame_for("{\"cmd\":\"alternate\",\"n\":1}", 0, "\x74\x74", 2);
+    frame_for("{\"cmd\":\"alternate\",\"n\":2}", 0, "\x75\x75", 2);
+    frame_for("{\"cmd\":\"group_disable\",\"script\":0,\"group\":1,\"on\":true}", 0, "\x28\x01\x00\x01\x2a", 5);
+    frame_for("{\"cmd\":\"deadman\",\"script\":0,\"value\":3}", 0, "\x29\x00\x03\x2c", 4);
+    frame_for("{\"cmd\":\"timecode\",\"script\":0,\"value\":1}", 0, "\x2a\x00\x01\x2b", 4);
+    frame_for("{\"cmd\":\"module_disable\",\"module\":18,\"on\":true}", 18, "\x32\x00\x12\x01\x45", 5);
+    frame_for("{\"cmd\":\"reboot_remote\"}", 0, "\x24\x24", 2);
+    frame_for("{\"cmd\":\"clear_scripts\",\"confirm\":\"erase\"}", 0, "\x77\x77", 2);
+    frame_for("{\"cmd\":\"fired\",\"channel\":5}", 0, "\x6b\x05\x70", 3);   /* 1-byte form (fw < 7.0) */
+    frame_for("{\"cmd\":\"fired\",\"channel\":199}", 0, "\x6b\xc7\x32", 3);
+    frame_for("{\"cmd\":\"fired_walk\"}", 0, "\x6d\xff\x6c", 3);
+    frame_for("{\"cmd\":\"scripts\"}", 0, "\x48\xff\x47", 3);
+
+    /* Classes: each command's flag matches its opcode's policy class. */
+    for (int k = CTL_CMD_FLASH; k <= CTL_CMD_CLEAR_SCRIPTS; k++) {
+        ctl_kind_t kind = (ctl_kind_t)k;
+        cobra_tx_class_t c = cobra_tx_class(ctl_cmd_opcode(kind));
+        unsigned a = ctl_cmd_auth(kind);
+        CHECK(c == (a == COBRA_TX_AUTH_FIRING ? COBRA_CLASS_FIRING : a == COBRA_TX_AUTH_SETTINGS ? COBRA_CLASS_SETTINGS
+                    : a == COBRA_TX_AUTH_MAINT ? COBRA_CLASS_MAINT : COBRA_CLASS_READ));
+        CHECK(strcmp(ctl_cmd_name(kind), "?") != 0);
+    }
+    CHECK(ctl_cmd_auth(CTL_CMD_REBOOT) == COBRA_TX_AUTH_MAINT && ctl_cmd_auth(CTL_CMD_CLEAR_SCRIPTS) == COBRA_TX_AUTH_MAINT);
+    CHECK(ctl_cmd_auth(CTL_CMD_PLAY) == COBRA_TX_AUTH_FIRING && ctl_cmd_auth(CTL_CMD_DEADMAN) == COBRA_TX_AUTH_SETTINGS);
+    CHECK(ctl_cmd_auth(CTL_CMD_FIRED) == COBRA_TX_AUTH_NONE && ctl_cmd_auth(CTL_CMD_SCRIPTS) == COBRA_TX_AUTH_NONE);
+    CHECK(ctl_cmd_fires(CTL_CMD_FIRE) && ctl_cmd_fires(CTL_CMD_STEP) && ctl_cmd_fires(CTL_CMD_PLAY) &&
+          ctl_cmd_fires(CTL_CMD_PLAY_LEGACY) && ctl_cmd_fires(CTL_CMD_ALT));
+    CHECK(!ctl_cmd_fires(CTL_CMD_PAUSE) && !ctl_cmd_fires(CTL_CMD_STOP) && !ctl_cmd_fires(CTL_CMD_JUMP_TIME));
+    CHECK(ctl_cmd_has_module(CTL_CMD_MODULE_DISABLE) && !ctl_cmd_has_module(CTL_CMD_GROUP_DISABLE));
+
+    /* The maint flag alone does not send a firing or settings command, and the reverse. */
+    uint8_t p[8], out[COBRA_MAX_TX];
+    size_t fn;
+    CHECK(cobra_build_tx_auth(0x24, NULL, 0, COBRA_TX_AUTH_SETTINGS | COBRA_TX_AUTH_FIRING, out, sizeof out, &fn) ==
+          COBRA_TX_REFUSED_UNAUTHORISED && fn == 0);
+    CHECK(P("{\"cmd\":\"play\",\"script\":0,\"row\":0,\"paused\":false}") == CTL_PARSE_OK);
+    size_t n = ctl_payload(&cmd, 0, p, sizeof p);
+    CHECK(cobra_build_tx_auth(0x78, p, n, COBRA_TX_AUTH_MAINT | COBRA_TX_AUTH_SETTINGS, out, sizeof out, &fn) ==
+          COBRA_TX_REFUSED_UNAUTHORISED);
+
+    /* clear_scripts: only with the literal confirm. */
+    CHECK(P("{\"cmd\":\"clear_scripts\"}") == CTL_PARSE_CONFIRM && zeroed());
+    CHECK(P("{\"cmd\":\"clear_scripts\",\"confirm\":\"yes\"}") == CTL_PARSE_CONFIRM);
+    CHECK(P("{\"cmd\":\"clear_scripts\",\"confirm\":\"ERASE\"}") == CTL_PARSE_CONFIRM);
+    CHECK(P("{\"cmd\":\"clear_scripts\",\"confirm\":true}") != CTL_PARSE_OK);
+    CHECK(P("{\"cmd\":\"clear_scripts\",\"confirm\":\"erase\",\"x\":1}") == CTL_PARSE_UNKNOWN_KEY);
+    CHECK(!strcmp(ctl_parse_code(CTL_PARSE_CONFIRM), "confirm_required"));
+    CHECK(P("{\"cmd\":\"reboot_remote\",\"confirm\":\"erase\"}") == CTL_PARSE_UNKNOWN_KEY);   /* the only one */
+
+    /* Ranges. */
+    CHECK(P("{\"cmd\":\"play\",\"script\":254,\"row\":65535,\"paused\":true}") == CTL_PARSE_OK);
+    CHECK(cmd.script == 254 && cmd.row == 65535 && cmd.paused);
+    CHECK(P("{\"cmd\":\"play\",\"script\":255,\"row\":0,\"paused\":true}") == CTL_PARSE_RANGE && zeroed());
+    CHECK(P("{\"cmd\":\"play\",\"script\":0,\"row\":65536,\"paused\":true}") == CTL_PARSE_RANGE);
+    CHECK(P("{\"cmd\":\"play\",\"script\":0,\"row\":0,\"paused\":1}") == CTL_PARSE_TYPE);
+    CHECK(P("{\"cmd\":\"jump_time\",\"t\":1000000}") == CTL_PARSE_OK && cmd.t == 1000000);
+    CHECK(P("{\"cmd\":\"jump_time\",\"t\":1000001}") == CTL_PARSE_RANGE);
+    CHECK(P("{\"cmd\":\"alternate\",\"n\":0}") == CTL_PARSE_RANGE && P("{\"cmd\":\"alternate\",\"n\":3}") == CTL_PARSE_RANGE);
+    CHECK(P("{\"cmd\":\"fired\",\"channel\":200}") == CTL_PARSE_RANGE);
+    CHECK(P("{\"cmd\":\"timecode\",\"script\":0,\"value\":3}") == CTL_PARSE_RANGE);
+    int dm = 0;
+    for (int v = 0; v < 40; v++) {
+        char b[80];
+        snprintf(b, sizeof b, "{\"cmd\":\"deadman\",\"script\":1,\"value\":%d}", v);
+        dm += P(b) == CTL_PARSE_OK;
+    }
+    CHECK(dm == 21);
+    CHECK(P("{\"cmd\":\"group_disable\",\"script\":0,\"group\":256,\"on\":true}") == CTL_PARSE_RANGE);
+    CHECK(P("{\"cmd\":\"module_disable\",\"module\":65534,\"on\":true}") == CTL_PARSE_RANGE);
+    CHECK(P("{\"cmd\":\"pause\",\"script\":0}") == CTL_PARSE_UNKNOWN_KEY);
+
+    /* Descriptions. */
+    char d[CTL_DESC_MAX];
+    CHECK(P("{\"cmd\":\"play\",\"script\":2,\"row\":7,\"paused\":true}") == CTL_PARSE_OK);
+    ctl_cmd_describe(&cmd, d, sizeof d);
+    CHECK(!strcmp(d, "play script 2 from row 7 paused"));
+    CHECK(P("{\"cmd\":\"clear_scripts\",\"confirm\":\"erase\"}") == CTL_PARSE_OK);
+    ctl_cmd_describe(&cmd, d, sizeof d);
+    CHECK(!strcmp(d, "CLEAR ALL SCRIPTS"));
+}
+
 int main(void)
 {
     test_parse_ok();
@@ -353,6 +448,7 @@ int main(void)
     test_payloads();
     test_firing_parse();
     test_firing_frames();
+    test_script_commands();
     printf("%d checks, %d failed (settings %s, firing %s)\n", passes + fails, fails,
            cobra_settings_enabled() ? "compiled in" : "compiled out",
            cobra_firing_enabled() ? "compiled in" : "compiled out");

@@ -2,6 +2,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esp_log.h"
@@ -12,12 +13,36 @@
 static const char *TAG = "state";
 static bridge_state_t s_state;
 static SemaphoreHandle_t s_lock;
+static SemaphoreHandle_t s_store_lock;
+static cobra_script_events_t *s_store;   /* allocated on first use */
+static bool s_store_failed;
 
 void bridge_state_init(void)
 {
     memset(&s_state, 0, sizeof(s_state));
     s_lock = xSemaphoreCreateMutex();
     configASSERT(s_lock);
+    s_store_lock = xSemaphoreCreateMutex();
+    configASSERT(s_store_lock);
+}
+
+cobra_script_events_t *script_store_lock(void)
+{
+    xSemaphoreTake(s_store_lock, portMAX_DELAY);
+    if (!s_store && !s_store_failed) {
+        s_store = calloc(1, sizeof(*s_store));
+        if (!s_store) {
+            s_store_failed = true;
+            ESP_LOGE(TAG, "no memory for the script event store (%u bytes): events not kept",
+                     (unsigned)sizeof(*s_store));
+        }
+    }
+    return s_store;
+}
+
+void script_store_unlock(void)
+{
+    xSemaphoreGive(s_store_lock);
 }
 
 bridge_state_t *bridge_state_lock(void)

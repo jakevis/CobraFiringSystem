@@ -94,9 +94,10 @@ typedef struct {
 
 /* Bench control path (web.c and usb_bridge.c write; see control.h and README "Control"). */
 typedef struct {
-    bool enabled;               /* POST /api/control/send exists (settings or firing built in) */
+    bool enabled;               /* POST /api/control/send exists (settings, firing or maint built in) */
     bool settings;              /* built with BRIDGE_CONTROL_SETTINGS */
     bool firing;                /* built with BRIDGE_CONTROL_FIRING */
+    bool maint;                 /* built with BRIDGE_CONTROL_MAINT */
     uint32_t accepted;          /* requests sent to the remote, since boot */
     uint32_t refused;           /* requests not sent (bad request, busy, USB down, policy, tx error) */
     bool have_last;
@@ -117,6 +118,29 @@ typedef struct {
     uint32_t upload_done, upload_total;   /* bytes */
     char last_result[64];       /* last upload result, "" = none since boot */
 } fw_status_t;
+
+/*
+ * Script progress from the remote's unsolicited 0x46 (usb_bridge.c writes; cleared on every USB
+ * open/close). See cobra_decode_progress(): only elapsed time and next event are decoded.
+ */
+#define SHOW_RUNNING_MS 1000     /* a 0x46 within this long: the script counts as running */
+#define SHOW_RAW_MAX    24       /* bytes of the last 0x46 kept */
+
+typedef struct {
+    uint32_t count;             /* 0x46 frames since the USB open, 0 = none */
+    uint32_t t_ms;              /* when the last one arrived (valid if count) */
+    bool decoded;               /* the last one decoded (p valid) */
+    cobra_progress_t p;
+    uint8_t raw_n;              /* real frame length (raw holds at most SHOW_RAW_MAX bytes) */
+    uint8_t raw[SHOW_RAW_MAX];
+    bool have_script;           /* the bridge sent play (0x78 / 0x68) for `script`; cleared on stop (0x71) */
+    uint8_t script;             /* and when a run ends with next event 0xFFFF */
+} show_status_t;
+
+static inline bool show_running(const show_status_t *sh, uint32_t now_ms)
+{
+    return sh->count && now_ms - sh->t_ms < SHOW_RUNNING_MS;
+}
 
 typedef struct {
     bool started;               /* WiFi soft-AP and USB host are up (status LED) */
@@ -140,6 +164,21 @@ typedef struct {
     uint8_t walk_records;           /* module records it returned */
     uint32_t walks;                 /* walks since the device was opened */
     uint32_t refresh_t_ms;          /* last 0x63 sent, 0 = none this session */
+
+    /* Fired cues (0x42 replies to 0x6B / 0x6D); cleared on every USB open/close. */
+    cobra_fired_table_t fired;
+    bool fired_walk_running;
+    uint32_t fired_walk_t_ms;       /* when the last 0x6D walk ended, 0 = none yet */
+    uint8_t fired_walk_replies;     /* 0x42 replies it got */
+    char fired_walk_end[16];        /* "end marker", "no reply", "20 replies", "repeat" */
+
+    /* Scripts (0x44 / 0x50; events live in script_store, see bridge_state.c). Cleared on open/close. */
+    cobra_script_index_t scripts;
+    bool scripts_running;           /* a script read is in progress */
+    uint32_t scripts_t_ms;          /* when the last script read ended, 0 = none yet */
+    char scripts_end[24];           /* "done", "no reply", ... */
+
+    show_status_t show;             /* script progress (0x46) */
 
     /* counters since boot */
     uint32_t rx_frames, tx_frames, rx_junk_bytes, tx_refused, tx_errors;
@@ -189,12 +228,13 @@ typedef struct {
     control_status_t ctl;
 } bridge_state_t;
 
-/* The hello line's "control" word: "none", "settings", "firing" or "settings,firing". */
+/* The hello line's "control" word: "none" or the enabled classes, e.g. "settings,firing,maint". */
 static inline const char *control_word(const control_status_t *c)
 {
+    static const char *const W[8] = { "none", "settings", "firing", "settings,firing",
+                                      "maint", "settings,maint", "firing,maint", "settings,firing,maint" };
     if (!c->enabled) return "none";
-    if (c->settings && c->firing) return "settings,firing";
-    return c->firing ? "firing" : c->settings ? "settings" : "none";
+    return W[(c->settings ? 1 : 0) | (c->firing ? 2 : 0) | (c->maint ? 4 : 0)];
 }
 
 static inline const char *sta_state_name(sta_state_t s)
@@ -220,6 +260,14 @@ void bridge_log_event(const char *fmt, ...) __attribute__((format(printf, 1, 2))
 void bridge_set_usb(usb_state_t s, uint16_t vid, uint16_t pid);
 
 uint32_t bridge_now_ms(void);
+
+/*
+ * Script events (8 x 200, about 70 KB): kept outside bridge_state_t so the
+ * page snapshot stays small. Allocated on first use; script_store_lock()
+ * returns NULL if that failed. Only usb_bridge.c writes.
+ */
+cobra_script_events_t *script_store_lock(void);
+void script_store_unlock(void);
 
 static inline const char *usb_state_name(usb_state_t s)
 {

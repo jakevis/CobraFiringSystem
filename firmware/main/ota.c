@@ -22,8 +22,10 @@
 #include "mbedtls/sha256.h"
 #include "net_api.h"
 #include "ota_verify.h"
+#include "hal/wdt_hal.h"
 #include "usb_bridge.h"   /* usb_bridge_shutdown() only: sends no data to the remote */
 #include "version.h"
+#include "web.h"   /* web_cors() only */
 
 static const char *TAG = "ota";
 
@@ -331,9 +333,43 @@ static esp_err_t version_get(httpd_req_t *req)
     };
     char body[512];
     size_t n = api_version_json(body, sizeof(body), &v);
+    web_cors(req);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, body, (ssize_t)n);
+}
+
+/* Full chip reset through the RTC watchdog: resets the USB PHY and pads too, like the RESET button. */
+static void hard_reset_task(void *arg)
+{
+    (void)arg;
+    usb_bridge_shutdown();
+    wdt_hal_context_t rtc = RWDT_HAL_CONTEXT_DEFAULT();
+    wdt_hal_init(&rtc, WDT_RWDT, 0, false);
+    wdt_hal_write_protect_disable(&rtc);
+    wdt_hal_config_stage(&rtc, WDT_STAGE0, 2000, WDT_STAGE_ACTION_RESET_RTC);
+    wdt_hal_enable(&rtc);
+    wdt_hal_write_protect_enable(&rtc);
+    for (;;) vTaskDelay(1);
+}
+
+/* POST /api/restart: restart the bridge through the same clean USB shutdown as an update.
+ * POST /api/restart?hard=1: full chip reset instead (as if RESET had been pressed). */
+static esp_err_t restart_post(httpd_req_t *req)
+{
+    char q[16] = "";
+    web_cors(req);
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK && strstr(q, "hard=1")) {
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"ok\":true,\"hard\":true}\n");
+        xTaskCreate(hard_reset_task, "hard_reset", 3072, NULL, 10, NULL);
+        return ESP_OK;
+    }
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, "{\"ok\":true,\"restarting_in_ms\":1000}\n");
+    esp_timer_stop(s_reboot_timer);
+    esp_timer_start_once(s_reboot_timer, 1000 * 1000);
+    return ESP_OK;
 }
 
 void ota_register(httpd_handle_t server)
@@ -344,4 +380,6 @@ void ota_register(httpd_handle_t server)
     const httpd_uri_t ver = { .uri = "/api/version", .method = HTTP_GET, .handler = version_get };
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &post));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &ver));
+    const httpd_uri_t rst = { .uri = "/api/restart", .method = HTTP_POST, .handler = restart_post };
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &rst));
 }

@@ -1,0 +1,703 @@
+/**
+ * Mock Cobra bridge for developing the app without hardware.
+ *
+ *   npm run mock-bridge                    # http://localhost:8787
+ *   npm run mock-bridge -- --port 9000 --armed --key-arm
+ *   npm run mock-bridge -- --old-firmware  # no /api/scripts, no `fired` lines
+ *
+ * Serves the bridge's HTTP API (firmware/README.md, "HTTP API" and "Control")
+ * with realistic lines: an 18R2 on firmware 6.1.9r in TEST, a 36M with banks
+ * A and B on channels 0 and 1, an 18M on channel 2 (eMatch 14.8 V, continuity
+ * on cue 1), and a 5-event script "BridgeTest".
+ *
+ * Behaviour, as seen on the bench (docs/protocol/verified.md):
+ * - the remote cannot be armed over USB: {"cmd":"mode","mode":"arm"} is sent
+ *   but the mock remote stays in TEST;
+ * - fire and play are accepted in TEST (the remote marks the cues on its own
+ *   display and runs the timeline) but nothing fires, so no cue is marked
+ *   fired; cues are marked fired only when the remote is ARMED and a module
+ *   on that channel has its key in ARM;
+ * - module_mode changes the module 2 s after the reply;
+ * - play runs the script: a `show` line reports elapsed time and the next
+ *   event, and each event's cues are marked fired when its time comes
+ *   (with the same rule as fire: remote ARMED and a module on the event's
+ *   channel keyed to ARM). pause/resume hold and continue the clock, stop
+ *   ends the run, and the run ends by itself after the last event;
+ * - POST /api/restart answers, then the mock is unreachable for 3 s and
+ *   comes back with up_ms from 0 (fired cues and any run are cleared).
+ *
+ * Mock-only controls (also typed on stdin: `a` toggles ARMED, `k` toggles the
+ * 18M's key, `u` unplugs/replugs the remote, `d` drops the bridge for 10 s,
+ * `r` resets fired cues):
+ *   POST /mock/arm     {"armed":true}
+ *   POST /mock/key     {"module":2,"key":"ARM"}
+ *   POST /mock/usb     {"open":false}     (remote unplugged: no remote, no modules)
+ *   POST /mock/down    {"seconds":10}     (requests hang, as if out of range)
+ *   POST /mock/reset
+ *   POST /api/restart  (as the real bridge: reply, then 3 s unreachable)
+ *   GET  /mock         (state summary)
+ */
+import { createServer, IncomingMessage, ServerResponse } from "node:http";
+import * as readline from "node:readline";
+
+// ---------------------------------------------------------------- options
+
+const args = process.argv.slice(2);
+const flag = (name: string) => args.includes(name);
+const opt = (name: string, def: string) => {
+  const i = args.indexOf(name);
+  return i >= 0 && args[i + 1] ? args[i + 1] : def;
+};
+const PORT = Number(opt("--port", process.env.PORT ?? "8787"));
+const OLD_FIRMWARE = flag("--old-firmware");
+
+// ---------------------------------------------------------------- state
+
+let boot = Date.now();
+const up = () => Date.now() - boot;
+
+interface MockModule {
+  id: number;
+  type: string;
+  bank: string | null;
+  channel: number;
+  batt: [number, number];
+  signal: number; // dBm without the sign
+  ematch: boolean;
+  volts: number;
+  key: "ARM" | "TEST";
+  cont: number[];
+  heardAt: number;
+}
+
+const remote = {
+  channel: 0,
+  mode: "TEST" as "TEST" | "ARMED",
+  battery: 9,
+  statusAt: Date.now(),
+};
+
+function initialModules(): MockModule[] {
+  const now = Date.now();
+  return [
+    { id: 0, type: "36M", bank: "A", channel: 0, batt: [9, 9], signal: 7, ematch: false, volts: 14.8, key: "TEST", cont: [], heardAt: now },
+    { id: 1, type: "36M", bank: "B", channel: 1, batt: [9, 9], signal: 8, ematch: false, volts: 14.8, key: "TEST", cont: [], heardAt: now },
+    { id: 2, type: "18M", bank: null, channel: 2, batt: [5, 5], signal: 28, ematch: true, volts: 14.8, key: "TEST", cont: [1], heardAt: now },
+  ];
+}
+let modules = initialModules();
+if (flag("--armed")) remote.mode = "ARMED";
+if (flag("--key-arm")) modules.forEach((m) => (m.key = "ARM"));
+
+/** channel -> fired cues, and the cues of the latest fire on that channel. */
+let fired = new Map<number, { fired: Set<number>; last: number[] }>();
+
+const control = {
+  accepted: 0,
+  refused: 0,
+  last: null as null | { cmd: string; result: string; frame: string | null; src: string; at: number },
+};
+
+let downUntil = 0;
+/** false: the remote is unplugged from the bridge's USB (no remote or module lines). */
+let usbOpen = true;
+
+/** A script run (play): clock in ms of run time, excluding pauses. */
+interface Show {
+  script: number;
+  startedAt: number;
+  /** Run time already accumulated before `startedAt` (start row, earlier segments). */
+  baseMs: number;
+  pausedAt: number | null;
+  /** Events already fired (by index). */
+  done: number;
+  updatedAt: number;
+}
+let show: Show | null = null;
+
+const SCRIPTS = [
+  {
+    id: 0,
+    name: "BridgeTest",
+    trigger_channel: 2,
+    events: [
+      { time_cs: 0, step: false, channel: 2, cues: [1], group: 0, row: 2, desc: "Opening single" },
+      { time_cs: 150, step: false, channel: 2, cues: [2], group: 0, row: 3, desc: "Comet" },
+      { time_cs: 325, step: false, channel: 2, cues: [3, 4], group: 0, row: 4, desc: "Pair of mines" },
+      { time_cs: 500, step: false, channel: 2, cues: [5], group: 0, row: 5, desc: "Cake" },
+      { time_cs: 1250, step: false, channel: 2, cues: [18], group: 0, row: 6, desc: "Finale salute" },
+    ],
+  },
+];
+
+// ---------------------------------------------------------------- show (script runs)
+
+function showElapsedMs(sh: Show, now = Date.now()): number {
+  return sh.baseMs + ((sh.pausedAt ?? now) - sh.startedAt);
+}
+
+function markFired(ch: number, cues: number[], why: string) {
+  const armedModule = modules.some((m) => m.channel === ch && m.key === "ARM");
+  if (remote.mode === "TEST") {
+    console.log(`[mock] ${why}: channel ${ch} cues ${cues.join(",")} accepted in TEST: shown on the remote, nothing fires`);
+  } else if (armedModule) {
+    const f = fired.get(ch) ?? { fired: new Set<number>(), last: [] };
+    cues.forEach((c) => f.fired.add(c));
+    f.last = [...cues];
+    fired.set(ch, f);
+    console.log(`[mock] FIRED channel ${ch} cues ${cues.join(",")} (${why})`);
+  } else {
+    console.log(`[mock] ${why}: channel ${ch} cues ${cues.join(",")} not fired (ARMED, but no module key in ARM on the channel)`);
+  }
+}
+
+/** Fires the events whose time has come; ends the run after the last one. */
+function tickShow() {
+  if (!show) return;
+  const script = SCRIPTS.find((x) => x.id === show!.script);
+  if (!script) {
+    show = null;
+    return;
+  }
+  const cs = showElapsedMs(show) / 10;
+  while (show.done < script.events.length && script.events[show.done].time_cs <= cs) {
+    const e = script.events[show.done];
+    markFired(e.channel, e.cues, `script ${script.id} event ${show.done}`);
+    show.done++;
+  }
+  show.updatedAt = Date.now();
+  if (show.done >= script.events.length) {
+    console.log(`[mock] script ${script.id} finished`);
+    show = null;
+  }
+}
+setInterval(tickShow, 20);
+
+// ---------------------------------------------------------------- frames
+
+const frames: { t_ms: number; dir: "rx" | "tx"; hex: string }[] = [];
+function logFrame(dir: "rx" | "tx", bytes: number[]) {
+  const sum = bytes.reduce((a, b) => (a + b) & 0xff, 0);
+  const all = [...bytes, sum];
+  frames.push({ t_ms: up(), dir, hex: all.map((b) => b.toString(16).padStart(2, "0")).join("") });
+  while (frames.length > 50) frames.shift();
+}
+const spaced = (hex: string) => hex.match(/../g)?.join(" ") ?? "";
+
+// Background chatter: heartbeat and status replies, like the real log.
+setInterval(() => {
+  logFrame("rx", [0x30, 0x09, 0x01, 0x01, 0x00, 0x02, 0x00, 0x20]);
+  logFrame("tx", [0x66]);
+  logFrame("rx", [0x41, 0x10, 0x00, remote.channel, 0x01, 0x00, remote.battery, remote.mode === "ARMED" ? 2 : 1]);
+  remote.statusAt = Date.now();
+  // modules report regularly
+  for (const m of modules) m.heardAt = Date.now() - Math.floor(Math.random() * 1500);
+}, 1000);
+
+// ---------------------------------------------------------------- lines
+
+const line = (o: unknown) => JSON.stringify(o) + "\n";
+
+function statusText(): string {
+  const now = Date.now();
+  let out = "";
+  out += line({
+    t: "hello",
+    v: 1,
+    fw: "cobra_bridge",
+    fw_ver: "mock-0.1",
+    up_ms: up(),
+    read_only: false,
+    control: "settings,firing",
+  });
+  out += line({
+    t: "net",
+    sta: "connected",
+    ssid: "Home",
+    ip: "127.0.0.1",
+    rssi: -55,
+    bssid: "a4:2b:b0:01:fe:0c",
+    channel: 6,
+    retries: 0,
+    reason: 0,
+    hostname: "cobra-bridge",
+    mdns: true,
+    ap_ssid: "cobra-bridge-MOCK",
+  });
+  out += line({
+    t: "control",
+    enabled: true,
+    settings: true,
+    firing: true,
+    auth: "none",
+    accepted: control.accepted,
+    refused: control.refused,
+    last: control.last
+      ? {
+          cmd: control.last.cmd,
+          result: control.last.result,
+          frame: control.last.frame,
+          src: control.last.src,
+          ago_ms: now - control.last.at,
+        }
+      : null,
+  });
+  out += line({
+    t: "bridge",
+    up_ms: up(),
+    usb: usbOpen ? "open" : "waiting",
+    vid: "2504",
+    pid: "0300",
+    led: "answering",
+    led_words: "green, steady (remote answering, modules listed)",
+    opens: 1,
+    first_rx_ms: 2350,
+    rx: frames.filter((f) => f.dir === "rx").length,
+    tx: frames.filter((f) => f.dir === "tx").length,
+    junk: 0,
+    last_rx_ago_ms: 300,
+    refused: 0,
+    tx_err: 0,
+    watchdog: 0,
+    modules: usbOpen ? modules.length : 0,
+    stale: usbOpen ? modules.filter((m) => now - m.heardAt > 30000).length : 0,
+    open_err: null,
+  });
+  const shown = usbOpen ? modules : [];
+  if (usbOpen) out += line({
+    t: "remote",
+    type: 1,
+    type_name: "18R2",
+    fw: "6.1.9r",
+    channel: remote.channel,
+    mode: remote.mode,
+    mode_raw: remote.mode === "ARMED" ? 2 : 1,
+    battery: remote.battery,
+    status_hex: `00 00 00 00 0${remote.mode === "ARMED" ? 2 : 1} 00 65 c3`,
+    status_age_ms: now - remote.statusAt,
+    hb: { device: 0, module: 2, fired: 0, extra: 32 },
+  });
+  for (const m of shown) {
+    out += line({
+      t: "module",
+      id: m.id,
+      type: m.type,
+      bank: m.bank,
+      channel: m.channel,
+      batt: m.batt,
+      signal_dbm: -m.signal,
+      igniter: m.ematch ? "eMatch" : "clip-on",
+      volts: m.volts,
+      key: m.key,
+      armed: m.key === "ARM" && remote.mode === "ARMED",
+      cont: m.cont,
+      heard_ms: now - m.heardAt,
+      stale: now - m.heardAt > 30000,
+    });
+  }
+  out += line({ t: "modules_end", n: shown.length, ids: shown.map((m) => m.id) });
+  out += line({
+    t: "usbdev",
+    addr: 1,
+    vid: "1A40",
+    pid: "0101",
+    class: 9,
+    speed: "full",
+    parent: 0,
+    port: 1,
+    ifaces: [9],
+    n_if: 1,
+    mfr: "",
+    product: "USB 2.0 Hub",
+    cobra: false,
+  });
+  out += line({
+    t: "usbdev",
+    addr: 2,
+    vid: "2504",
+    pid: "0300",
+    class: 2,
+    speed: "full",
+    parent: 1,
+    port: 4,
+    ifaces: [2, 10],
+    n_if: 2,
+    mfr: "COBRA FIRING SYSTEMS",
+    product: "COBRA 18R2",
+    cobra: true,
+  });
+  if (!OLD_FIRMWARE) {
+    // Field names as in the brief for the firmware's `show` line; `paused` is mock-only.
+    out += line(
+      show
+        ? {
+            t: "show",
+            running: true,
+            script: show.script,
+            elapsed_cs: Math.floor(showElapsedMs(show, show.updatedAt) / 10),
+            next_event: show.done,
+            age_ms: now - show.updatedAt,
+            paused: show.pausedAt !== null,
+          }
+        : { t: "show", running: false, script: null, elapsed_cs: 0, next_event: null, age_ms: 0, paused: false },
+    );
+    const channels = [...new Set(shown.map((m) => m.channel))].sort((a, b) => a - b);
+    for (const c of channels) {
+      const f = fired.get(c);
+      out += line({ t: "fired", channel: c, fired: f ? [...f.fired].sort((a, b) => a - b) : [], last: f?.last ?? [] });
+    }
+  }
+  out += "not json, ignored by a defensive parser\n";
+  out += line({ t: "future_line_type", x: 1 });
+  return out;
+}
+
+function scriptsText(): string {
+  let out = "";
+  for (const s of SCRIPTS) {
+    const length_cs = s.events.length ? s.events[s.events.length - 1].time_cs : 0;
+    // Field names as in the firmware work in progress (firmware/main/ble_json.c blej_script/blej_event).
+    out += line({
+      t: "script",
+      id: s.id,
+      name: s.name,
+      trigger_channel: s.trigger_channel,
+      button: 1,
+      button2_raw: -1,
+      events: s.events.length,
+      length_cs,
+      step: false,
+      timecode: 0,
+      stored: 1,
+      events_truncated: false,
+      groups: [],
+    });
+    s.events.forEach((e, index) => {
+      out += line({ t: "event", script: s.id, index, ...e });
+    });
+  }
+  out += line({ t: "scripts_end", n: SCRIPTS.length, truncated: false, reading: false, end: null });
+  return out;
+}
+
+function framesText(): string {
+  return (
+    frames.map((f) => line({ t: "frame", t_ms: f.t_ms, dir: f.dir, len: f.hex.length / 2, hex: f.hex, cut: false })).join("") +
+    line({ t: "frames_end", n: frames.length })
+  );
+}
+
+// ---------------------------------------------------------------- control
+
+const KEYS: Record<string, string[]> = {
+  flash: ["module", "on"],
+  remote_channel: ["channel"],
+  module_channel: ["module", "channel", "bank"],
+  module_mode: ["module", "ematch", "volts"],
+  mode: ["mode"],
+  fire: ["channel", "cues"],
+  stop: [],
+  fire_disable: ["on"],
+  refresh: [],
+  // being added to the firmware now; accepted here so the app can be tried
+  play: ["script", "row", "paused"],
+  pause: [],
+  resume: [],
+  step: [],
+  fired: ["channel"],
+  fired_walk: [],
+  scripts: [],
+  reboot_remote: [],
+};
+const VOLTS = ["9", "12", "14.8", "18", "24"];
+
+type Reply = { status: number; body: Record<string, unknown> };
+
+function refuse(status: number, error: string, detail: string, cmd: unknown): Reply {
+  control.refused++;
+  return { status, body: { ok: false, error, detail, cmd: typeof cmd === "string" ? cmd : null } };
+}
+
+function sent(cmd: string, describe: string, bytes: number[], src: string, extra: Record<string, unknown> = {}): Reply {
+  logFrame("tx", bytes);
+  const frame = spaced(frames[frames.length - 1].hex);
+  control.accepted++;
+  control.last = { cmd: describe, result: "sent 1x", frame, src, at: Date.now() };
+  return { status: 200, body: { ok: true, result: "sent", detail: null, cmd, frame, sends: 1, ...extra } };
+}
+
+const isInt = (v: unknown, lo: number, hi: number): v is number =>
+  typeof v === "number" && Number.isInteger(v) && v >= lo && v <= hi;
+
+function handleControl(raw: string, src: string): Reply {
+  let req: unknown;
+  try {
+    req = JSON.parse(raw);
+  } catch {
+    return refuse(400, "bad_json", "not one flat JSON object", null);
+  }
+  if (typeof req !== "object" || req === null || Array.isArray(req)) return refuse(400, "bad_json", "not an object", null);
+  const r = req as Record<string, unknown>;
+  const cmd = r.cmd;
+  if (typeof cmd !== "string") return refuse(400, "missing_field", "cmd is missing", null);
+  const keys = KEYS[cmd];
+  if (!keys) return refuse(400, "unknown_cmd", `unknown command ${cmd}`, cmd);
+  if (OLD_FIRMWARE && ["play", "pause", "resume", "step", "fired", "fired_walk", "scripts", "reboot_remote"].includes(cmd)) {
+    return refuse(400, "unknown_cmd", `unknown command ${cmd}`, cmd);
+  }
+  for (const k of Object.keys(r)) if (k !== "cmd" && !keys.includes(k)) return refuse(400, "unknown_key", `key ${k}`, cmd);
+  for (const k of keys) if (!(k in r)) return refuse(400, "missing_field", `${k} is missing`, cmd);
+  if (!usbOpen) return refuse(503, "usb_not_open", "the remote is not connected to the bridge", cmd);
+
+  switch (cmd) {
+    case "fire": {
+      if (!isInt(r.channel, 0, 199)) return refuse(400, "out_of_range", "channel 0-199", cmd);
+      const cues = r.cues;
+      if (!Array.isArray(cues) || cues.length === 0 || !cues.every((c) => isInt(c, 1, 18))) {
+        return refuse(400, "out_of_range", "cues 1-18 (at least one)", cmd);
+      }
+      const ch = r.channel;
+      const mask = (cues as number[]).reduce((m, c) => m | (1 << (c - 1)), 0);
+      const reply = sent(cmd, `fire channel ${ch} cues ${cues.join(",")}`, [0x67, ch >> 8, ch & 0xff, mask & 0xff, (mask >> 8) & 0xff, (mask >> 16) & 0xff], src);
+      markFired(ch, cues as number[], "fire");
+      return reply;
+    }
+    case "stop":
+      if (show) console.log(`[mock] script ${show.script} stopped`);
+      show = null;
+      return sent(cmd, "stop", [0x71], src);
+    case "refresh":
+      return sent(cmd, "module refresh", [0x63], src);
+    case "remote_channel": {
+      if (!isInt(r.channel, 0, 199)) return refuse(400, "out_of_range", "channel 0-199", cmd);
+      const ch = r.channel;
+      setTimeout(() => (remote.channel = ch), 300);
+      return sent(cmd, `remote channel ${ch}`, [0x23, ch >> 8, ch & 0xff], src);
+    }
+    case "module_mode": {
+      if (!isInt(r.module, 0, 65533)) return refuse(400, "out_of_range", "module 0-65533", cmd);
+      if (typeof r.ematch !== "boolean") return refuse(400, "wrong_type", "ematch is a boolean", cmd);
+      if (typeof r.volts !== "string") return refuse(400, "wrong_type", "volts is a string", cmd);
+      if (!VOLTS.includes(r.volts)) return refuse(400, "out_of_range", "volts 9/12/14.8/18/24", cmd);
+      const id = r.module;
+      const ematch = r.ematch;
+      const volts = Number(r.volts);
+      const m = modules.find((x) => x.id === id);
+      const parent = m?.bank && m.bank !== "A" ? modules.find((x) => x.type === m.type && x.bank === "A") : undefined;
+      const address = parent ? parent.id : id;
+      setTimeout(() => {
+        const target = modules.find((x) => x.id === id);
+        if (!target) return;
+        target.ematch = ematch;
+        target.volts = volts;
+        // batteries read relative to the voltage setting (verified.md)
+        const level = volts >= 14.8 ? 5 : 9;
+        target.batt = [level, level];
+        console.log(`[mock] module ${id} now ${ematch ? "eMatch" : "clip-on"} ${volts} V`);
+      }, 2000);
+      return sent(cmd, `module ${id} mode ${ematch ? "ematch" : "clip"} ${r.volts} V`, [0x27, address >> 8, address & 0xff, VOLTS.indexOf(r.volts) + (ematch ? 8 : 0)], src, {
+        module: id,
+        address,
+        address_rule: m ? (parent ? "parent" : "own") : "not_in_table",
+      });
+    }
+    case "mode": {
+      if (r.mode !== "test" && r.mode !== "arm") return refuse(400, "out_of_range", "mode test/arm", cmd);
+      // The real remote ignores arm over USB (verified.md); test is honoured.
+      if (r.mode === "test") remote.mode = "TEST";
+      return sent(cmd, `mode ${r.mode === "arm" ? "ARM" : "TEST"}`, [r.mode === "arm" ? 0x22 : 0x21], src);
+    }
+    case "play": {
+      if (!isInt(r.script, 0, 99) || !isInt(r.row, 0, 65535)) return refuse(400, "out_of_range", "script 0-99, row", cmd);
+      if (typeof r.paused !== "boolean") return refuse(400, "wrong_type", "paused is a boolean", cmd);
+      const script = SCRIPTS.find((x) => x.id === r.script);
+      if (script) {
+        // Start at the given row (0 = from the top): earlier events count as done.
+        const row = r.row as number;
+        const first = row === 0 ? 0 : Math.max(0, script.events.findIndex((e) => e.row >= row));
+        const now = Date.now();
+        show = {
+          script: script.id,
+          startedAt: now,
+          baseMs: first > 0 ? script.events[first].time_cs * 10 : 0,
+          pausedAt: r.paused ? now : null,
+          done: first,
+          updatedAt: now,
+        };
+        console.log(`[mock] script ${script.id} playing${r.paused ? " (paused)" : ""}`);
+      }
+      return sent(cmd, `play script ${r.script} row ${r.row}`, [0x78, 0, r.script, r.row >> 8, r.row & 0xff, r.paused ? 1 : 0], src);
+    }
+    case "pause":
+      if (show && show.pausedAt === null) show.pausedAt = Date.now();
+      return sent(cmd, "pause", [0x69], src);
+    case "resume":
+      if (show && show.pausedAt !== null) {
+        const now = Date.now();
+        show.baseMs = showElapsedMs(show, now);
+        show.startedAt = now;
+        show.pausedAt = null;
+      }
+      return sent(cmd, "resume", [0x70], src);
+    case "step":
+      return sent(cmd, "step", [0x64], src);
+    default:
+      return sent(cmd, cmd, [0x00], src);
+  }
+}
+
+// ---------------------------------------------------------------- mock controls
+
+function setArmed(armed: boolean) {
+  remote.mode = armed ? "ARMED" : "TEST";
+  console.log(`[mock] remote ${remote.mode}`);
+}
+function setKey(id: number, key: "ARM" | "TEST") {
+  const m = modules.find((x) => x.id === id);
+  if (m) m.key = key;
+  console.log(`[mock] module ${id} key ${key}`);
+}
+function setUsb(open: boolean) {
+  usbOpen = open;
+  if (!open) show = null;
+  console.log(`[mock] remote ${open ? "plugged in" : "unplugged"}`);
+}
+function resetMock() {
+  modules = initialModules();
+  fired = new Map();
+  remote.mode = "TEST";
+  remote.channel = 0;
+  show = null;
+  usbOpen = true;
+  console.log("[mock] reset");
+}
+
+// ---------------------------------------------------------------- server
+
+function readBody(req: IncomingMessage): Promise<string> {
+  return new Promise((resolve) => {
+    let data = "";
+    req.on("data", (c: Buffer) => {
+      data += c.toString("utf8");
+      if (data.length > 4096) req.destroy();
+    });
+    req.on("end", () => resolve(data));
+  });
+}
+
+function send(res: ServerResponse, status: number, body: string, type: string) {
+  res.writeHead(status, {
+    "Content-Type": type,
+    "Cache-Control": "no-store",
+    // Lets the web build of the app (expo start --web) talk to the mock from a browser.
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Headers": "*",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  });
+  res.end(body);
+}
+
+const server = createServer(async (req, res) => {
+  if (req.method === "OPTIONS") return send(res, 204, "", "text/plain");
+  const url = new URL(req.url ?? "/", "http://localhost");
+  const path = url.pathname;
+  const src = req.socket.remoteAddress ?? "?";
+
+  if (!path.startsWith("/mock") && Date.now() < downUntil) {
+    // Out of range: never answer (the app's timeout handles it).
+    setTimeout(() => res.destroy(), 20000);
+    return;
+  }
+
+  if (req.method === "GET" && path === "/api/status") return send(res, 200, statusText(), "application/x-ndjson");
+  if (req.method === "GET" && path === "/api/frames") return send(res, 200, framesText(), "application/x-ndjson");
+  if (req.method === "GET" && path === "/api/scripts") {
+    if (OLD_FIRMWARE) return send(res, 404, "Not found", "text/plain");
+    return send(res, 200, scriptsText(), "application/x-ndjson");
+  }
+  if (req.method === "GET" && path === "/api/version") {
+    return send(
+      res,
+      200,
+      JSON.stringify({
+        project: "cobra_bridge",
+        version: "mock-0.1+20261204.120000",
+        build_time: "2026-12-04T12:00:00Z",
+        idf: "v5.5",
+        partition: "ota_0",
+        state: "valid",
+        pending_verify: false,
+        verified: true,
+        rolled_back_from: null,
+        key: "0000000000000000",
+        up_ms: up(),
+      }),
+      "application/json",
+    );
+  }
+  if (req.method === "POST" && path === "/api/restart") {
+    console.log("[mock] restart: down for 3 s");
+    setTimeout(() => send(res, 200, JSON.stringify({ ok: true, result: "restarting", detail: null }), "application/json"), 100);
+    setTimeout(() => {
+      downUntil = Date.now() + 3000;
+      boot = Date.now() + 3000;
+      show = null;
+      fired = new Map();
+    }, 200);
+    return;
+  }
+  if (req.method === "POST" && path === "/api/control/send") {
+    const body = await readBody(req);
+    const reply = handleControl(body, src);
+    console.log(`[mock] control ${body} -> ${reply.status} ${JSON.stringify(reply.body)}`);
+    // A little latency, like the USB task round trip.
+    setTimeout(() => send(res, reply.status, JSON.stringify(reply.body), "application/json"), 150);
+    return;
+  }
+
+  // mock-only controls
+  if (path === "/mock" && req.method === "GET") {
+    return send(
+      res,
+      200,
+      JSON.stringify({ remote, usbOpen, modules: modules.map((m) => ({ id: m.id, key: m.key, channel: m.channel })), show, downUntil }),
+      "application/json",
+    );
+  }
+  if (path.startsWith("/mock/") && req.method === "POST") {
+    let body: Record<string, unknown> = {};
+    try {
+      body = JSON.parse((await readBody(req)) || "{}");
+    } catch {
+      return send(res, 400, '{"ok":false}', "application/json");
+    }
+    if (path === "/mock/arm") setArmed(body.armed !== false);
+    else if (path === "/mock/key") setKey(Number(body.module ?? 2), body.key === "TEST" ? "TEST" : "ARM");
+    else if (path === "/mock/usb") setUsb(body.open !== false);
+    else if (path === "/mock/down") downUntil = Date.now() + Number(body.seconds ?? 10) * 1000;
+    else if (path === "/mock/reset") resetMock();
+    else return send(res, 404, '{"ok":false}', "application/json");
+    return send(res, 200, '{"ok":true}', "application/json");
+  }
+  send(res, 404, "Not found", "text/plain");
+});
+
+server.listen(PORT, () => {
+  console.log(`Mock Cobra bridge on http://localhost:${PORT}${OLD_FIRMWARE ? " (old firmware: no scripts, no fired lines)" : ""}`);
+  console.log("Keys: a = toggle ARMED, k = toggle 18M key, u = unplug/replug remote, d = drop for 10 s, r = reset, q = quit");
+});
+
+if (process.stdin.isTTY) {
+  const rl = readline.createInterface({ input: process.stdin });
+  rl.on("line", (l) => {
+    const k = l.trim();
+    if (k === "a") setArmed(remote.mode !== "ARMED");
+    else if (k === "u") setUsb(!usbOpen);
+    else if (k === "k") setKey(2, modules.find((m) => m.id === 2)?.key === "ARM" ? "TEST" : "ARM");
+    else if (k === "d") {
+      downUntil = Date.now() + 10000;
+      console.log("[mock] down for 10 s");
+    } else if (k === "r") resetMock();
+    else if (k === "q") process.exit(0);
+  });
+}

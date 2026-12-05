@@ -195,7 +195,7 @@ ctl_parse_t ctl_parse(const char *body, size_t len, ctl_cmd_t *out)
     static const struct {
         const char *name;
         ctl_kind_t kind;
-        const char *keys[5];
+        const char *keys[6];
     } CMDS[] = {
         { "flash", CTL_CMD_FLASH, { "cmd", "module", "on", NULL } },
         { "remote_channel", CTL_CMD_REMOTE_CHANNEL, { "cmd", "channel", NULL } },
@@ -206,6 +206,23 @@ ctl_parse_t ctl_parse(const char *body, size_t len, ctl_cmd_t *out)
         { "stop", CTL_CMD_STOP, { "cmd", NULL } },
         { "fire_disable", CTL_CMD_FIRE_DISABLE, { "cmd", "on", NULL } },
         { "refresh", CTL_CMD_REFRESH, { "cmd", NULL } },
+        { "fired", CTL_CMD_FIRED, { "cmd", "channel", NULL } },
+        { "fired_walk", CTL_CMD_FIRED_WALK, { "cmd", NULL } },
+        { "scripts", CTL_CMD_SCRIPTS, { "cmd", NULL } },
+        { "play", CTL_CMD_PLAY, { "cmd", "script", "row", "paused", NULL } },
+        { "play_legacy", CTL_CMD_PLAY_LEGACY, { "cmd", "script", "paused", NULL } },
+        { "pause", CTL_CMD_PAUSE, { "cmd", NULL } },
+        { "resume", CTL_CMD_RESUME, { "cmd", NULL } },
+        { "step", CTL_CMD_STEP, { "cmd", NULL } },
+        { "jump_time", CTL_CMD_JUMP_TIME, { "cmd", "t", NULL } },
+        { "jump_event", CTL_CMD_JUMP_EVENT, { "cmd", "script", "row", NULL } },
+        { "alternate", CTL_CMD_ALT, { "cmd", "n", NULL } },
+        { "group_disable", CTL_CMD_GROUP_DISABLE, { "cmd", "script", "group", "on", NULL } },
+        { "deadman", CTL_CMD_DEADMAN, { "cmd", "script", "value", NULL } },
+        { "timecode", CTL_CMD_TIMECODE, { "cmd", "script", "value", NULL } },
+        { "module_disable", CTL_CMD_MODULE_DISABLE, { "cmd", "module", "on", NULL } },
+        { "reboot_remote", CTL_CMD_REBOOT, { "cmd", NULL } },
+        { "clear_scripts", CTL_CMD_CLEAR_SCRIPTS, { "cmd", "confirm", NULL } },
     };
     size_t k = 0;
     while (k < sizeof(CMDS) / sizeof(CMDS[0]) && strcmp(CMDS[k].name, cmd->str)) k++;
@@ -222,6 +239,15 @@ ctl_parse_t ctl_parse(const char *body, size_t len, ctl_cmd_t *out)
     out->kind = CMDS[k].kind;
     const field_t *m = NULL, *x, *y, *z;
     if (ctl_cmd_has_module(out->kind)) m = need(f, n, "module", V_NUM, &err);
+    /* "script" (0-254) for every command that has one. */
+    bool has_script = false;
+    for (const char *const *kk = CMDS[k].keys; *kk; kk++)
+        if (!strcmp(*kk, "script")) has_script = true;
+    if (has_script) {
+        const field_t *sc = need(f, n, "script", V_NUM, &err);
+        if (sc && !num_le(sc, COBRA_SCRIPT_ID_MAX) && !err) err = CTL_PARSE_RANGE;
+        if (sc && !err) out->script = (uint8_t)sc->num;
+    }
     switch (out->kind) {
     case CTL_CMD_FLASH:
         x = need(f, n, "on", V_BOOL, &err);
@@ -275,8 +301,78 @@ ctl_parse_t ctl_parse(const char *body, size_t len, ctl_cmd_t *out)
         if (err) break;
         out->on = x->b;
         break;
+    case CTL_CMD_FIRED:
+        x = need(f, n, "channel", V_NUM, &err);
+        if (err) break;
+        if (!num_le(x, COBRA_SET_CHANNEL_MAX)) err = CTL_PARSE_RANGE;
+        else out->channel = (uint16_t)x->num;
+        break;
+    case CTL_CMD_PLAY:
+        x = need(f, n, "row", V_NUM, &err);
+        y = need(f, n, "paused", V_BOOL, &err);
+        if (err) break;
+        if (!num_le(x, 0xFFFF)) err = CTL_PARSE_RANGE;
+        out->row = (uint16_t)x->num;
+        out->paused = y->b;
+        break;
+    case CTL_CMD_PLAY_LEGACY:
+        y = need(f, n, "paused", V_BOOL, &err);
+        if (err) break;
+        out->paused = y->b;
+        break;
+    case CTL_CMD_JUMP_TIME:
+        x = need(f, n, "t", V_NUM, &err);
+        if (err) break;
+        if (!num_le(x, CTL_JUMP_TIME_MAX)) err = CTL_PARSE_RANGE;
+        else out->t = x->num;
+        break;
+    case CTL_CMD_JUMP_EVENT:
+        x = need(f, n, "row", V_NUM, &err);
+        if (err) break;
+        if (!num_le(x, 0xFFFF)) err = CTL_PARSE_RANGE;
+        else out->row = (uint16_t)x->num;
+        break;
+    case CTL_CMD_ALT:
+        x = need(f, n, "n", V_NUM, &err);
+        if (err) break;
+        if (x->num_big || (x->num != 1 && x->num != 2)) err = CTL_PARSE_RANGE;
+        else out->alt = (uint8_t)x->num;
+        break;
+    case CTL_CMD_GROUP_DISABLE:
+        x = need(f, n, "group", V_NUM, &err);
+        y = need(f, n, "on", V_BOOL, &err);
+        if (err) break;
+        if (!num_le(x, 255)) err = CTL_PARSE_RANGE;
+        out->group = (uint8_t)x->num;
+        out->on = y->b;
+        break;
+    case CTL_CMD_DEADMAN:
+    case CTL_CMD_TIMECODE:
+        x = need(f, n, "value", V_NUM, &err);
+        if (err) break;
+        if (out->kind == CTL_CMD_DEADMAN ? !(num_le(x, 18) || (!x->num_big && (x->num == 23 || x->num == 29)))
+                                         : !num_le(x, 2))
+            err = CTL_PARSE_RANGE;
+        else out->value = (uint8_t)x->num;
+        break;
+    case CTL_CMD_MODULE_DISABLE:
+        x = need(f, n, "on", V_BOOL, &err);
+        if (err) break;
+        out->on = x->b;
+        break;
+    case CTL_CMD_CLEAR_SCRIPTS:
+        /* The one command with a confirmation: the literal "confirm":"erase", nothing else. */
+        z = find(f, n, "confirm");
+        if (!z || z->type != V_STR || strcmp(z->str, "erase")) err = CTL_PARSE_CONFIRM;
+        break;
     case CTL_CMD_STOP:
     case CTL_CMD_REFRESH:
+    case CTL_CMD_FIRED_WALK:
+    case CTL_CMD_SCRIPTS:
+    case CTL_CMD_PAUSE:
+    case CTL_CMD_RESUME:
+    case CTL_CMD_STEP:
+    case CTL_CMD_REBOOT:
         break;
     }
     if (!err && m) {
@@ -299,6 +395,7 @@ const char *ctl_parse_code(ctl_parse_t e)
     case CTL_PARSE_MISSING:     return "missing_field";
     case CTL_PARSE_TYPE:        return "wrong_type";
     case CTL_PARSE_RANGE:       return "out_of_range";
+    case CTL_PARSE_CONFIRM:     return "confirm_required";
     }
     return "?";
 }
@@ -311,12 +408,13 @@ const char *ctl_parse_text(ctl_parse_t e)
     case CTL_PARSE_SYNTAX:      return "not one flat JSON object of strings, integers and booleans";
     case CTL_PARSE_DUPLICATE:   return "a key appears twice";
     case CTL_PARSE_UNKNOWN_KEY: return "a key this command does not take";
-    case CTL_PARSE_UNKNOWN_CMD: return "cmd must be flash, remote_channel, module_channel, module_mode, mode, fire, "
-                                       "stop, fire_disable or refresh";
+    case CTL_PARSE_UNKNOWN_CMD: return "unknown cmd (see README, Control, for the list)";
     case CTL_PARSE_MISSING:     return "a field this command needs is missing";
     case CTL_PARSE_TYPE:        return "a field has the wrong type";
     case CTL_PARSE_RANGE:       return "out of range: module 0-65533, channel 0-199, bank 0-4, volts 9/12/14.8/18/24, "
-                                       "mode test/arm, cues 1-18 (at least one)";
+                                       "mode test/arm, cues 1-18 (at least one), script 0-254, row 0-65535, "
+                                       "t 0-1000000, n 1-2, group 0-255, deadman 0/1-18/23/29, timecode 0-2";
+    case CTL_PARSE_CONFIRM:     return "clear_scripts erases every script on the remote: send \"confirm\":\"erase\"";
     }
     return "?";
 }
@@ -336,6 +434,23 @@ const char *ctl_cmd_name(ctl_kind_t k)
     case CTL_CMD_STOP:           return "stop";
     case CTL_CMD_FIRE_DISABLE:   return "fire_disable";
     case CTL_CMD_REFRESH:        return "refresh";
+    case CTL_CMD_FIRED:          return "fired";
+    case CTL_CMD_FIRED_WALK:     return "fired_walk";
+    case CTL_CMD_SCRIPTS:        return "scripts";
+    case CTL_CMD_PLAY:           return "play";
+    case CTL_CMD_PLAY_LEGACY:    return "play_legacy";
+    case CTL_CMD_PAUSE:          return "pause";
+    case CTL_CMD_RESUME:         return "resume";
+    case CTL_CMD_STEP:           return "step";
+    case CTL_CMD_JUMP_TIME:      return "jump_time";
+    case CTL_CMD_JUMP_EVENT:     return "jump_event";
+    case CTL_CMD_ALT:            return "alternate";
+    case CTL_CMD_GROUP_DISABLE:  return "group_disable";
+    case CTL_CMD_DEADMAN:        return "deadman";
+    case CTL_CMD_TIMECODE:       return "timecode";
+    case CTL_CMD_MODULE_DISABLE: return "module_disable";
+    case CTL_CMD_REBOOT:         return "reboot_remote";
+    case CTL_CMD_CLEAR_SCRIPTS:  return "clear_scripts";
     }
     return "?";
 }
@@ -353,26 +468,82 @@ uint8_t ctl_cmd_opcode(ctl_kind_t k)
     case CTL_CMD_STOP:           return COBRA_TX_STOP;
     case CTL_CMD_FIRE_DISABLE:   return COBRA_TX_FIRE_DISABLE;
     case CTL_CMD_REFRESH:        return COBRA_TX_REFRESH;
+    case CTL_CMD_FIRED:          return COBRA_TX_FIRED;
+    case CTL_CMD_FIRED_WALK:     return COBRA_TX_FIRED_NEXT;
+    case CTL_CMD_SCRIPTS:        return COBRA_TX_SCRIPT_NEXT;
+    case CTL_CMD_PLAY:           return COBRA_TX_PLAY;
+    case CTL_CMD_PLAY_LEGACY:    return COBRA_TX_PLAY_LEGACY;
+    case CTL_CMD_PAUSE:          return COBRA_TX_PAUSE;
+    case CTL_CMD_RESUME:         return COBRA_TX_RESUME;
+    case CTL_CMD_STEP:           return COBRA_TX_STEP;
+    case CTL_CMD_JUMP_TIME:      return COBRA_TX_JUMP_TIME;
+    case CTL_CMD_JUMP_EVENT:     return COBRA_TX_JUMP_EVENT;
+    case CTL_CMD_ALT:            return COBRA_TX_ALT1;   /* alternate 2: ctl_cmd_op() */
+    case CTL_CMD_GROUP_DISABLE:  return COBRA_TX_SET_DISABLE_GROUP;
+    case CTL_CMD_DEADMAN:        return COBRA_TX_SET_DEADMAN;
+    case CTL_CMD_TIMECODE:       return COBRA_TX_SET_TIMECODE;
+    case CTL_CMD_MODULE_DISABLE: return COBRA_TX_SET_MODULE_DISABLE;
+    case CTL_CMD_REBOOT:         return COBRA_TX_REBOOT;
+    case CTL_CMD_CLEAR_SCRIPTS:  return COBRA_TX_CLEAR_SCRIPTS;
     }
     return 0;
 }
 
+uint8_t ctl_cmd_op(const ctl_cmd_t *c)
+{
+    if (c->kind == CTL_CMD_ALT && c->alt == 2) return COBRA_TX_ALT2;
+    return ctl_cmd_opcode(c->kind);
+}
+
 bool ctl_cmd_is_firing(ctl_kind_t k)
 {
-    return k == CTL_CMD_MODE_TEST || k == CTL_CMD_MODE_ARM || k == CTL_CMD_FIRE || k == CTL_CMD_STOP ||
-           k == CTL_CMD_FIRE_DISABLE;
+    switch (k) {
+    case CTL_CMD_MODE_TEST:
+    case CTL_CMD_MODE_ARM:
+    case CTL_CMD_FIRE:
+    case CTL_CMD_STOP:
+    case CTL_CMD_FIRE_DISABLE:
+    case CTL_CMD_PLAY:
+    case CTL_CMD_PLAY_LEGACY:
+    case CTL_CMD_PAUSE:
+    case CTL_CMD_RESUME:
+    case CTL_CMD_STEP:
+    case CTL_CMD_JUMP_TIME:
+    case CTL_CMD_JUMP_EVENT:
+    case CTL_CMD_ALT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool ctl_cmd_fires(ctl_kind_t k)
+{
+    return k == CTL_CMD_FIRE || k == CTL_CMD_STEP || k == CTL_CMD_PLAY || k == CTL_CMD_PLAY_LEGACY ||
+           k == CTL_CMD_ALT;
 }
 
 unsigned ctl_cmd_auth(ctl_kind_t k)
 {
     if (ctl_cmd_is_firing(k)) return COBRA_TX_AUTH_FIRING;
-    if (k == CTL_CMD_REFRESH) return COBRA_TX_AUTH_NONE;
-    return COBRA_TX_AUTH_SETTINGS;
+    switch (k) {
+    case CTL_CMD_REFRESH:
+    case CTL_CMD_FIRED:
+    case CTL_CMD_FIRED_WALK:
+    case CTL_CMD_SCRIPTS:
+        return COBRA_TX_AUTH_NONE;
+    case CTL_CMD_REBOOT:
+    case CTL_CMD_CLEAR_SCRIPTS:
+        return COBRA_TX_AUTH_MAINT;
+    default:
+        return COBRA_TX_AUTH_SETTINGS;
+    }
 }
 
 bool ctl_cmd_has_module(ctl_kind_t k)
 {
-    return k == CTL_CMD_FLASH || k == CTL_CMD_MODULE_CHANNEL || k == CTL_CMD_MODULE_MODE;
+    return k == CTL_CMD_FLASH || k == CTL_CMD_MODULE_CHANNEL || k == CTL_CMD_MODULE_MODE ||
+           k == CTL_CMD_MODULE_DISABLE;
 }
 
 unsigned ctl_cmd_sends(const ctl_cmd_t *c)
@@ -422,6 +593,57 @@ void ctl_cmd_describe(const ctl_cmd_t *c, char *out, size_t cap)
         break;
     case CTL_CMD_REFRESH:
         snprintf(out, cap, "module refresh");
+        break;
+    case CTL_CMD_FIRED:
+        snprintf(out, cap, "read fired cues channel %u", c->channel);
+        break;
+    case CTL_CMD_FIRED_WALK:
+        snprintf(out, cap, "fired-cue walk");
+        break;
+    case CTL_CMD_SCRIPTS:
+        snprintf(out, cap, "read scripts");
+        break;
+    case CTL_CMD_PLAY:
+        snprintf(out, cap, "play script %u from row %u%s", c->script, c->row, c->paused ? " paused" : "");
+        break;
+    case CTL_CMD_PLAY_LEGACY:
+        snprintf(out, cap, "play (legacy) script %u%s", c->script, c->paused ? " paused" : "");
+        break;
+    case CTL_CMD_PAUSE:
+        snprintf(out, cap, "pause");
+        break;
+    case CTL_CMD_RESUME:
+        snprintf(out, cap, "resume");
+        break;
+    case CTL_CMD_STEP:
+        snprintf(out, cap, "step");
+        break;
+    case CTL_CMD_JUMP_TIME:
+        snprintf(out, cap, "jump to time %lu (raw)", (unsigned long)c->t);
+        break;
+    case CTL_CMD_JUMP_EVENT:
+        snprintf(out, cap, "jump script %u to row %u", c->script, c->row);
+        break;
+    case CTL_CMD_ALT:
+        snprintf(out, cap, "alternate event %u", c->alt);
+        break;
+    case CTL_CMD_GROUP_DISABLE:
+        snprintf(out, cap, "script %u group %u disable %s", c->script, c->group, c->on ? "on" : "off");
+        break;
+    case CTL_CMD_DEADMAN:
+        snprintf(out, cap, "script %u deadman %u", c->script, c->value);
+        break;
+    case CTL_CMD_TIMECODE:
+        snprintf(out, cap, "script %u timecode %u", c->script, c->value);
+        break;
+    case CTL_CMD_MODULE_DISABLE:
+        snprintf(out, cap, "module %u disable %s", c->module, c->on ? "on" : "off");
+        break;
+    case CTL_CMD_REBOOT:
+        snprintf(out, cap, "reboot remote");
+        break;
+    case CTL_CMD_CLEAR_SCRIPTS:
+        snprintf(out, cap, "CLEAR ALL SCRIPTS");
         break;
     }
 }
@@ -476,10 +698,54 @@ size_t ctl_payload(const ctl_cmd_t *c, uint16_t a, uint8_t *out, size_t cap)
         p[0] = c->on ? 1 : 0;
         n = 1;
         break;
+    case CTL_CMD_FIRED:
+        /* The form for a remote below 7.0 (1 byte); usb_bridge.c rebuilds it for the remote it talks to. */
+        n = cobra_fired_request(c->channel, NULL, p);
+        break;
+    case CTL_CMD_FIRED_WALK:
+    case CTL_CMD_SCRIPTS:
+        p[0] = 0xFF;   /* "first" */
+        n = 1;
+        break;
+    case CTL_CMD_PLAY:
+        p[0] = c->script, p[1] = c->paused ? 1 : 0, p[2] = (uint8_t)(c->row >> 8), p[3] = (uint8_t)c->row, p[4] = 0;
+        n = 5;
+        break;
+    case CTL_CMD_PLAY_LEGACY:
+        p[0] = c->script, p[1] = c->paused ? 1 : 0;
+        n = 2;
+        break;
+    case CTL_CMD_JUMP_TIME:
+        p[0] = (uint8_t)(c->t >> 24), p[1] = (uint8_t)(c->t >> 16), p[2] = (uint8_t)(c->t >> 8), p[3] = (uint8_t)c->t;
+        n = 4;
+        break;
+    case CTL_CMD_JUMP_EVENT:   /* fw >= 610: row BE16, event type 0, script */
+        p[0] = (uint8_t)(c->row >> 8), p[1] = (uint8_t)c->row, p[2] = 0, p[3] = c->script;
+        n = 4;
+        break;
+    case CTL_CMD_GROUP_DISABLE:   /* group, script, flag (host-to-remote.md 5, byte order as documented) */
+        p[0] = c->group, p[1] = c->script, p[2] = c->on ? 1 : 0;
+        n = 3;
+        break;
+    case CTL_CMD_DEADMAN:
+    case CTL_CMD_TIMECODE:
+        p[0] = c->script, p[1] = c->value;
+        n = 2;
+        break;
+    case CTL_CMD_MODULE_DISABLE:
+        p[0] = (uint8_t)(a >> 8), p[1] = (uint8_t)a, p[2] = c->on ? 1 : 0;
+        n = 3;
+        break;
     case CTL_CMD_MODE_TEST:
     case CTL_CMD_MODE_ARM:
     case CTL_CMD_STOP:
     case CTL_CMD_REFRESH:
+    case CTL_CMD_PAUSE:
+    case CTL_CMD_RESUME:
+    case CTL_CMD_STEP:
+    case CTL_CMD_ALT:
+    case CTL_CMD_REBOOT:
+    case CTL_CMD_CLEAR_SCRIPTS:
         break;
     }
     if (n > cap) return 0;

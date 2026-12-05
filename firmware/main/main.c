@@ -26,12 +26,8 @@
 
 static const char *TAG = "main";
 
-#if CONFIG_BRIDGE_CONTROL_SETTINGS && CONFIG_BRIDGE_CONTROL_FIRING
-#define CTL_WORD "status, settings and FIRING control on"
-#elif CONFIG_BRIDGE_CONTROL_FIRING
-#define CTL_WORD "status, FIRING control on"
-#elif CONFIG_BRIDGE_CONTROL_SETTINGS
-#define CTL_WORD "read-only status, settings control on"
+#if CONFIG_BRIDGE_CONTROL_SETTINGS || CONFIG_BRIDGE_CONTROL_FIRING || CONFIG_BRIDGE_CONTROL_MAINT
+#define CTL_WORD "status and bench control on"
 #else
 #define CTL_WORD "read-only"
 #endif
@@ -54,16 +50,18 @@ void app_main(void)
 
     bridge_state_init();
     ctl_slot_init();
-#if CONFIG_BRIDGE_CONTROL_SETTINGS || CONFIG_BRIDGE_CONTROL_FIRING
+#if CONFIG_BRIDGE_CONTROL_SETTINGS || CONFIG_BRIDGE_CONTROL_FIRING || CONFIG_BRIDGE_CONTROL_MAINT
     {   /* unauthenticated bench control over HTTP (README "Control") */
         bridge_state_t *st = bridge_state_lock();
         st->ctl.enabled = true;
         st->ctl.settings = cobra_settings_enabled();   /* the policy's own build flags, from the same Kconfig */
         st->ctl.firing = cobra_firing_enabled();
+        st->ctl.maint = cobra_maint_enabled();
         bridge_state_unlock();
     }
-    ESP_LOGW(TAG, "control enabled (%s%s): POST /api/control/send, UNAUTHENTICATED (trusted network only)",
-             cobra_settings_enabled() ? "settings " : "", cobra_firing_enabled() ? "FIRING" : "");
+    ESP_LOGW(TAG, "control enabled (%s%s%s): POST /api/control/send, UNAUTHENTICATED (trusted network only)",
+             cobra_settings_enabled() ? "settings " : "", cobra_firing_enabled() ? "FIRING " : "",
+             cobra_maint_enabled() ? "maint" : "");
 #endif
     ota_start();                               /* new OTA image: marked valid 20 s after `started` */
     status_led_start();                        /* blue until the two below are up */

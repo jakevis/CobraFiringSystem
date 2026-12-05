@@ -8,12 +8,16 @@ CC ?= cc
 CFLAGS ?= -std=c99 -Wall -Wextra -Werror -Wconversion -O1 -g -fsanitize=address,undefined
 PROTO := ../components/cobra_proto
 
-# The protocol core four times: settings and firing compiled in (as the firmware with
-# BRIDGE_CONTROL_SETTINGS=y and BRIDGE_CONTROL_FIRING=y), each one alone, and both compiled out
-# (=n; the source's own default).
+# The protocol core five times: settings, firing and maintenance compiled in (as the firmware with
+# BRIDGE_CONTROL_SETTINGS/FIRING/MAINT=y), each one alone, and all compiled out (=n; the source's own
+# default).
 build/test_cobra_proto: test_cobra_proto.c $(PROTO)/cobra_proto.c $(PROTO)/include/cobra_proto.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) -DCOBRA_SETTINGS_ENABLED=1 -DCOBRA_FIRING_ENABLED=1 -I$(PROTO)/include -o $@ test_cobra_proto.c $(PROTO)/cobra_proto.c
+	$(CC) $(CFLAGS) -DCOBRA_SETTINGS_ENABLED=1 -DCOBRA_FIRING_ENABLED=1 -DCOBRA_MAINT_ENABLED=1 -I$(PROTO)/include -o $@ test_cobra_proto.c $(PROTO)/cobra_proto.c
+
+build/test_cobra_proto_maint_only: test_cobra_proto.c $(PROTO)/cobra_proto.c $(PROTO)/include/cobra_proto.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -DCOBRA_MAINT_ENABLED=1 -I$(PROTO)/include -o $@ test_cobra_proto.c $(PROTO)/cobra_proto.c
 
 build/test_cobra_proto_settings_only: test_cobra_proto.c $(PROTO)/cobra_proto.c $(PROTO)/include/cobra_proto.h
 	@mkdir -p build
@@ -29,7 +33,7 @@ build/test_cobra_proto_nosettings: test_cobra_proto.c $(PROTO)/cobra_proto.c $(P
 
 build/test_control: test_control.c ../main/control.c ../main/control.h $(PROTO)/cobra_proto.c $(PROTO)/include/cobra_proto.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) -DCOBRA_SETTINGS_ENABLED=1 -DCOBRA_FIRING_ENABLED=1 -I$(PROTO)/include -I../main -o $@ test_control.c ../main/control.c $(PROTO)/cobra_proto.c
+	$(CC) $(CFLAGS) -DCOBRA_SETTINGS_ENABLED=1 -DCOBRA_FIRING_ENABLED=1 -DCOBRA_MAINT_ENABLED=1 -I$(PROTO)/include -I../main -o $@ test_control.c ../main/control.c $(PROTO)/cobra_proto.c
 
 build/test_status_led: test_status_led.c ../main/status_led_logic.c ../main/status_led_logic.h ../main/bridge_state.h $(PROTO)/cobra_proto.c
 	@mkdir -p build
@@ -65,11 +69,13 @@ endif
 
 .PHONY: test clean
 test: build/test_cobra_proto build/test_cobra_proto_settings_only build/test_cobra_proto_firing_only \
+      build/test_cobra_proto_maint_only \
       build/test_cobra_proto_nosettings build/test_control build/test_status_led \
       build/test_ble_json build/test_net_api $(OTA_TEST)
 	./build/test_cobra_proto
 	./build/test_cobra_proto_settings_only
 	./build/test_cobra_proto_firing_only
+	./build/test_cobra_proto_maint_only
 	./build/test_cobra_proto_nosettings
 	./build/test_control
 	./build/test_status_led
