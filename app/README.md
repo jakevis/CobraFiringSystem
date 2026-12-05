@@ -33,7 +33,10 @@ Everything is locked, with the reason shown, when there is no fresh status
 not offer the firing commands, or the bridge reports no remote. The app
 sends a fire (or Play) command only after a deliberate press-and-hold,
 re-checks the rule at release, sends it exactly once, and never retries or
-resends it, including after a network error or reconnect. Play is off while
+resends it, including after a network error or reconnect. Releasing early
+sends nothing, and so does a finger that leaves the button's own bounds
+during the hold, by any amount: the fill resets and sliding back in does not
+re-arm it; a new touch is needed. Play is off while
 a show is already running (stop it first). Pause, Resume and STOP work
 whenever a show is running, in TEST or ARMED.
 
@@ -59,9 +62,13 @@ bottom; on a phone, on the Fire and script screens).
   TEST FIRE ("Remote is in TEST: cues are sent but nothing fires.") or LIVE
   ("ARMED: holding a cue fires it."); a channel picker (a key icon marks a
   channel with a key in ARM); the 18 cues as the module lays them out, 3
-  rows of 6, square; the modules on the channel and the last command. Hold a
-  cue about 0.6 s (the cell fills blue in TEST, red when LIVE), then release,
-  to send one fire command. The result appears as a toast.
+  rows of 6, square. On a phone and in iPad portrait the modules on the
+  channel follow right under the grid, each with its key, igniter and
+  voltage, both batteries, signal, how many cues have continuity and when it
+  was last heard; the last command sits at the bottom of the screen. In iPad
+  landscape the channels, modules and last command are in a side panel. Hold
+  a cue about 0.6 s (the cell fills blue in TEST, red when LIVE), then
+  release on it, to send one fire command. The result appears as a toast.
 - **Scripts**: the scripts stored on the remote (`GET /api/scripts`) and
   each one's events (time mm:ss.cc, channel, cues, description). "Hold to
   rehearse" in TEST, "Hold to play" when ARMED; Pause and Resume whenever a
@@ -198,14 +205,164 @@ simulator reaches the Mac's localhost directly.
 To rebuild only the native app: `xcodebuild -workspace ios/CobraBridge.xcworkspace -scheme CobraBridge -sdk iphonesimulator -configuration Debug -derivedDataPath ios/build`.
 After that, `npm start` serves the JavaScript to the dev client.
 
+### Signing team (once per Mac)
+
+The app is signed by the company team, not a Personal Team. The team id is
+kept out of the repository: put it in `app/.env.local` (git-ignored by
+`.env*.local`):
+
+```
+APPLE_TEAM_ID=XXXXXXXXXX
+```
+
+The 10-character id is shown in the Apple Developer account under
+Membership details. `npx expo prebuild --platform ios` (and
+`scripts/testflight.sh`, which runs it) loads that file, and
+`plugins/withLocalAppleTeam.js` writes the team into the generated
+`ios/` project, so Xcode, `xcodebuild` and `npx expo run:ios --device` all
+sign with it. Without the variable nothing is set and the team is picked in
+Xcode instead (step 3 below). That choice is lost on `prebuild --clean`.
+
+Signing is Xcode automatic signing, either with an App Store Connect API key
+(see TestFlight below; no Apple account in Xcode needed) or with the Apple
+account signed in to Xcode (Xcode > Settings > Accounts). The first signed
+build creates the signing certificate and profile, and registers the bundle
+id `io.woofy.cobrabridge` on the team if it is not registered yet.
+
+Two config plugins keep the build working with Xcode 27 and the iOS 27 SDK
+(both re-applied by every prebuild):
+
+- `plugins/withExpoModulesFromSource.js` builds the Expo modules from source:
+  Expo's precompiled modules are tied to an older Swift compiler and fail
+  to build with Xcode 27.1. The first build takes longer.
+- `plugins/withSceneLifecycle.js` adopts the UIScene lifecycle (a
+  `SceneDelegate` plus an Info.plist scene manifest). Without it an app
+  built with the iOS 27 SDK is stopped at launch on iOS 27 ("UIScene life
+  cycle is required for apps built with this SDK"). Expo does this itself
+  from SDK 57; the plugin can go when the app moves to it.
+
+### TestFlight (no cable needed)
+
+A Release build has the JavaScript compiled in (Hermes bytecode in
+`main.jsbundle`) and runs without Metro; the dev-client launcher is not
+part of a Release build.
+
+```
+scripts/testflight.sh                    # prebuild, archive, export an App Store Connect IPA
+scripts/testflight.sh --build-number 7   # choose the build number (default: UTC yyyymmddHHMM)
+scripts/testflight.sh --upload           # the same, then upload to App Store Connect
+scripts/testflight.sh --upload-only      # upload the last archive again
+```
+
+Output is in `ios/build/testflight/` (archive, `export/CobraBridge.ipa`,
+the generated ExportOptions plists, and the xcodebuild logs `archive.log`,
+`export.log`, `upload.log`). The logs contain the team and key ids; on a
+failure the script shows only their last lines, with the ids masked. The
+version comes from `app.json` (`version`); the script sets the build number
+in the generated Info.plist, and every upload of the same version needs a
+higher one. Upload goes through Xcode (`destination` `upload` in the export
+options).
+
+Credentials: if `asc.env` exists in `ASC_CREDS_DIR` (default
+`~/.wooftracks/ios-credentials`, outside the repository), the script signs
+and uploads with that App Store Connect API key. The file sets
+`ASC_KEY_ID`, `ASC_ISSUER_ID` and `ASC_KEY_PATH` (the `AuthKey_<id>.p8`
+file; a relative path is relative to that folder). The key needs the Admin
+role. Without the file the Apple account signed in to Xcode is used.
+
+Headless runs (SSH or a background session) often cannot see the login
+keychain, so the development key that normally signs the archive is out of
+reach. With an API key and no signing identity in sight, the script then
+builds the archive unsigned and the export signs the app with a
+cloud-managed Apple Distribution certificate. That needs no key on the Mac.
+It refuses to do this once the app has entitlements, because an unsigned
+archive carries none. Setting `KEYCHAIN_PASSWORD` in the environment instead
+unlocks the login keychain for codesign; it is optional.
+`ITSAppUsesNonExemptEncryption` is false in `app.json`: the app only talks
+plain HTTP on the local network, so App Store Connect does not ask the
+encryption question for each build.
+
+Once, in App Store Connect (needs the Account Holder, Admin or App Manager
+role; the Account Holder must have accepted the latest agreement under
+Business):
+
+1. Apps > + > New App: platform iOS, name "Cobra Bridge" (any name not
+   already used), primary language, bundle ID `io.woofy.cobrabridge` (it
+   appears in the list once the first signed build has registered it), a
+   SKU of your choice, User Access. Create.
+2. The app > TestFlight > + next to Internal Testing: name a group,
+   optionally tick Enable automatic distribution, Create.
+3. In that group: Invite Testers, tick yourself, Add. Internal testers must
+   be App Store Connect users on the team.
+4. After `scripts/testflight.sh --upload` and processing: in the group, Add
+   Builds (skip if automatic distribution is on). The invitation arrives by
+   email; accept it in the TestFlight app on the iPhone and the iPad, then
+   install.
+
+### Running on a real iPhone or iPad (dev client, by cable)
+
+For development against Metro on this Mac. Debug builds have no
+JavaScript inside; they load it from `npm start`.
+
+Once per device and Mac:
+
+1. Set the signing team (above), then `npx expo prebuild --platform ios`.
+2. Connect the iPhone or iPad by cable, unlock it and tap Trust on it. If
+   iOS asks for Developer Mode the first time Xcode uses the device, turn
+   it on (Settings > Privacy & Security > Developer Mode; the device
+   restarts) and confirm.
+3. Open `ios/CobraBridge.xcworkspace` (the workspace, not the
+   `.xcodeproj`). In the project navigator select the CobraBridge project,
+   then under TARGETS the CobraBridge target, then the Signing &
+   Capabilities tab. "Automatically manage signing" on; Team: the company
+   team (not "Personal Team"); Bundle Identifier `io.woofy.cobrabridge`.
+   Xcode registers the device and makes the profile; wait until no error
+   is shown under Signing Certificate.
+4. Pick the device as the run destination for the CobraBridge scheme and
+   Product > Run, or from the terminal: `npx expo run:ios --device` (lists
+   the connected devices; it passes `-allowProvisioningUpdates` itself).
+
+Each session:
+
+1. The Mac and the device on the same WiFi. On the Mac: `npm start`.
+2. Open Cobra Bridge on the device. The dev-client launcher lists the Mac
+   under Development servers (found over Bonjour); tap it. Or scan the QR
+   code `npm start` prints with the Camera app (it opens an
+   `exp+cobra-bridge://expo-development-client/?url=...` link), or type
+   `http://<Mac's LAN IP>:8081` in the launcher.
+3. Allow Local Network when iOS asks. If it was denied: Settings > Cobra
+   Bridge > Local Network. Without it neither Metro nor the bridge can be
+   reached.
+4. If the device cannot reach Metro, the macOS firewall may be blocking
+   incoming connections to `node`.
+
+On-device test checklist (issue 5):
+
+- [ ] Hold-to-fire sends exactly one fire after a full hold (fill complete,
+      heavy haptic, then release).
+- [ ] A short tap sends nothing.
+- [ ] Pressing, then dragging off the cue before release, sends nothing.
+- [ ] Haptics: heavy tap when the hold completes; success or error
+      notification when the bridge replies; a light tick on tab changes.
+- [ ] STOP is a plain tap (iPad sidebar; Fire and script screens on the
+      phone).
+- [ ] iPad: rotate both ways, Split View; the sidebar / rail switch over.
+- [ ] Local Network prompt appears once; the bridge is found at
+      `cobra-bridge.local` and, after switching, at its IP.
+
 ### Real bridge
 
 On a device on the same WiFi as the bridge, leave the address at
 `cobra-bridge.local`. If `.local` names do not resolve, use the IP shown on
 the bridge's status page, or join the bridge's own WiFi (`cobra-bridge-XXXX`)
 and pick `192.168.4.1`. iOS asks for Local Network permission the first
-time. Plain HTTP to the bridge is allowed by `NSAllowsLocalNetworking` and an
-exception for `cobra-bridge.local` (`app.json`).
+time. Plain HTTP to the bridge is allowed by `NSAllowsLocalNetworking` (which
+covers `.local` names and IP addresses; iOS 17 and later otherwise refuse
+plain HTTP to an IP) and an exception for `cobra-bridge.local` (`app.json`).
+The app resolves `cobra-bridge.local` through the system resolver (a plain
+`fetch`), not by browsing Bonjour services, so it needs no
+`NSBonjourServices` entry; the `_expo._tcp` entry in Debug builds is the dev
+launcher's and is removed from Release builds.
 
 The redesign added native modules (`expo-haptics`, `expo-linear-gradient`,
 `react-native-svg`): rebuild the dev client (`npx expo run:ios`) before
@@ -243,16 +400,17 @@ scripts/verify-model.ts   unit checks (npm test)
 - Field names come from `firmware/main/ble_json.c`. Unknown line types are
   ignored and fields of the wrong type read as unknown, so newer firmware
   does not break the app.
-- The script lines and the play/pause/resume/step, `scripts` and `fired`
-  commands are being added to the firmware. The app follows the work in
-  progress (`time_cs`, `desc`, `length_cs`; play takes `script`, `row`,
-  `paused`) and also accepts `time`, `description`, `length`; check these
-  once that firmware lands. Without `/api/scripts` the Scripts tab says so.
-- The `show` line and `POST /api/restart` follow the app brief; the
-  firmware does not have them yet. Without a `show` line the script view
-  says the firmware does not report progress; without `/api/restart` the
-  Restart button reports `not_supported`. The mock's `show` line also
-  carries `paused` (optional; the app shows PAUSED when it is true).
+- The bridge firmware has the script lines (`time_cs`, `desc`,
+  `length_cs`), the play (`script`, `row`, `paused`), pause, resume, step,
+  `scripts` and `fired` commands, the `show` line and `POST /api/restart`.
+  The app also accepts `time`, `description` and `length`, and copes with
+  older firmware: without `/api/scripts` the Scripts tab says so, without a
+  `show` line the script view says the firmware does not report progress,
+  and without `/api/restart` the Restart button reports `not_supported`.
+- The firmware's `show` line has no `paused` field; the mock's does, and the
+  app shows PAUSED only when it is present and true. Pause, resume and step
+  have not yet been tried on a real remote (see
+  `../docs/protocol/verified.md`, "Not yet tested").
 - The bridge's control endpoint has no authentication yet (see the firmware
   README's security note); use it only on a trusted network.
 - Working name "Cobra Bridge", bundle id `io.woofy.cobrabridge` (both in

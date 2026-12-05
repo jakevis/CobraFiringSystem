@@ -6,10 +6,14 @@
  * holding a cue fires it. Locked (grey, lock) with the reason otherwise.
  * Every fire is hold-to-confirm and sent exactly once, never resent.
  *
- * Phone: banner, channel chips, grid, legend, last command, one screen.
  * iPad landscape: banner over a large grid, side panel with the channel
- * list, the modules on the channel and the last command. iPad portrait:
- * the same stacked, with the panel's sections in two columns under the grid.
+ * list, the modules on the channel and the last command.
+ *
+ * Stacked (phone, iPad portrait): the six columns set the (square) cells'
+ * size, so there is height to spare. The grid sits right under the channel
+ * chips, the modules on the channel follow with their details, and the last
+ * command is anchored at the bottom of the screen; any height left over is
+ * one gap above it. Short screens scroll.
  */
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { useState } from "react";
@@ -18,11 +22,11 @@ import { ScrollView, StyleSheet, Text, View } from "react-native";
 import { fireCommand } from "../api/commands";
 import type { BridgeStatus } from "../api/status";
 import { channelContinuity, firedOnChannel, moduleChannels, modulesOnChannel, moduleTitle } from "../api/status";
-import type { ControlReply } from "../api/types";
+import type { ControlReply, ModuleMsg } from "../api/types";
 import { bridgeProblem, FireBanner, StopButton } from "../components/BridgeBits";
 import { CueGrid, CueLegend } from "../components/Cues";
 import { ModuleIcon } from "../components/icons";
-import { KeyChip } from "../components/ModuleBits";
+import { BatteryGauge, IgniterChip, KeyChip, SignalBars } from "../components/ModuleBits";
 import { Screen, useOpenSettings } from "../components/Screen";
 import { Chip, EmptyState, Row, Section, SectionBlock, Tap } from "../components/ui";
 import { useBridge } from "../hooks/useBridge";
@@ -67,7 +71,7 @@ function ChannelChips({
   status: BridgeStatus | null;
 }) {
   return (
-    <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
+    <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipsScroll} contentContainerStyle={styles.chips}>
       {channels.map((c) => {
         const active = c === value;
         const keyed = keyedOn(status, c);
@@ -87,6 +91,36 @@ function ChannelChips({
         );
       })}
     </ScrollView>
+  );
+}
+
+/**
+ * One module on the channel, with what the status already says about it:
+ * name, key, igniter and voltage, both batteries, signal, how many cues have
+ * continuity, and when it was last heard.
+ */
+function ModuleDetail({ m }: { m: ModuleMsg }) {
+  const cont = new Set(m.cont.filter((c) => c >= 1 && c <= 18)).size;
+  return (
+    <View style={[styles.modDetail, m.stale && styles.modStale]}>
+      <View style={styles.modHead}>
+        <ModuleIcon size={20} color={COLORS.text2} />
+        <Text style={styles.modTitle} numberOfLines={1}>
+          {moduleTitle(m)} <Text style={styles.modId}>#{m.id}</Text>
+        </Text>
+        <KeyChip keyState={m.key} size="sm" />
+        <IgniterChip m={m} size="sm" />
+        {m.stale ? <Chip text="NOT HEARD" icon="time-outline" tone="warning" size="sm" /> : null}
+      </View>
+      <View style={styles.modFacts}>
+        <BatteryGauge batt={m.batt} />
+        <SignalBars dbm={m.signal_dbm} />
+        <Text style={styles.modFact} accessibilityLabel={`${cont} of 18 cues with continuity`}>
+          {cont}/18 continuity
+        </Text>
+        <Text style={styles.modFact}>Heard {m.heard_ms === null ? "never" : `${formatAge(m.heard_ms)} ago`}</Text>
+      </View>
+    </View>
   );
 }
 
@@ -193,6 +227,7 @@ export default function FireScreen() {
   const c = modeColors(gate.ok ? gate.mode : null);
   // Square cells: as wide as the column allows, and short enough for the screen height.
   const maxCell = wide ? Math.max(60, Math.min(150, Math.floor((height - 360) / 3))) : tablet ? 130 : 110;
+  const gap = tablet ? 12 : 7;
 
   const grid = (
     <View style={[styles.gridPanel, { borderColor: gate.ok ? `${c.main}55` : COLORS.hairline }]}>
@@ -205,7 +240,7 @@ export default function FireScreen() {
           locked={locked}
           mode={gate.ok ? gate.mode : null}
           maxCell={maxCell}
-          gap={tablet ? 12 : 7}
+          gap={gap}
         />
       ) : null}
       <CueLegend style={styles.legend} />
@@ -282,35 +317,28 @@ export default function FireScreen() {
   }
 
   return (
-    <Screen title="Fire" right={right} dimWhenStale contentStyle={{ gap: tablet ? SPACE.xl : SPACE.md }}>
+    <Screen title="Fire" right={right} dimWhenStale fill contentStyle={{ gap: tablet ? SPACE.xl : SPACE.md }}>
       <FireBanner gate={gate} kind="fire" compact={!tablet} />
       <ChannelChips channels={channels} value={channel} onChange={setPicked} status={status} />
-      {tablet ? null : (
-        <View style={styles.modsLine}>
-          {mods.map((m) => (
-            <View key={m.id} style={styles.modItem}>
-              <Text style={styles.modName} numberOfLines={1}>
-                {moduleTitle(m)} #{m.id}
-              </Text>
-              <KeyChip keyState={m.key} size="sm" />
-            </View>
-          ))}
-        </View>
-      )}
       {grid}
-      {tablet ? (
-        <View style={styles.twoCols}>
-          <View style={styles.col}>{modulesSection}</View>
-          <View style={styles.col}>{lastSection}</View>
-        </View>
-      ) : (
-        <LastLine last={last} now={now} />
-      )}
+      <Section title={channel !== null ? `Modules on channel ${channel}` : "Modules"}>
+        {mods.map((m) => (
+          <SectionBlock key={m.id} style={styles.modBlock}>
+            <ModuleDetail m={m} />
+          </SectionBlock>
+        ))}
+      </Section>
+      {/* Anchored at the bottom: the height left over is one gap above it. */}
+      <View style={styles.bottom}>
+        {tablet ? lastSection : <LastLine last={last} now={now} />}
+      </View>
     </Screen>
   );
 }
 
 const styles = StyleSheet.create({
+  // ScrollView grows by default; the spare height belongs to the grid.
+  chipsScroll: { flexGrow: 0 },
   chips: { gap: SPACE.sm, paddingVertical: 2 },
   chip: {
     flexDirection: "row",
@@ -328,9 +356,15 @@ const styles = StyleSheet.create({
   chipActive: { borderColor: COLORS.accent, backgroundColor: COLORS.accentTint },
   chipOver: { ...TYPE.overline, fontSize: 11, color: COLORS.text3 },
   chipNum: { ...TYPE.numTitle, fontSize: 22, lineHeight: 26, color: COLORS.text2 },
-  modsLine: { flexDirection: "row", flexWrap: "wrap", gap: SPACE.md, minHeight: 24 },
-  modItem: { flexDirection: "row", alignItems: "center", gap: 6 },
-  modName: { ...TYPE.callout, color: COLORS.text2 },
+  modBlock: { paddingVertical: SPACE.md },
+  modDetail: { gap: SPACE.sm },
+  modStale: { opacity: 0.6 },
+  modHead: { flexDirection: "row", alignItems: "center", gap: SPACE.sm, flexWrap: "wrap" },
+  modTitle: { ...TYPE.headline, color: COLORS.text, flexShrink: 1 },
+  modId: { ...TYPE.callout, color: COLORS.text3 },
+  modFacts: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", columnGap: SPACE.lg, rowGap: SPACE.xs },
+  modFact: { ...TYPE.caption, color: COLORS.text2, ...TYPE.num },
+  bottom: { marginTop: "auto" },
   gridPanel: {
     backgroundColor: COLORS.surface1,
     borderRadius: RADIUS.xl,
@@ -348,6 +382,4 @@ const styles = StyleSheet.create({
   wideGrid: { flex: 1, minWidth: 0, gap: SPACE.xl },
   panel: { width: 320, flexGrow: 0 },
   panelContent: { gap: SPACE.xl, paddingBottom: SPACE.lg },
-  twoCols: { flexDirection: "row", gap: SPACE.xl, alignItems: "flex-start" },
-  col: { flex: 1, minWidth: 0 },
 });

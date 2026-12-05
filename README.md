@@ -1,91 +1,132 @@
 # CobraFiringSystem
 
-An unofficial bridge between a COBRA 18R2 remote and a phone, using an ESP32
-(M5Stack Core2 / Tough) in place of the Android tablet that the official
-COBRA Control Panel app needs.
+An unofficial bridge between a COBRA 18R2 firing remote and a phone. An
+ESP32-S3 takes the place of the Android tablet that COBRA's Control Panel
+app needs: it is USB host to the remote and exposes its status and controls
+over WiFi (and status over Bluetooth LE). An iPhone/iPad app (with a web
+build) drives it.
 
-Not affiliated with or endorsed by COBRA Firing Systems. Early days: nothing
-here controls anything yet.
-
-## Idea
+Not affiliated with or endorsed by COBRA Firing Systems. This is pyrotechnic
+firing equipment; read the safety model below before using any of it.
 
 ```
-18R2 remote  <--USB-->  ESP32 (USB host)  <--BLE / WiFi-->  phone (web or app UI)
+18R2 remote  <--USB-->  ESP32-S3 bridge  <--WiFi (HTTP) / BLE-->  phone app or Mac tools
 ```
 
-The official Control Panel talks to the 18R2 over a USB OTG cable, with the
-Android device as the USB host. The ESP32 takes the host role and re-exposes
-the link wirelessly to any phone.
+## What works on real hardware
 
-## What is known so far
+Tested against an 18R2 on remote firmware 6.1.9, with a 36M and an 18M
+module. Details and raw frames: [docs/protocol/verified.md](docs/protocol/verified.md).
 
-Read from the USB descriptors only (no data sent to the remote):
+- The bridge runs on an ESP32-S3 Super Mini (HW-747), with the remote on a
+  self-powered USB-C hub. It holds the status conversation by itself: remote
+  mode, channel and battery; the module list with battery, signal, key
+  state, igniter type, voltage and per-cue continuity.
+- Over WiFi (its own access point, or joined to a LAN as
+  `cobra-bridge.local`): a status page and an HTTP API that returns
+  newline-delimited JSON, plus a control endpoint.
+- Control through the bridge: module igniter type and voltage, remote
+  channel, module refresh, fire a cue, script play and stop. Firing was
+  confirmed with a live igniter, with the remote and module armed by hand.
+- Scripts stored on the remote are read back with their events; the remote's
+  script progress frames are shown while a script runs.
+- Signed over-the-air firmware updates with automatic rollback.
+- A status LED for the USB link to the remote.
 
-| Field        | Value                              |
-|--------------|------------------------------------|
-| Vendor       | `COBRA FIRING SYSTEMS` (VID 0x2504)|
-| Product      | `COBRA 18R2` (PID 0x0300)          |
-| Interface 0  | CDC Communications, ACM (class 2/2), 1 endpoint |
-| Interface 1  | CDC Data (class 10), 2 endpoints   |
+Not yet confirmed on hardware: pause, resume, step and jump during a script;
+a script played while armed; the fired-cue record after a real fire; the
+Bluetooth LE status link against the real radio (built and unit-tested
+only). Scripts can only be loaded onto the remote as a CSV on a USB drive
+at its power-on ([docs/script-format.md](docs/script-format.md)).
 
-So the remote is a standard USB CDC-ACM serial device. It shows up as
-`/dev/cu.usbmodem*` on macOS with no driver.
+## Safety model
 
-## Open questions
+- **Arming is always a person at the hardware.** The remote ignores the arm
+  command over USB, and each module also needs its key turned to ARM.
+  Nothing fires unless someone has pressed ARM on the remote and keyed the
+  module.
+- Given that, the app and tools may do everything else: settings, script
+  control and firing. The bridge only sends messages from a fixed table, each
+  with an exact length and value checks.
+- In TEST the remote accepts fire and play commands and shows them, but
+  nothing fires.
+- The app fires only after a deliberate press-and-hold, sends each fire
+  command once, and never resends it. STOP is always available.
+- The bridge's HTTP control path has **no authentication**. Use it only on a
+  trusted network. Pairing and authentication belong in the final phone
+  control channel.
+- Some remote messages are dangerous to send (the reboot opcode takes the
+  remote off USB until someone handles it). The list is in
+  [AGENTS.md](AGENTS.md) under "Never do".
 
-- The serial protocol itself: framing, baud (if it matters), handshake.
-- Whether the remote speaks first or waits for the host.
-- USB host wiring on the chosen board (below): supplying 5 V to the port, and
-  whether the 18R2 needs to see bus power before it enumerates.
+## Repository layout
 
-## Hardware
+```
+firmware/        ESP32-S3 bridge firmware (ESP-IDF via PlatformIO), host unit tests
+app/             iPhone/iPad app and web build (React Native + Expo), mock bridge
+tools/           Mac tools: deploy, bench control, direct probing, capture, BLE reader
+docs/protocol/   18R2 serial protocol; verified.md is what has been seen on hardware
+docs/            script CSV format, original investigation plan
+examples/        example script CSV
+AGENTS.md        working notes and rules for anyone picking the project up
+```
 
-- **Bridge:** ESP32-S3 Super Mini (HW-747 V0.0.2). The S3 has native USB
-  host, BLE and WiFi.
-- Its single USB-C port becomes the link to the 18R2, so flashing after the
-  first load is over the air, and debug logs come out of the TX/RX pins.
-- In host mode the board does not power the port by itself; 5 V is fed in on
-  the 5V pin (battery pads B+/B- are also available).
+## Bridge: build and deploy
 
-## Goals
+Needs PlatformIO. Full details (wiring, WiFi setup, HTTP API, control
+messages, BLE, signing): [firmware/README.md](firmware/README.md).
 
-1. Read status from the 18R2 (modules, continuity, battery, signal, mode) and
-   show it on a phone.
-2. Write scripts ("scenes") to the 18R2 from the phone.
-3. Optionally forward status from the phone to an internet endpoint.
+```
+cd firmware
+pio run                                  # build
+make -C test                             # host unit tests (any C compiler)
+```
 
-## Approach to scope
+The first load is over the board's USB-C port: hold BOOT, tap RESET, release
+BOOT, then `pio run -t upload --upload-port /dev/cu.usbmodemXXXX` (check the
+port with `pio device list`; the remote also shows up as a
+`/dev/cu.usbmodem*`). After that, updates go over WiFi:
 
-The protocol is documented in full: everything the official Control Panel
-software can send or decode, including firing, sequencing and arming
-messages. See [docs/protocol/](docs/protocol/) and
-[docs/script-format.md](docs/script-format.md).
+```
+python3 tools/deploy.py                  # build, sign, upload, wait until verified
+python3 tools/deploy.py --status         # status summary
+```
 
-What the bridge and phone app actually *do* with that is a separate, explicit
-policy decided feature by feature as the software is built:
+Updates must be signed with an ECDSA P-256 key in `firmware/keys/`, which
+is not in git; the build explains how to make one. The bridge also has its
+own access point, `cobra-bridge-XXXX` at `192.168.4.1`, where it can be
+told to join a LAN.
 
-- **Arming is always a person at the hardware.** Verified on firmware
-  6.1.9: the 18R2 ignores the arm command over USB, and each module also
-  needs its key turned to ARM. Nothing fires unless someone has pressed ARM
-  on the remote and keyed the module.
-- Because of that, the phone app may be allowed everything else the official
-  software can do: settings, script control and firing. The firmware still
-  holds the table of messages that exist to be sent; the app cannot widen it.
-- The bench control path on the bridge is unauthenticated, for a trusted
-  network. The phone app's control channel will be paired.
-- The serial link has no authentication, so the bridge's policy table is the
-  only gate between the phone and the remote.
-- Firmware updates are signed. WiFi is allowed for updates and downloads.
-- The internet endpoint only receives status. The bridge never fetches
-  commands from it.
+## Tools
 
-## Safety during development
+All in `tools/`, Python 3. Each has `--help` and `--selftest` (offline,
+never touches hardware).
 
-This is pyrotechnic firing equipment.
+| Tool | What it does |
+|---|---|
+| `deploy.py` | Build and push signed firmware over WiFi; status, restart |
+| `bridge_ctl.py` | Send one control message through the bridge, with a before/after diff |
+| `probe.py` | Talk to the remote directly over the Mac's USB (read-only unless `--set`) |
+| `capture.py` | Passive, timestamped capture of the remote's serial link |
+| `ble_status.py` | Read the bridge's status over Bluetooth LE (needs `bleak`) |
 
-- Protocol work is done with the remote **disarmed** and **no e-matches or
-  product connected** to any module.
-- Listen before talking. Nothing is written to the remote until the traffic
-  is understood.
+## App
 
-See [docs/investigation.md](docs/investigation.md) for the capture plan.
+React Native + Expo, for iPhone and iPad, plus a web build. It shows the
+remote's mode, modules and continuity, and has Fire and Scripts screens.
+Details, screens and the mock bridge: [app/README.md](app/README.md).
+
+```
+cd app
+npm install
+npm run mock-bridge                      # fake bridge on port 8787, no hardware needed
+npm run web                              # dev server on port 8090
+```
+
+Then open `http://localhost:8090/?bridge=localhost:8787`. Against the real
+bridge, set the address to `cobra-bridge.local` or its IP. `npm test`,
+`npm run typecheck` and `npm run lint` run the checks.
+
+## Open work
+
+Tracked in GitHub issues: https://github.com/jakevis/CobraFiringSystem/issues

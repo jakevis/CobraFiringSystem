@@ -18,6 +18,7 @@
       "bundleIdentifier": "io.woofy.cobrabridge",
       "buildNumber": "1",
       "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false,
         "NSLocalNetworkUsageDescription": "Cobra Bridge talks to your firing-system bridge on the local network (cobra-bridge.local or its own WiFi) to read the remote's status and send the commands you choose.",
         "NSAppTransportSecurity": {
           "NSAllowsLocalNetworking": true,
@@ -41,6 +42,9 @@
     },
     "plugins": [
       "./plugins/withMinPodDeploymentTarget",
+      "./plugins/withLocalAppleTeam",
+      "./plugins/withExpoModulesFromSource",
+      "./plugins/withSceneLifecycle",
       "expo-font"
     ]
   }

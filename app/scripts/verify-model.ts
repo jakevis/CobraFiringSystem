@@ -29,6 +29,7 @@ import {
 } from "../src/api/status";
 import { baseUrlFor, fallbackAddress, isNameAddress, splitBase, usableIp } from "../src/lib/address";
 import { bridgeReducer, flashingCues, FLASH_MS, initialBridgeState } from "../src/lib/bridgeState";
+import { HoldTracker, insideBounds } from "../src/lib/hold";
 import { canFire, remoteGate, showControlsGate, STALE_MS } from "../src/lib/safety";
 
 let pass = 0;
@@ -395,6 +396,76 @@ async function transportChecks() {
   } catch (e) {
     check("scripts 404 -> not_supported", (e as { kind?: string }).kind, "not_supported");
   }
+}
+
+// --- hold-to-confirm (lib/hold.ts): one fire after a full hold, none on a tap or a drag-off
+{
+  const B = { cx: 100, cy: 100, w: 50, h: 50 }; // x 75..125, y 75..125
+  const IN = { x: 100, y: 100 };
+  const EDGE = { x: 125, y: 125 };
+  const OUT5 = { x: 130, y: 100 }; // 5 pt right of the edge
+  check("hold: inside centre", insideBounds(B, IN), true);
+  check("hold: exactly on the edge is inside", insideBounds(B, EDGE), true);
+  check("hold: 5 pt outside", insideBounds(B, OUT5), false);
+  check("hold: 1 pt above", insideBounds(B, { x: 100, y: 74 }), false);
+  check("hold: unknown bounds do not cancel", insideBounds(null, OUT5), true);
+
+  const t = new HoldTracker();
+  t.press(B);
+  t.complete();
+  check("hold: full hold, release inside fires", t.release(IN), true);
+  check("hold: a second release does not fire again", t.release(IN), false);
+
+  t.press(B);
+  check("hold: short tap does not fire", t.release(IN), false);
+
+  t.press(B);
+  t.complete();
+  check("hold: move 5 pt outside cancels", t.move(OUT5), true);
+  check("hold: cancelled is not live", t.live, false);
+  check("hold: drag-off then release outside does not fire", t.release(OUT5), false);
+
+  t.press(B);
+  t.complete();
+  t.move(OUT5);
+  t.move(IN);
+  t.complete(); // the fill must not re-arm, even if asked
+  check("hold: out and back in does not re-arm", t.release(IN), false);
+
+  t.press(B);
+  t.move(OUT5);
+  t.move(IN);
+  t.complete();
+  check("hold: left early, back in, held: no fire", t.release(IN), false);
+
+  t.press(B);
+  t.complete();
+  check("hold: release reported outside without a move does not fire", t.release(OUT5), false);
+
+  t.press(B);
+  t.move({ x: 110, y: 112 });
+  t.complete();
+  check("hold: small move inside still fires", t.release({ x: 110, y: 112 }), true);
+
+  t.press(B);
+  t.complete();
+  t.cancel(); // scroll took the touch
+  check("hold: cancelled by scroll does not fire", t.release(IN), false);
+
+  t.press(B);
+  t.complete();
+  t.move(OUT5);
+  t.release(OUT5);
+  t.press(B);
+  t.complete();
+  check("hold: a new press after a cancel works again", t.release(IN), true);
+
+  const u = new HoldTracker();
+  check("hold: release without a press does not fire", u.release(IN), false);
+  u.press(null); // keyboard / bounds not measured yet
+  u.setBounds(B);
+  u.complete();
+  check("hold: bounds measured after press are used", u.move(OUT5), true);
 }
 
 transportChecks().then(() => {

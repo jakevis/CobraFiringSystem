@@ -3,6 +3,9 @@
  * and on phones the connection pill) and content. Safe-area insets are
  * applied on every edge the navigation chrome does not already cover.
  * `dimWhenStale` dims the content while the bridge's last status is old.
+ * `fill` makes the scrolling content at least as tall as the screen, so a
+ * child with flexGrow can take the height that is left (it still scrolls
+ * when the content is taller).
  */
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { useNavigation } from "@react-navigation/native";
@@ -32,6 +35,7 @@ export function Screen({
   scroll = true,
   maxWidth = 1100,
   dimWhenStale = false,
+  fill = false,
   contentStyle,
 }: PropsWithChildren<{
   title: string;
@@ -42,6 +46,7 @@ export function Screen({
   scroll?: boolean;
   maxWidth?: number;
   dimWhenStale?: boolean;
+  fill?: boolean;
   contentStyle?: StyleProp<ViewStyle>;
 }>) {
   const { nav, tablet } = useLayout();
@@ -89,7 +94,7 @@ export function Screen({
       {header}
       {scroll ? (
         <ScrollView
-          contentContainerStyle={[styles.content, { paddingHorizontal: padH, paddingBottom: bottomPad }]}
+          contentContainerStyle={[styles.content, fill && styles.grow, { paddingHorizontal: padH, paddingBottom: bottomPad }]}
           refreshControl={refreshControl}
           keyboardShouldPersistTaps="handled"
         >
@@ -124,6 +129,7 @@ const styles = StyleSheet.create({
   right: { flexDirection: "row", alignItems: "center", gap: SPACE.sm, flexShrink: 0 },
   content: { paddingTop: SPACE.xs },
   fill: { flex: 1 },
+  grow: { flexGrow: 1 },
   inner: { width: "100%", alignSelf: "center", gap: SPACE.xl, flexGrow: 1 },
   dim: { opacity: 0.45 },
 });

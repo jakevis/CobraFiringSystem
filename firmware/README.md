@@ -1,11 +1,12 @@
-# Bridge firmware, milestone 1
+# Bridge firmware
 
 ESP32-S3 firmware that acts as USB host to a COBRA 18R2 remote, holds the
-read-only status conversation described in
-[../docs/protocol/verified.md](../docs/protocol/verified.md), and shows the
-result on a phone browser over the board's own WiFi.
+status conversation described in
+[../docs/protocol/verified.md](../docs/protocol/verified.md), and exposes the
+status and the remote's controls over WiFi (HTTP) and status over Bluetooth
+LE. The phone app is in [../app/](../app/README.md).
 
-Scope of this milestone:
+What it does:
 
 - USB host to the 18R2 (CDC-ACM, VID 0x2504 PID 0x0300).
 - Read-only session: acknowledge change notices, request device info and
@@ -28,11 +29,16 @@ Scope of this milestone:
   a person at the remote always arms it (see "Control").
 - Fired cues (0x42) and the scripts stored on the remote (0x44/0x65/0x50)
   are read and shown (status page, `/api/status`, `/api/scripts`).
-- No phone app yet.
 
-**Status: builds, host unit tests pass. Not yet run on hardware.** Nothing
-below about the USB wiring has been tried; the open questions are listed as
-questions.
+**Status: runs on hardware.** On an ESP32-S3 Super Mini (HW-747) with the
+remote on a self-powered USB-C hub, against an 18R2 on remote firmware
+6.1.9: the status session, module list and continuity, settings, firing
+(armed by hand), script play and stop, script read-back, WiFi, the HTTP API
+and signed OTA updates have all been used. What was seen is in
+[../docs/protocol/verified.md](../docs/protocol/verified.md), including what
+is not yet tested (pause, resume, step and jump during a script, among
+others). The Bluetooth LE link is built and unit-tested but has not yet been
+run against the real radio. Host unit tests: `make -C test`.
 
 ## What it can send
 
