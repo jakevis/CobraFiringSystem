@@ -1,6 +1,7 @@
 # Host unit tests for the protocol core (with and without the settings and firing messages), the
 # control parser, the status LED logic, the BLE JSON lines, the WiFi form /
-# HTTP API helpers and the OTA signature check. Needs only a C compiler:
+# HTTP API helpers, the scene library store (plus tools/scenes.py --selftest, needs python3) and
+# the OTA signature check. Needs only a C compiler:
 #     make -C firmware/test
 # test_ota_verify builds ESP-IDF's own mbedtls sources from PlatformIO's framework-espidf package
 # (IDF_PATH below); if that is not installed it is skipped with a note.
@@ -49,6 +50,10 @@ build/test_vdisk: test_vdisk.c json_check.h $(VDISK_SRCS) ../main/vdisk.h ../mai
 	@mkdir -p build/vdisk
 	$(CC) $(CFLAGS) -I$(PROTO)/include -I../main -o $@ test_vdisk.c $(VDISK_SRCS)
 
+build/test_library: test_library.c ../main/library_logic.c ../main/library_logic.h ../../examples/library.json
+	@mkdir -p build
+	$(CC) $(CFLAGS) -I../main -o $@ test_library.c ../main/library_logic.c
+
 build/test_net_api: test_net_api.c json_check.h $(NET_API_SRCS) ../main/net_api.h ../main/ble_json.h ../main/bridge_state.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -I$(PROTO)/include -I../main -o $@ test_net_api.c $(NET_API_SRCS)
@@ -76,7 +81,7 @@ endif
 test: build/test_cobra_proto build/test_cobra_proto_settings_only build/test_cobra_proto_firing_only \
       build/test_cobra_proto_maint_only \
       build/test_cobra_proto_nosettings build/test_control build/test_status_led \
-      build/test_ble_json build/test_net_api build/test_vdisk $(OTA_TEST)
+      build/test_ble_json build/test_net_api build/test_vdisk build/test_library $(OTA_TEST)
 	./build/test_cobra_proto
 	./build/test_cobra_proto_settings_only
 	./build/test_cobra_proto_firing_only
@@ -88,6 +93,8 @@ test: build/test_cobra_proto build/test_cobra_proto_settings_only build/test_cob
 	./build/test_net_api
 	./build/test_vdisk
 	python3 vdisk_check.py build/vdisk/manifest.txt
+	./build/test_library
+	python3 ../../tools/scenes.py --selftest
 ifneq ($(OTA_TEST),)
 	./build/test_ota_verify
 else

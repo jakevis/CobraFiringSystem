@@ -34,6 +34,9 @@ What it does:
   load a script from it at power-on. Driven with `tools/drive.py`. Verified
   with the 18R2 on firmware 6.1.9, cabled straight to it (not through the
   hub).
+- **Scene library** (see "Scene library"): one JSON document with scenes,
+  shows, planned modules and the cue inventory, stored on the bridge and
+  shared by the phone app and `tools/scenes.py`.
 
 **Status: runs on hardware.** On an ESP32-S3 Super Mini (HW-747) with the
 remote on a self-powered USB-C hub, against an 18R2 on remote firmware
@@ -202,6 +205,10 @@ firmware/
     version.c/.h            per-build version string (main/generated/, git-ignored)
     ble_json.c/.h           BLE status lines (JSON), chunking, command parser (host-buildable)
     ble_link.c/.h           BLE peripheral (NimBLE): advertising, GATT service, status task
+    drive.c/.h              drive mode: CSV store, USB drive, its API
+    drive_logic.c/.h, vdisk.c/.h   drive-mode options, CSV checks, the FAT disk (host-buildable)
+    library.c/.h            the scene library: storage and /api/library
+    library_logic.c/.h      its JSON check, If-Match, copy choice (host-buildable)
     Kconfig.projbuild       soft-AP password override, hostname, module list timings, LED pin/order
   test/
     test_cobra_proto.c      host unit tests (frames from verified.md)
@@ -209,6 +216,8 @@ firmware/
     test_ble_json.c         host unit tests for the BLE lines, chunking and commands
     test_net_api.c          host unit tests for the WiFi form, soft-AP check, API lines
     test_ota_verify.c       the firmware's ECDSA check against ESP-IDF's mbedtls, on the host
+    test_vdisk.c            host unit tests for drive mode's disk and options
+    test_library.c          host unit tests for the scene library's JSON check and copies
     render_page.c           renders the page on the host for review
     Makefile
 ```
@@ -387,7 +396,10 @@ authentication:
 | `POST /api/drive/start` | restart into drive mode (or arm it for the next boot) |
 | `POST /api/drive/stop` | leave drive mode (restart), or disarm a pending start |
 | `GET /api/drive/image?lba=N&count=M` | raw sectors of the virtual disk, for checking it over WiFi |
-| `OPTIONS /api/...` | CORS preflight: 204 with `Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Content-Type` (not for `/api/ota`) |
+| `GET /api/library` | the scene library document, `ETag: "<rev>"`, see "Scene library" |
+| `PUT /api/library` | replace it (`If-Match: "<rev>"` required) |
+| `GET /api/library/info` | `{"rev":N,"bytes":N,"max_bytes":N}` |
+| `OPTIONS /api/...` | CORS preflight: 204 with `Access-Control-Allow-Methods: GET, POST, PUT, OPTIONS`, `Access-Control-Allow-Headers: Content-Type, If-Match` (not for `/api/ota`) |
 
 **CORS.** Every `/api/*` response except `/api/ota` (errors included, e.g. a
 refused control request or a 404/405 under `/api/`) carries
@@ -791,8 +803,10 @@ the valid copy with the highest sequence number in either slot is used.
 An OTA update writes the slot that is not running, which may hold the CSV.
 `ota.c` uses sequential writes, which erase only as far as the new image
 reaches, so the CSV survives as long as the image stays under 1728 KB (it is
-about 1220 KB now). A bigger image would overwrite the CSV; the bridge then
-reports no CSV, and it has to be uploaded again.
+about 1225 KB now). A bigger image would overwrite the CSV; the bridge then
+reports no CSV, and it has to be uploaded again. The scene library sits
+just below the CSV and sets the tighter limit, 1472 KB (see "Scene
+library").
 
 **Checks on upload:** an empty file, a file with NUL bytes, or one with only
 blank lines is refused. Things the format document is unsure about come
@@ -956,6 +970,57 @@ mounts on a Mac (`hdiutil attach -readonly -imagekey diskimage-class=CRawDiskIma
 - One file only, in the root directory; the drive's contents cannot be
   changed through USB.
 
+## Scene library
+
+Scenes, shows, the planned modules and the cue inventory are kept on the
+bridge as one JSON document, so the phone app and `tools/scenes.py` on a
+Mac can both read and write it. The bridge stores it as sent; it checks
+only that the body is valid JSON with `"v":1` at the top. The document
+format, the CSV made from a show, and the tool:
+[../docs/scene-library.md](../docs/scene-library.md). Code:
+`main/library.c` (storage, API) and `main/library_logic.c` (JSON check,
+If-Match, which copy to use; host-tested in `test/test_library.c`).
+
+| Request | Reply |
+|---|---|
+| `GET /api/library` | 200, the document as stored, `ETag: "<rev>"`; nothing stored: `{"v":1,"inventory":[],"scenes":[],"shows":[]}` and `ETag: "0"` |
+| `PUT /api/library` | body = the whole document, `If-Match: "<rev>"`. 200 `{"ok":true,"rev":<new>}`; 409 `{"ok":false,"error":"conflict","rev":<current>}` if `If-Match` is missing or not the current rev; 400 `bad_json` (with a reason and byte offset); 413 `too_large` with `max_bytes`; 503 in drive mode or during an OTA upload |
+| `GET /api/library/info` | `{"rev":N,"bytes":N,"max_bytes":126976}` |
+
+The library responses also carry `Access-Control-Expose-Headers: ETag`, so
+a browser build of the app can read the rev.
+
+**Where it is kept.** In the tail of the OTA app slots, below the CSV
+store: in each slot, copy A at `size - 512 KB` and copy B at
+`size - 384 KB`, 128 KB each (4 KB header with magic, length, CRC-32, rev
+and header CRC; up to 126976 bytes of document). A write goes to the slot
+that is not running (ESP-IDF refuses writes to the running app), to its
+copy that is not the newest, and only if the image in that slot ends
+before the library area. The header is erased first and written last,
+after the document has been read back and its CRC checked, so a power cut
+mid-write leaves the previous rev. A read takes the valid copy with the
+highest rev of the four. The body is checked as it arrives (it is never
+held in RAM whole).
+
+It survives restarts and OTA updates as long as the firmware image stays
+under 1472 KB (about 1225 KB now). A bigger image is refused by the board
+and by `deploy.py` unless forced (see "Over-the-air updates", "Image size
+guard"); forced, it overwrites the copies in the slot it goes to, and an
+older rev (or nothing) is left. Erasing the
+flash, or a cable flash that covers the slots, also loses it. Drive mode
+and the CSV store do not touch it; in drive mode the library can be read
+but not written.
+
+**Tested on the board:** empty store (rev 0 and the empty document);
+write and read back; wrong and missing `If-Match` (409, nothing written);
+bad JSON, `"v":2`, an array, an empty body (400); 126995 bytes (413) and
+126975 bytes (stored and read back identical, about 4 s); an upload cut
+off halfway (previous rev intact); a restart; two OTA updates, one into
+each slot, each time with the newest copy in the slot being written (the
+library and the stored CSV both intact). The CORS preflight answers as
+above. Not tested on the board: the drive-mode refusal, and a browser
+reading the ETag.
+
 ## Over-the-air updates
 
 After the one cable flash above, updates go over WiFi:
@@ -974,6 +1039,18 @@ polls `/api/version` until the board reports the new version and
 the build fails (1), the board is unreachable (2), rejects the image (3),
 **rolls back to the previous version** (4), or does not come back verified in
 time (5).
+
+**Image size guard.** The scene library and the drive-mode `cobra.csv` live
+in the tail of the slot an update goes to, so an image may be at most 1472 KB
+(`slot size - 512 KB`). `/api/version` reports that limit as `image_max`
+(and `csv_from`, where the CSV store starts); `deploy.py` takes it from
+there, prints the headroom on every deploy ("image 1225 KB, limit 1472 KB:
+246 KB to spare"), and refuses a bigger image before sending anything,
+naming what would be lost. The board refuses it too (507, "image would
+overwrite stored data") unless the request carries `X-Overwrite-Data: yes`;
+`deploy.py --overwrite-data` sends that, so a board can still be recovered
+over WiFi with a big image. `--test-image-max BYTES` tries the refusal with
+a lower limit on the tool side only.
 
 ### Signing
 

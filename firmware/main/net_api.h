@@ -123,6 +123,8 @@ typedef struct {
     const char *rolled_back_from; /* NULL / "" = none */
     const char *key_fingerprint;  /* OTA public key fingerprint */
     uint32_t uptime_ms;
+    uint32_t image_max;          /* largest image that keeps the stored data (library, CSV); 0 = not reported */
+    uint32_t csv_from;           /* where the CSV store starts in the slot */
 } api_version_t;
 
 /* GET /api/version: one JSON object and '\n'. Returns the length, 0 if it did not fit. */

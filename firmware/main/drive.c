@@ -33,6 +33,7 @@
 
 #include "bridge_state.h"
 #include "drive_logic.h"
+#include "library_logic.h"   /* STORE_CSV_AREA: the OTA path checks images against it */
 #include "esp_image_format.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -55,7 +56,7 @@
 
 static const char *TAG = "drive";
 
-#define STORE_SIZE      (256u * 1024u)
+#define STORE_SIZE      STORE_CSV_AREA
 #define STORE_HDR       4096u
 #define CSV_MAX         (STORE_SIZE - STORE_HDR)
 #define STORE_MAGIC     0x31565343u          /* "CSV1" */

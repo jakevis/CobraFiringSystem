@@ -91,7 +91,7 @@ export default function ScriptsScreen({ navigation }: Props) {
   }
 
   const listSection = (
-    <Section title={`${list.length} on the remote`} footer="Pull down to reload. The refresh button asks the bridge to read them from the remote again.">
+    <Section title={`${list.length} on the remote`} footer="What the remote holds now. Build new scenes and shows in Library, then send a show to load it here. Pull down to reload; the refresh button asks the bridge to read them from the remote again.">
       {list.map((s) => {
         const active = split && s.id === selectedId;
         const isRunning = runningId === s.id;

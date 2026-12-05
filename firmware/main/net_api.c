@@ -397,6 +397,8 @@ size_t api_version_json(char *out, size_t cap, const api_version_t *v)
     jw_str(&b, v->rolled_back_from && v->rolled_back_from[0] ? v->rolled_back_from : NULL, 16);
     jw_fmt(&b, ",\"key\":");
     jw_str(&b, v->key_fingerprint, 32);
+    if (v->image_max)
+        jw_fmt(&b, ",\"image_max\":%" PRIu32 ",\"csv_from\":%" PRIu32, v->image_max, v->csv_from);
     jw_fmt(&b, ",\"up_ms\":%" PRIu32 "}", v->uptime_ms);
     return jw_end(&b);
 }
@@ -409,7 +411,7 @@ size_t api_result_json(char *out, size_t cap, bool ok, const char *msg, const ch
     jw_str(&b, msg, 96);
     if (detail) {
         jw_fmt(&b, ",\"detail\":");
-        jw_str(&b, detail, 160);
+        jw_str(&b, detail, 320);
     }
     jw_fmt(&b, "}");
     return jw_end(&b);

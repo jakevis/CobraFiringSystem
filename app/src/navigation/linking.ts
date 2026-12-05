@@ -32,6 +32,15 @@ export const linking: LinkingOptions<RootTabParamList> = {
           ScriptDetail: { path: ":id", parse: { id: toId } },
         },
       },
+      Library: {
+        path: "Library",
+        initialRouteName: "LibraryHome",
+        screens: {
+          LibraryHome: "",
+          SceneEdit: "scene/:id",
+          ShowEdit: "show/:id",
+        },
+      },
       Settings: "Settings",
       Icons: "Icons",
     },

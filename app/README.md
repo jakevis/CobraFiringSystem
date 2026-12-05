@@ -5,7 +5,9 @@ An iPhone/iPad app (Android later) for the ESP32 bridge attached to a COBRA
 shows the remote's mode, the module list with continuity, and sends the
 bridge's control commands: fire a cue, stop, refresh modules, set a module's
 igniter type and voltage, set the remote's channel, and play/pause/resume
-scripts stored on the remote.
+scripts stored on the remote. It also builds scenes and shows (the
+library), records which firework is wired to each cue, and sends a show to
+the remote.
 
 React Native + Expo (SDK 56, React Native 0.85, React 19, TypeScript strict,
 new architecture), with an Expo dev client. Version 1 talks to the bridge's
@@ -80,6 +82,49 @@ bottom; on a phone, on the Fire and script screens).
   Status is polled every 250 ms while a script runs. Past / next comes from
   the bridge's `next_event`; only the clock is advanced locally between polls
   (at most 1 s past the last report).
+- **Library**: scenes, shows, the cue inventory and a wiring list. These
+  live on the bridge (`/api/library`, one JSON document) and on this device,
+  **not on the remote**: the Scripts tab shows what the remote holds now.
+  Four parts, picked at the top:
+  - *Scenes*: a scene is one script for the remote: name, trigger button
+    (1-18, STEP, AUTO-FIRE), optional trigger and return channel, and timed
+    events (time, channel, cue, optional note). New, duplicate (gets the next
+    free trigger button), delete (tap twice; also takes it out of its shows).
+    An event is picked from the channels of the planned modules, merged with
+    the modules the bridge sees now (with their continuity), and shows the
+    firework from the inventory on each cue. The editor shows the length and
+    flags a cue used twice, a cue with nothing in the inventory and events
+    out of time order (with "Sort by time"). Names and notes cannot hold
+    commas, quote marks or line breaks (the remote's file is CSV).
+  - *Shows*: a named, ordered set of scenes. Sending is blocked when two
+    scenes share a trigger channel and button, the show is empty, it has
+    over 100 scenes or a scene is not valid; other findings are warnings.
+    "Show the file" shows the CSV. **Send to remote** warns that it replaces
+    every script on the remote, uploads the file (`POST /api/drive/csv`),
+    arms drive mode for the next power-up (`POST /api/drive/start`
+    `{"restart":false}`), then lists the steps at the remote: remote off,
+    bridge cable from the hub straight to the remote, remote on (lights
+    circle while loading; all 18 green = loaded, all red = failed), then
+    remote off, cable back on the hub, remote on. "Check the remote" reads
+    `GET /api/drive` (did the remote read the whole file) and re-reads the
+    remote's script list and compares it with the show, scene by scene:
+    name, event count, length, trigger (when the bridge reports it) and,
+    when the bridge sends the events, each event; it lists what differs, so
+    an older script with the same name is not taken as loaded. "Cancel the
+    load" clears the arm (`POST /api/drive/stop`).
+  - *Cues*: planned modules, one `modules` entry per physical module: an
+    18M covers its channel; `{"channel":N,"type":"36M"}` covers N (bank A)
+    and N+1 (bank B), and every channel list names them "36M <name> bank
+    A/B". A module that would overlap a planned one is refused. "Add the N
+    modules the bridge sees now" turns the two live records of a 36M (same
+    parent id) into one entry. An older document with a 36M as two entries
+    on N and N+1 is read as one. Then per channel the 18 cues with the
+    firework on each (name, optional duration in seconds, notes).
+  - *Wire up*: per channel, the cues in order with the firework for each, a
+    tick box per cue (stored as `"wired": true`), and with the module live
+    its continuity per cue, calling out "No continuity" on a planned cue and
+    "Continuity, but nothing planned here". Runs of empty cues fold into one
+    line. Below: inventory no scene uses, and scene events on an empty cue.
 - **Settings**: bridge address (`cobra-bridge.local` by default; quick picks
   `192.168.4.1` for the bridge's own WiFi and, in development builds,
   `localhost:8787` for the mock), fallback IP, status polling interval,
@@ -102,13 +147,44 @@ motion turns off pulsing and slides.
 On an iPad (768 pt and wider) a left sidebar replaces the tabs, with the
 mode and connection pills at the top and STOP at the bottom (a narrow rail
 between 768 and 1023 pt, e.g. Split View or portrait). Modules and Scripts
-show the list beside the selected item, Status is a dashboard of tiles,
+(and Library scenes and shows, when the content is 900 pt or wider) show the
+list beside the selected item, Status is a dashboard of tiles,
 Settings uses two columns, and in landscape the Fire grid sits beside the
 channels, modules and last command. Phones keep bottom tabs.
 
 Status is polled every second (configurable) while the app is in the
 foreground. Polling stops, and the request in flight is cancelled, when the
 app goes to the background.
+
+### The library and the bridge
+
+The library is one JSON document on the bridge (`GET /api/library` with
+`ETag: "<rev>"`; `PUT` with `If-Match: "<rev>"`, 409 when someone saved
+first; `GET /api/library/info` for the rev). The AI assistant on the Mac
+writes to the same document, so the app expects it to change underneath it.
+Fields the app does not know are kept when it saves.
+
+- Every edit goes to the device's copy at once (AsyncStorage, per bridge
+  address, with the rev it was based on and which items changed) and is
+  sent to the bridge about 0.7 s later. With the bridge off or out of reach
+  editing carries on, and a quiet line under the tabs says "On this device
+  only: not saved to the bridge yet"; it is sent when the bridge answers
+  again. Tap the line to sync now.
+- With nothing to send, the app checks the bridge's rev every 5 s and loads
+  a newer document.
+- On 409 the app fetches the bridge's document and puts back only the items
+  changed here. If none of those was changed on the bridge too, it saves
+  again at once. If one was, a banner names it (with the bridge's name for
+  it) and offers "Keep mine" or "Use the newer one".
+- Code: `src/library/` (model, CSV, checks, rebase in `sync.ts`, the engine
+  in `engine.ts`), `src/api/library.ts`, `src/hooks/useLibrary.tsx`,
+  `src/storage/library.ts`.
+
+The CSV for a show (`src/library/csv.ts`): per scene in show order a header
+row `trigger_channel,trigger_button,,return_channel,,name`, then its events
+sorted by time as `hh:mm:ss.ss,channel,cue,description` (the event's note,
+else the inventory name, else empty), then `end`, CRLF line endings. A unit
+test checks it against `../examples/cobra.csv` byte for byte.
 
 ### Fallback IP
 
@@ -126,7 +202,7 @@ moment, and is never resent on any path.
 ```
 cd app
 npm install
-npm test             # unit checks (parser, status model, can-fire rule, commands)
+npm test             # unit checks (parser, status model, can-fire rule, commands; library, CSV, sync)
 npm run typecheck
 npm run lint
 ```
@@ -140,8 +216,11 @@ npm run mock-bridge -- --old-firmware     # no /api/scripts, `fired` or `show` l
 npm run mock-bridge -- --port 8788        # another port
 ```
 
-It serves `/api/status`, `/api/scripts`, `/api/frames`, `/api/version` and
-`/api/control/send` and `/api/restart` with an 18R2 in TEST, a 36M (banks A and B on channels
+It serves `/api/status`, `/api/scripts`, `/api/frames`, `/api/version`,
+`/api/control/send`, `/api/restart`, the library (`/api/library`, in memory,
+with rev, `ETag`, `If-Match` and 409) and enough of drive mode for the send
+flow (`/api/drive/csv`, `/api/drive/start` with `"restart": false` only,
+`/api/drive/stop`, `/api/drive`), with an 18R2 in TEST, a 36M (banks A and B on channels
 0 and 1), an 18M on channel 2 with continuity on cue 1, and a 5-event
 script "BridgeTest". As on the real remote, `{"cmd":"mode","mode":"arm"}`
 is ignored and a fire in TEST is accepted but fires nothing. Type in its
@@ -150,7 +229,13 @@ the remote's USB, `d` drop off the network for 10 s, `r` reset. The same
 over HTTP:
 `curl -X POST localhost:8787/mock/arm -d '{"armed":true}'`,
 `curl -X POST localhost:8787/mock/key -d '{"module":2,"key":"ARM"}'`,
-`curl -X POST localhost:8787/mock/usb -d '{"open":false}'`. A fire or Play
+`curl -X POST localhost:8787/mock/usb -d '{"open":false}'`.
+`POST /mock/load` (or `l`) acts as the remote powering up with the bridge
+as its drive: the uploaded CSV becomes the script list. `POST
+/mock/library-touch` changes the library as another writer would (renames
+the first scene), for trying a conflict; or PUT a document with curl:
+`curl -X PUT localhost:8787/api/library -H 'If-Match: "3"' --data-binary @lib.json`.
+A fire or Play
 in TEST is accepted and logged but marks nothing fired; ARMED marks cues
 fired (with a module key in ARM). With USB unplugged every control command
 is refused with `usb_not_open`.
@@ -171,7 +256,8 @@ npm run serve:web      # serves dist/ on port 8090 on all interfaces (--port N f
 ```
 
 Each tab has its own URL: `/Status`, `/Modules`, `/Modules/2`, `/Fire`,
-`/Scripts`, `/Scripts/0`, `/Settings`, and the browser tab title follows the
+`/Scripts`, `/Scripts/0`, `/Library` (`?tab=Shows`, `Cues`, `Wire up`),
+`/Library/scene/<id>`, `/Library/show/<id>`, `/Settings`, and the browser tab title follows the
 screen. `?bridge=<address>` on any URL sets the bridge address, e.g.
 `http://localhost:8090/Fire?bridge=localhost:8787` for the mock.
 
@@ -373,7 +459,10 @@ using it with this JavaScript.
 ```
 App.tsx, index.ts         entry
 src/api/                  bridge protocol: types, NDJSON parser, status model,
-                          command builders, BridgeTransport + HTTP implementation
+                          command builders, BridgeTransport + HTTP implementation,
+                          library.ts (library store and drive mode over HTTP)
+src/library/              scenes, shows, inventory: model, CSV, checks, channels,
+                          rebase (sync.ts) and the sync engine (engine.ts)
 src/lib/                  can-fire rule (safety.ts), connection reducer, formatting
 src/theme.ts              colours, spacing, radii, type scale, mode colours (TEST / LIVE)
 src/hooks/                useBridge (context: settings, polling, fallback IP, send), useScripts,
@@ -385,14 +474,17 @@ src/components/           ui.tsx (Tap, Chip, Button, Section, Row, Tile, EmptySt
 src/components/icons/     custom SVG icons (24 pt grid, rounded strokes, currentColor)
 src/lib/haptics.ts        haptics (no-op on web)
 src/screens/              Status, Modules, Module detail, Fire, Scripts, Script detail, Settings,
+                          Library (Scenes / Shows / Cues / Wire up), Scene editor, Show editor,
                           IconGallery (/Icons, not in the tabs)
-src/navigation/           custom tab bar / sidebar (TabBar.tsx), Modules and Scripts stacks,
+src/navigation/           custom tab bar / sidebar (TabBar.tsx), Modules, Scripts and Library stacks,
                           web URLs (linking.ts)
 docs/screenshots/         iPhone and iPad screenshots, icon gallery
 src/storage/settings.ts   address and poll interval (AsyncStorage)
+src/storage/library.ts    the device's copy of the library, per address
 scripts/mock-bridge.ts    the mock bridge
 scripts/serve-web.ts      serves the web build (dist/) on the LAN
 scripts/verify-model.ts   unit checks (npm test)
+scripts/verify-library.ts library checks: CSV vs examples/cobra.csv, checks, rebase, engine
 ```
 
 ## Notes

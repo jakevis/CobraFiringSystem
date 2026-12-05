@@ -14,7 +14,7 @@
     "prebuild": "expo prebuild",
     "typecheck": "tsc --noEmit",
     "lint": "expo lint",
-    "test": "tsx scripts/verify-model.ts",
+    "test": "tsx scripts/verify-model.ts && tsx scripts/verify-library.ts",
     "mock-bridge": "tsx scripts/mock-bridge.ts"
   },
   "dependencies": {

@@ -8,6 +8,8 @@ or print the board's status. Standard library only.
     python3 tools/deploy.py --status            # print GET /api/status readably
     python3 tools/deploy.py --status --frames   # ... and the raw frame log
     python3 tools/deploy.py --selftest          # offline checks against a fake board on 127.0.0.1
+    python3 tools/deploy.py --overwrite-data    # upload even if the image would overwrite the stored
+                                                # scene library / cobra.csv (see below)
 
 What a deploy does (see firmware/README.md, "Over-the-air updates"):
  1. `pio run` in firmware/ (unless --no-build). The build signs firmware.bin
@@ -15,7 +17,12 @@ What a deploy does (see firmware/README.md, "Over-the-air updates"):
     bridge_version.txt next to it.
  2. GET /api/version: the board must be reachable and its running image
     verified (a new image is marked valid 20 s after it boots).
- 3. POST /api/ota with the image and its signature (X-Signature header).
+ 3. Size check: the board reports in /api/version the largest image that
+    keeps the scene library and the drive-mode cobra.csv, which live in the
+    tail of the slot the image goes to ("image_max"). The headroom is printed
+    on every deploy; a bigger image is refused before anything is sent,
+    unless --overwrite-data (the board refuses it too without that).
+    POST /api/ota with the image and its signature (X-Signature header).
     The board checks image and signature, switches the boot slot, reboots.
  4. Polls /api/version until the board reports the new version AND
     "verified" (it has run 20 s with web server and USB host up). If it comes
@@ -78,7 +85,7 @@ def get_version(host, timeout=5.0):
     return v
 
 
-def upload(host, data, sig_hex, progress=True, timeout=60.0):
+def upload(host, data, sig_hex, progress=True, timeout=60.0, overwrite=False):
     """POST /api/ota. Returns (http status, reply dict)."""
     name, port = split_host(host)
     conn = http.client.HTTPConnection(name, port, timeout=timeout)
@@ -89,6 +96,8 @@ def upload(host, data, sig_hex, progress=True, timeout=60.0):
         conn.putheader("Content-Type", "application/octet-stream")
         conn.putheader("Content-Length", str(total))
         conn.putheader("X-Signature", sig_hex)
+        if overwrite:
+            conn.putheader("X-Overwrite-Data", "yes")
         conn.endheaders()
         t0 = time.monotonic()
         step = 16 * 1024
@@ -184,7 +193,46 @@ def wait_until_verified(host, timeout_s, poll_s=1.0):
         time.sleep(poll_s)
 
 
-def deploy(host, data, sig, expected, timeout_s=120.0, poll_s=1.0, progress=True):
+def stored_data(host):
+    """What the board keeps in the slot tails, in words (best effort)."""
+    parts = []
+    try:
+        i = json.loads(http_get(host, "/api/library/info"))
+        parts.append("the scene library (rev {}, {} bytes)".format(i["rev"], i["bytes"]) if i.get("rev")
+                     else "the scene library area (empty now)")
+    except (OSError, ValueError, KeyError, urllib.error.URLError, http.client.HTTPException):
+        parts.append("the scene library")
+    try:
+        d = json.loads(http_get(host, "/api/drive").decode().splitlines()[0])
+        csv = d.get("csv")
+        parts.append("the stored cobra.csv ({} bytes)".format(csv["bytes"]) if csv else "the cobra.csv store (empty now)")
+    except (OSError, ValueError, KeyError, IndexError, urllib.error.URLError, http.client.HTTPException):
+        parts.append("the stored cobra.csv")
+    return parts
+
+
+def check_room(host, before, size, overwrite=False, image_max=None):
+    """Print the headroom; refuse (Fatal) an image that would overwrite the stored data unless overwrite."""
+    limit = image_max if image_max is not None else before.get("image_max")
+    if not limit:
+        log("size check skipped: the board's firmware does not report its limit (image_max)")
+        return
+    csv_from = before.get("csv_from") or 0
+    test = " (test limit)" if image_max is not None else ""
+    if size <= limit:
+        log("image {} KB, limit {} KB{}: {} KB to spare before the stored data".format(
+            size // 1024, limit // 1024, test, (limit - size) // 1024))
+        return
+    stored = stored_data(host)
+    lost = stored if (csv_from and size > csv_from) else stored[:1]
+    text = ("the image is {} bytes, {} over the limit of {}{}: uploading it would overwrite {} in the slot it "
+            "goes to".format(size, size - limit, limit, test, " and ".join(lost)))
+    if not overwrite:
+        raise Fatal(EXIT_REJECTED, "refused: " + text + ". Nothing was sent. --overwrite-data uploads it anyway.")
+    log("WARNING (--overwrite-data): " + text)
+
+
+def deploy(host, data, sig, expected, timeout_s=120.0, poll_s=1.0, progress=True, overwrite=False, image_max=None):
     try:
         before = wait_until_verified(host, timeout_s=VALIDATE_S + 15, poll_s=poll_s)
     except (OSError, ValueError, urllib.error.URLError) as e:
@@ -194,10 +242,11 @@ def deploy(host, data, sig, expected, timeout_s=120.0, poll_s=1.0, progress=True
     if old == expected:
         log("the board already runs {}; nothing to do".format(expected))
         return EXIT_OK
+    check_room(host, before, len(data), overwrite, image_max)
     log("uploading {} ({} bytes)".format(expected, len(data)))
 
     t_upload = time.monotonic()
-    status, reply = upload(host, data, sig, progress=progress)
+    status, reply = upload(host, data, sig, progress=progress, overwrite=overwrite)
     if status != 200 or not reply.get("ok"):
         raise Fatal(EXIT_REJECTED, "board rejected the image (HTTP {}): {}{}".format(
             status, reply.get("error", "?"), " - " + reply["detail"] if reply.get("detail") else ""))
@@ -409,6 +458,9 @@ def selftest():
             self.sig = None
             self.down_until = 0
             self.polls_after = 0
+            self.image_max = 150 * 1024 if scenario in ("too_big", "overwrite") else 1507328
+            self.overwrite_hdr = None
+            self.csv_from = self.image_max + (32 * 1024 if scenario == "too_big" else 256 * 1024)
 
     def handler_for(board):
         class H(BaseHTTPRequestHandler):
@@ -427,11 +479,15 @@ def selftest():
                 if time.monotonic() < board.down_until:
                     self.close_connection = True
                     return self.wfile.write(b"")   # behaves like a dead socket for the client
+                if self.path == "/api/library/info":
+                    return self._json(200, {"rev": 6, "bytes": 1681, "max_bytes": 126976})
+                if self.path == "/api/drive":
+                    return self._json(200, {"t": "drive", "mode": "bridge", "csv": {"bytes": 158}})
                 if self.path != "/api/version":
                     return self._json(404, {})
                 if board.received is not None:
                     board.polls_after += 1
-                    if board.scenario == "ok" and board.polls_after >= 3:
+                    if board.scenario in ("ok", "overwrite") and board.polls_after >= 3:
                         board.verified = True
                     if board.scenario == "rollback" and board.polls_after >= 3:
                         board.version, board.verified, board.up_t0 = "OLD", True, time.monotonic()
@@ -439,11 +495,13 @@ def selftest():
                                  "pending_verify": not board.verified, "partition": "ota_1",
                                  "rolled_back_from": "ota_1" if board.scenario == "rollback" and board.version == "OLD"
                                  and board.received is not None else None,
-                                 "up_ms": int((time.monotonic() - board.up_t0) * 1000)})
+                                 "up_ms": int((time.monotonic() - board.up_t0) * 1000),
+                                 "image_max": board.image_max, "csv_from": board.csv_from})
 
             def do_POST(self):
                 n = int(self.headers.get("Content-Length", "0"))
                 board.sig = self.headers.get("X-Signature")
+                board.overwrite_hdr = self.headers.get("X-Overwrite-Data")
                 if board.scenario == "reject":
                     self._json(403, {"ok": False, "error": "signature does not match", "detail": "fingerprint x"})
                     self.close_connection = True
@@ -462,26 +520,64 @@ def selftest():
         return H
 
     image = bytes([0xE9]) + os.urandom(200 * 1024)
-    for scenario, expect_code in (("ok", None), ("rollback", EXIT_ROLLED_BACK), ("reject", EXIT_REJECTED)):
+    said = []
+    real_log = globals()["log"]
+    globals()["log"] = lambda text="", end="\n": said.append(text)
+    for scenario, expect_code in (("ok", None), ("rollback", EXIT_ROLLED_BACK), ("reject", EXIT_REJECTED),
+                                  ("too_big", EXIT_REJECTED), ("overwrite", None)):
         board = Board(scenario)
         srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(board))
         th = threading.Thread(target=srv.serve_forever, daemon=True)
         th.start()
         host = "127.0.0.1:{}".format(srv.server_address[1])
+        said.clear()
         try:
-            code = deploy(host, image, "cd" * 64, "NEW", timeout_s=10, poll_s=0.05, progress=False)
+            code = deploy(host, image, "cd" * 64, "NEW", timeout_s=10, poll_s=0.05, progress=False,
+                          overwrite=scenario == "overwrite")
         except Fatal as f:
             code = f.code
             if scenario == "rollback":
                 check("board rolled back to previous version OLD" in str(f), "rollback message: " + str(f))
+            if scenario == "too_big":
+                check("refused: the image is 204801 bytes, 51201 over the limit of 153600" in str(f) and
+                      "scene library (rev 6, 1681 bytes) and the stored cobra.csv (158 bytes)" in str(f) and
+                      "Nothing was sent" in str(f), "too_big message: " + str(f))
         finally:
             srv.shutdown()
             srv.server_close()
         check(code == (expect_code or EXIT_OK), "{}: exit {}".format(scenario, code))
+        if scenario == "ok":
+            check(any("image 200 KB, limit 1472 KB: 1271 KB to spare" in s for s in said), "headroom line: {}".format(said))
+            check(board.overwrite_hdr is None, "no override header normally")
+        if scenario == "too_big":
+            check(board.received is None and board.sig is None, "too_big: nothing sent")
+            continue
+        if scenario == "overwrite":
+            check(board.overwrite_hdr == "yes", "override header sent")
+            check(any(s.startswith("WARNING (--overwrite-data)") for s in said), "override warning")
         if scenario != "reject":
             check(board.received is not None and hashlib.sha256(board.received).digest() ==
                   hashlib.sha256(image).digest(), scenario + ": image arrived intact")
         check(board.sig == "cd" * 64, scenario + ": signature header sent")
+
+    # A test limit on the tool side refuses without the board's say.
+    board = Board("ok")
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(board))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        deploy("127.0.0.1:{}".format(srv.server_address[1]), image, "cd" * 64, "NEW", timeout_s=5, poll_s=0.05,
+               progress=False, image_max=1000)
+        check(False, "test limit ignored")
+    except Fatal as f:
+        check(f.code == EXIT_REJECTED and "(test limit)" in str(f) and board.received is None, "test limit: " + str(f))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    # An older board without image_max: no check, a note.
+    said.clear()
+    check_room("127.0.0.1:9", {"version": "O"}, 10 ** 7)
+    check(any("size check skipped" in s for s in said), "no image_max")
+    globals()["log"] = real_log
 
     # Unreachable host fails cleanly.
     s = socket.socket()
@@ -513,6 +609,12 @@ def build_parser():
     p.add_argument("--frames", action="store_true", help="with --status: also print the raw frame log")
     p.add_argument("--json", action="store_true", help="with --status: print the raw JSON lines")
     p.add_argument("--selftest", action="store_true", help="run offline self-checks (fake board on 127.0.0.1)")
+    p.add_argument("--overwrite-data", action="store_true",
+                   help="upload even if the image is too big to keep the stored scene library and cobra.csv "
+                        "(they are lost from the slot it goes to)")
+    p.add_argument("--test-image-max", type=int, metavar="BYTES",
+                   help="for testing the size check: use this limit instead of the board's (changes nothing on "
+                        "the board)")
     return p
 
 
@@ -532,7 +634,8 @@ def main(argv=None):
         if not args.no_build:
             run_build()
         data, sig, version = read_build()
-        return deploy(args.host, data, sig, version, timeout_s=args.timeout)
+        return deploy(args.host, data, sig, version, timeout_s=args.timeout, overwrite=args.overwrite_data,
+                      image_max=args.test_image_max)
     except Fatal as f:
         log("deploy: " + str(f))
         return f.code

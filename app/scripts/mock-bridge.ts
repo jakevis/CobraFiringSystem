@@ -35,7 +35,16 @@
  *   POST /mock/down    {"seconds":10}     (requests hang, as if out of range)
  *   POST /mock/reset
  *   POST /api/restart  (as the real bridge: reply, then 3 s unreachable)
+ *   POST /mock/load    (as if the remote was powered on with the bridge as its
+ *                       USB drive: the uploaded CSV becomes the scripts)
  *   GET  /mock         (state summary)
+ *
+ * Library store (in memory): GET/PUT /api/library with ETag / If-Match and
+ * 409 on a stale rev, GET /api/library/info. Change it under the app with
+ *   curl -X PUT localhost:8787/api/library -H 'If-Match: "N"' -d @lib.json
+ * or `POST /mock/library-touch` (renames the first scene, as another writer).
+ * Drive mode: POST /api/drive/csv, /api/drive/start, /api/drive/stop and
+ * GET /api/drive, enough for the app's send flow (`l` on stdin = /mock/load).
  */
 import { createServer, IncomingMessage, ServerResponse } from "node:http";
 import * as readline from "node:readline";
@@ -115,7 +124,16 @@ interface Show {
 }
 let show: Show | null = null;
 
-const SCRIPTS = [
+interface MockScript {
+  id: number;
+  name: string;
+  trigger_channel: number;
+  /** Trigger button from the file's header row (1 when not given). */
+  button?: number | string;
+  events: { time_cs: number; step: boolean; channel: number; cues: number[]; group: number; row: number; desc: string }[];
+}
+
+let SCRIPTS: MockScript[] = [
   {
     id: 0,
     name: "BridgeTest",
@@ -172,6 +190,94 @@ function tickShow() {
   }
 }
 setInterval(tickShow, 20);
+
+// ---------------------------------------------------------------- library store and drive mode
+
+const LIBRARY_MAX = 262144;
+let library: Record<string, unknown> = { v: 1, inventory: [], scenes: [], shows: [] };
+let libraryRev = 0;
+let libraryBytes = JSON.stringify(library).length;
+
+function libraryProblem(v: unknown): string | null {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return "not an object";
+  const o = v as Record<string, unknown>;
+  if (o.v !== 1) return "v must be 1";
+  for (const k of ["inventory", "scenes", "shows"]) if (!Array.isArray(o[k])) return `${k} must be a list`;
+  if (o.modules !== undefined && !Array.isArray(o.modules)) return "modules must be a list";
+  const seen = new Set<string>();
+  for (const i of o.inventory as Record<string, unknown>[]) {
+    const key = `${i?.channel}/${i?.cue}`;
+    if (seen.has(key)) return `two inventory entries for channel/cue ${key}`;
+    seen.add(key);
+  }
+  return null;
+}
+
+const drive = {
+  csv: null as string | null,
+  seq: 0,
+  armed: false,
+  last: null as Record<string, unknown> | null,
+};
+
+function csvWarnings(csv: string): string[] {
+  const w: string[] = [];
+  const lines = csv.split("\r\n");
+  if (!csv.endsWith("\r\n")) w.push("no final line ending");
+  if (/[^\r]\n/.test(csv)) w.push("LF-only line endings");
+  if (/[^\x00-\x7f]/.test(csv)) w.push("non-ASCII bytes");
+  const ends = lines.filter((l) => l.trim().toLowerCase() === "end").length;
+  if (ends === 0) w.push("no end line");
+  if (ends > 1) w.push("more than one end line");
+  return w;
+}
+
+/** As the remote reads cobra.csv at power-on: header rows start scripts, `end` stops. */
+function scriptsFromCsv(csv: string): MockScript[] {
+  const out: MockScript[] = [];
+  let row = 0;
+  for (const raw of csv.split(/\r?\n/)) {
+    row++;
+    const l = raw.trim();
+    if (!l) continue;
+    if (l.toLowerCase() === "end") break;
+    const f = l.split(",");
+    const isEvent = /[:.]/.test(f[0]) || f[0].toUpperCase() === "STEP";
+    if (!isEvent) {
+      const b = (f[1] ?? "").trim();
+      out.push({ id: out.length, name: f[5] ?? "", trigger_channel: Number(f[0] || 0), button: /^\d+$/.test(b) ? Number(b) : b || 1, events: [] });
+      continue;
+    }
+    const s = out[out.length - 1];
+    if (!s) continue;
+    const parts = f[0].split(":").map(Number);
+    const secs = parts.reduce((a, b) => a * 60 + b, 0);
+    s.events.push({ time_cs: Math.round(secs * 100), step: false, channel: Number(f[1]), cues: [Number(f[2])], group: 0, row, desc: f[3] ?? "" });
+  }
+  return out;
+}
+
+function mockLoad() {
+  if (!drive.armed || !drive.csv) {
+    console.log("[mock] load: drive mode not armed or no CSV stored; the remote boots without loading");
+    return false;
+  }
+  SCRIPTS = scriptsFromCsv(drive.csv);
+  show = null;
+  drive.armed = false;
+  drive.last = { t: "drive_last", live: false, session: drive.seq, exit: "host_gone", enumerated: true, mounts: 1, file_read: true };
+  console.log(`[mock] the remote loaded ${SCRIPTS.length} script(s) from the drive: ${SCRIPTS.map((x) => x.name).join(", ")}`);
+  return true;
+}
+
+function touchLibrary() {
+  const scenes = library.scenes as Record<string, unknown>[];
+  if (scenes.length) scenes[0] = { ...scenes[0], name: `${String(scenes[0].name)} (Mac)` };
+  else scenes.push({ id: "mac-1", name: "From the Mac", trigger_channel: 0, trigger_button: 5, return_channel: 0, events: [{ t: 0, channel: 2, cue: 1 }] });
+  libraryRev++;
+  libraryBytes = JSON.stringify(library).length;
+  console.log(`[mock] library changed by another writer, rev ${libraryRev}`);
+}
 
 // ---------------------------------------------------------------- frames
 
@@ -362,7 +468,7 @@ function scriptsText(): string {
       id: s.id,
       name: s.name,
       trigger_channel: s.trigger_channel,
-      button: 1,
+      button: s.button ?? 1,
       button2_raw: -1,
       events: s.events.length,
       length_cs,
@@ -574,25 +680,27 @@ function resetMock() {
 
 // ---------------------------------------------------------------- server
 
-function readBody(req: IncomingMessage): Promise<string> {
+function readBody(req: IncomingMessage, limit = 4096): Promise<string> {
   return new Promise((resolve) => {
     let data = "";
     req.on("data", (c: Buffer) => {
       data += c.toString("utf8");
-      if (data.length > 4096) req.destroy();
+      if (data.length > limit) req.destroy();
     });
     req.on("end", () => resolve(data));
   });
 }
 
-function send(res: ServerResponse, status: number, body: string, type: string) {
+function send(res: ServerResponse, status: number, body: string, type: string, headers: Record<string, string> = {}) {
   res.writeHead(status, {
+    ...headers,
+    "Access-Control-Expose-Headers": "ETag",
     "Content-Type": type,
     "Cache-Control": "no-store",
     // Lets the web build of the app (expo start --web) talk to the mock from a browser.
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Headers": "*",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
   });
   res.end(body);
 }
@@ -655,6 +763,80 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  // library store
+  if (req.method === "GET" && path === "/api/library") {
+    return send(res, 200, JSON.stringify(library), "application/json", { ETag: `"${libraryRev}"` });
+  }
+  if (req.method === "GET" && path === "/api/library/info") {
+    return send(res, 200, JSON.stringify({ rev: libraryRev, bytes: libraryBytes, max_bytes: LIBRARY_MAX }), "application/json");
+  }
+  if (req.method === "PUT" && path === "/api/library") {
+    const body = await readBody(req, LIBRARY_MAX + 1024);
+    const m = /"?(\d+)"?/.exec(String(req.headers["if-match"] ?? ""));
+    const json = (status: number, o: unknown) => send(res, status, JSON.stringify(o), "application/json", { ETag: `"${libraryRev}"` });
+    if (!m || Number(m[1]) !== libraryRev) {
+      console.log(`[mock] library PUT refused: If-Match ${req.headers["if-match"]} but rev is ${libraryRev}`);
+      return json(409, { ok: false, error: "conflict", rev: libraryRev });
+    }
+    if (Buffer.byteLength(body) > LIBRARY_MAX) return json(413, { ok: false, error: "too_large", max_bytes: LIBRARY_MAX });
+    let doc: unknown;
+    try {
+      doc = JSON.parse(body);
+    } catch {
+      return json(400, { ok: false, error: "bad_json" });
+    }
+    const problem = libraryProblem(doc);
+    if (problem) return json(400, { ok: false, error: "bad_document", detail: problem });
+    library = doc as Record<string, unknown>;
+    libraryRev++;
+    libraryBytes = Buffer.byteLength(body);
+    console.log(`[mock] library saved, rev ${libraryRev}, ${libraryBytes} bytes`);
+    return send(res, 200, JSON.stringify({ ok: true, rev: libraryRev }), "application/json", { ETag: `"${libraryRev}"` });
+  }
+
+  // drive mode (enough for the send flow)
+  if (req.method === "POST" && path === "/api/drive/csv") {
+    const csv = await readBody(req, 258048);
+    if (!csv) return send(res, 400, JSON.stringify({ ok: false, error: "empty" }), "application/json");
+    drive.csv = csv;
+    drive.seq++;
+    const warnings = csvWarnings(csv);
+    console.log(`[mock] drive: CSV stored, ${csv.length} bytes${warnings.length ? `, warnings: ${warnings.join("; ")}` : ""}`);
+    return send(
+      res,
+      200,
+      JSON.stringify({ ok: true, bytes: Buffer.byteLength(csv), crc: "00000000", seq: drive.seq, slot: "ota_1", lines: csv.split("\r\n").length - 1, end_line: true, warnings }),
+      "application/json",
+    );
+  }
+  if (req.method === "POST" && path === "/api/drive/start") {
+    let opts: Record<string, unknown> = {};
+    try {
+      opts = JSON.parse((await readBody(req)) || "{}");
+    } catch {
+      return send(res, 400, JSON.stringify({ ok: false, error: "bad_json" }), "application/json");
+    }
+    if (!drive.csv) return send(res, 409, JSON.stringify({ ok: false, error: "no_csv", detail: "upload a CSV first" }), "application/json");
+    if (opts.restart !== false) {
+      return send(res, 400, JSON.stringify({ ok: false, error: "mock_only_arm", detail: 'the mock only supports {"restart":false}' }), "application/json");
+    }
+    drive.armed = true;
+    console.log("[mock] drive mode armed for the next power-up (POST /mock/load or `l` to simulate the remote loading it)");
+    return send(res, 200, JSON.stringify({ ok: true, armed: true, restarting: false, csv_bytes: Buffer.byteLength(drive.csv) }), "application/json");
+  }
+  if (req.method === "POST" && path === "/api/drive/stop") {
+    drive.armed = false;
+    console.log("[mock] drive arm cleared");
+    return send(res, 200, JSON.stringify({ ok: true, disarmed: true }), "application/json");
+  }
+  if (req.method === "GET" && path === "/api/drive") {
+    const lines = [
+      { t: "drive", mode: "normal", armed: drive.armed, arm: drive.armed ? { restart: false } : null, csv: drive.csv ? { bytes: Buffer.byteLength(drive.csv), crc: "00000000", seq: drive.seq, slot: "ota_1" } : null, csv_max: 258048 },
+      drive.last ?? { t: "drive_last", live: false, session: 0, exit: null, enumerated: false, mounts: 0, file_read: false },
+    ];
+    return send(res, 200, lines.map((l) => JSON.stringify(l)).join("\n") + "\n", "application/x-ndjson");
+  }
+
   // mock-only controls
   if (path === "/mock" && req.method === "GET") {
     return send(
@@ -676,6 +858,9 @@ const server = createServer(async (req, res) => {
     else if (path === "/mock/usb") setUsb(body.open !== false);
     else if (path === "/mock/down") downUntil = Date.now() + Number(body.seconds ?? 10) * 1000;
     else if (path === "/mock/reset") resetMock();
+    else if (path === "/mock/load") {
+      if (!mockLoad()) return send(res, 409, '{"ok":false,"error":"not_armed"}', "application/json");
+    } else if (path === "/mock/library-touch") touchLibrary();
     else return send(res, 404, '{"ok":false}', "application/json");
     return send(res, 200, '{"ok":true}', "application/json");
   }
@@ -684,7 +869,7 @@ const server = createServer(async (req, res) => {
 
 server.listen(PORT, () => {
   console.log(`Mock Cobra bridge on http://localhost:${PORT}${OLD_FIRMWARE ? " (old firmware: no scripts, no fired lines)" : ""}`);
-  console.log("Keys: a = toggle ARMED, k = toggle 18M key, u = unplug/replug remote, d = drop for 10 s, r = reset, q = quit");
+  console.log("Keys: a = toggle ARMED, k = toggle 18M key, u = unplug/replug remote, d = drop for 10 s, r = reset, l = remote loads the drive CSV, q = quit");
 });
 
 if (process.stdin.isTTY) {
@@ -698,6 +883,7 @@ if (process.stdin.isTTY) {
       downUntil = Date.now() + 10000;
       console.log("[mock] down for 10 s");
     } else if (k === "r") resetMock();
+    else if (k === "l") mockLoad();
     else if (k === "q") process.exit(0);
   });
 }

@@ -441,6 +441,11 @@ static void test_version_json(void)
     CHECK(strstr(out, "\"partition\":\"ota_1\",\"state\":\"pending_verify\",\"pending_verify\":true,\"verified\":false") != NULL);
     CHECK(strstr(out, "\"rolled_back_from\":null") != NULL);
     CHECK(strstr(out, "\"up_ms\":12345}") != NULL);
+    CHECK(strstr(out, "image_max") == NULL);   /* 0 = not reported */
+    v.image_max = 1507328;
+    v.csv_from = 1769472;
+    n = api_version_json(out, sizeof(out), &v);
+    CHECK(n > 0 && valid_line(out, n) && strstr(out, ",\"image_max\":1507328,\"csv_from\":1769472,\"up_ms\":12345}"));
 
     v.pending_verify = false;
     v.state = "valid";

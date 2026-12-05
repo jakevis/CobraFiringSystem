@@ -17,6 +17,7 @@
  *   POST /api/restart   restart the bridge; ?hard=1 full chip reset (ota.c)
  *   POST /api/control/send   one control message (only with BRIDGE_CONTROL_SETTINGS or _FIRING)
  *   GET  /api/drive, GET/POST /api/drive/csv, POST /api/drive/start, /api/drive/stop   drive mode (drive.c)
+ *   GET/PUT /api/library, GET /api/library/info   the scene library (library.c)
  *   OPTIONS /api/...    CORS preflight (204), every /api path except /api/ota
  *
  * CORS: every /api/... response except /api/ota (errors included) carries
@@ -48,6 +49,7 @@
 #include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
+#include "library.h"
 #include "lwip/sockets.h"
 #include "mbedtls/sha256.h"
 #include "net_api.h"
@@ -217,13 +219,13 @@ static bool is_api_uri(const char *uri)
     return !strncmp(uri, "/api/", 5) && !is_ota_uri(uri);
 }
 
-/* OPTIONS /api/...: the preflight a browser sends before a POST with a JSON body. */
+/* OPTIONS /api/...: the preflight a browser sends before a POST with a JSON body, or a PUT with If-Match. */
 static esp_err_t api_options(httpd_req_t *req)
 {
     if (!is_api_uri(req->uri)) return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, NULL);
     web_cors(req);
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type, If-Match");
     httpd_resp_set_hdr(req, "Access-Control-Max-Age", "600");
     httpd_resp_set_status(req, "204 No Content");
     return httpd_resp_send(req, NULL, 0);
@@ -534,7 +536,8 @@ void web_start(void)
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;          /* ECDSA verify in POST /api/ota */
-    cfg.max_uri_handlers = 24;      /* 18 used: 9 here (OPTIONS /api/... and control/send included), 3 in ota.c, 6 in drive.c */
+    cfg.max_uri_handlers = 24;      /* 21 used: 9 here (OPTIONS /api/... and control/send included), 3 in ota.c, 6 in drive.c,
+                                       3 in library.c */
     cfg.uri_match_fn = httpd_uri_match_wildcard;   /* for OPTIONS /api/...; the other URIs have no wildcard */
     cfg.lru_purge_enable = true;    /* a stale browser socket must not lock deploy.py out */
     cfg.recv_wait_timeout = 10;
@@ -558,6 +561,7 @@ void web_start(void)
         ESP_ERROR_CHECK(httpd_register_uri_handler(server, &uris[i]));
     ota_register(server);           /* POST /api/ota, GET /api/version, POST /api/restart */
     drive_register(server);         /* /api/drive, /api/drive/csv, /api/drive/start, /api/drive/stop */
+    library_register(server);       /* /api/library, /api/library/info */
     ESP_ERROR_CHECK(httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, api_err));
     ESP_ERROR_CHECK(httpd_register_err_handler(server, HTTPD_405_METHOD_NOT_ALLOWED, api_err));
 }

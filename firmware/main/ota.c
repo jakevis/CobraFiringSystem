@@ -23,6 +23,7 @@
 #include "net_api.h"
 #include "ota_verify.h"
 #include "hal/wdt_hal.h"
+#include "library_logic.h"   /* store_image_check(): the stored library and CSV in the slot tail */
 #include "usb_bridge.h"   /* usb_bridge_shutdown() only: sends no data to the remote */
 #include "version.h"
 #include "web.h"   /* web_cors() only */
@@ -123,7 +124,7 @@ void ota_start(void)
 
 static esp_err_t reply(httpd_req_t *req, const char *status, bool ok, const char *msg, const char *detail)
 {
-    char body[320];
+    char body[512];
     size_t n = api_result_json(body, sizeof(body), ok, msg, detail);
     httpd_resp_set_status(req, status);
     httpd_resp_set_type(req, "application/json");
@@ -200,10 +201,26 @@ static bool do_upload(httpd_req_t *req)
         reply(req, "413 Payload Too Large", false, "image larger than the OTA slot", d);
         return false;
     }
+    /* The scene library and the drive-mode CSV live in the slot's tail; sequential writes erase only as far as
+       the image reaches. A bigger image needs "X-Overwrite-Data: yes" (a broken board must stay recoverable). */
+    char over[220];
+    if (store_image_check((uint32_t)total, (uint32_t)next->size, over, sizeof(over))) {
+        char v[8] = "";
+        bool forced = httpd_req_get_hdr_value_str(req, "X-Overwrite-Data", v, sizeof(v)) == ESP_OK && !strcmp(v, "yes");
+        if (!forced) {
+            char d[340];
+            snprintf(d, sizeof(d), "%s; nothing was written. Send X-Overwrite-Data: yes to accept that "
+                     "(deploy.py --overwrite-data)", over);
+            reply(req, "507 Insufficient Storage", false, "image would overwrite stored data", d);
+            return false;
+        }
+        ESP_LOGW(TAG, "X-Overwrite-Data: yes: %s", over);
+    }
 
     esp_ota_handle_t h = 0;
     /* Sequential writes erase only as far as the image reaches: drive mode keeps cobra.csv in the last
-       256 KB of an app slot (drive.c), and that survives an update as long as the image ends before it. */
+       256 KB of an app slot (drive.c) and the scene library in the 256 KB below that (library.c); both
+       survive an update as long as the image ends before them (1472 KB). */
     esp_err_t err = esp_ota_begin(next, OTA_WITH_SEQUENTIAL_WRITES, &h);
     if (err == ESP_ERR_OTA_ROLLBACK_INVALID_STATE) {
         reply(req, "503 Service Unavailable", false, "running image not verified yet",
@@ -333,6 +350,11 @@ static esp_err_t version_get(httpd_req_t *req)
         .key_fingerprint = OTA_PUBKEY_FINGERPRINT,
         .uptime_ms = bridge_now_ms(),
     };
+    const esp_partition_t *next = esp_ota_get_next_update_partition(NULL);
+    if (next) {
+        v.image_max = store_image_max((uint32_t)next->size);
+        v.csv_from = store_csv_from((uint32_t)next->size);
+    }
     char body[512];
     size_t n = api_version_json(body, sizeof(body), &v);
     web_cors(req);

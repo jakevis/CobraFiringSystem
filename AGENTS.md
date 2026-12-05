@@ -66,6 +66,7 @@ python3 tools/deploy.py --hard-restart  # full chip reset, like the RESET button
 python3 tools/deploy.py --host <ip>     # skip the slow name lookup
 python3 tools/bridge_ctl.py --help      # settings / fire / script / fired / refresh commands
 python3 tools/bridge_ctl.py refresh     # each command prints a before/after diff
+python3 tools/scenes.py --help          # scene library on the bridge (docs/scene-library.md)
 ```
 
 - `tools/probe.py` talks to the remote directly over the Mac's USB. Only

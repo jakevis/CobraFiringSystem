@@ -25,6 +25,7 @@ export const TABS: Record<string, { label: string; icon: [AnyIcon, AnyIcon] | An
   Modules: { label: "Modules", icon: ModuleIcon },
   Fire: { label: "Fire", icon: FireworkIcon },
   Scripts: { label: "Scripts", icon: ScriptIcon },
+  Library: { label: "Library", icon: ["library", "library-outline"] },
   Settings: { label: "Settings", icon: ["settings", "settings-outline"] },
 };
 
