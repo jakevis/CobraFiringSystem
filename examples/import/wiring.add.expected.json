@@ -1,0 +1,213 @@
+{
+  "v": 1,
+  "modules": [
+    {
+      "channel": 0,
+      "type": "36M",
+      "name": "Front rail"
+    },
+    {
+      "channel": 2,
+      "type": "18M",
+      "name": "Back rail"
+    }
+  ],
+  "inventory": [
+    {
+      "id": "c0-1",
+      "channel": 0,
+      "cue": 1,
+      "name": "30mm Red Peony Single Shot",
+      "duration_s": 2.5,
+      "wired": true,
+      "stock_id": "bl-ss30-rp"
+    },
+    {
+      "id": "c0-2",
+      "channel": 0,
+      "cue": 2,
+      "name": "Green peony 30mm",
+      "duration_s": 2.5,
+      "wired": true
+    },
+    {
+      "id": "c0-3",
+      "channel": 0,
+      "cue": 3,
+      "name": "Gold willow 50mm",
+      "duration_s": 4,
+      "wired": true
+    },
+    {
+      "id": "c0-4",
+      "channel": 0,
+      "cue": 4,
+      "name": "Blue comet",
+      "duration_s": 3,
+      "wired": false
+    },
+    {
+      "id": "c0-5",
+      "channel": 0,
+      "cue": 5,
+      "name": "White strobe",
+      "duration_s": 6,
+      "notes": "loud"
+    },
+    {
+      "id": "c0-6",
+      "channel": 0,
+      "cue": 6,
+      "name": "Crackling mine",
+      "duration_s": 1.5
+    },
+    {
+      "id": "c1-1",
+      "channel": 1,
+      "cue": 1,
+      "name": "Silver fountain",
+      "duration_s": 20
+    },
+    {
+      "id": "c2-18",
+      "channel": 2,
+      "cue": 18,
+      "name": "Salute",
+      "duration_s": 0.5
+    },
+    {
+      "id": "c0-7",
+      "channel": 0,
+      "cue": 7,
+      "name": "Blue Comet with Tail",
+      "stock_id": "bl-cm-blue"
+    },
+    {
+      "id": "c0-8",
+      "channel": 0,
+      "cue": 8,
+      "name": "Blue Comet with Tail",
+      "stock_id": "bl-cm-blue"
+    },
+    {
+      "id": "c1-2",
+      "channel": 1,
+      "cue": 2,
+      "name": "Silver Fountain 20 Second",
+      "stock_id": "bl-ft-sil20",
+      "duration_s": 20
+    },
+    {
+      "id": "back-cake-1",
+      "channel": 2,
+      "cue": 1,
+      "name": "25 Shot Gold Willow Cake",
+      "stock_id": "bl-c25-gw",
+      "duration_s": 20
+    },
+    {
+      "id": "c2-2",
+      "channel": 2,
+      "cue": 2,
+      "name": "75mm Salute Shell",
+      "stock_id": "bl-sh75-sal"
+    }
+  ],
+  "scenes": [
+    {
+      "id": "bridgetest",
+      "name": "BridgeTest",
+      "trigger_channel": 0,
+      "trigger_button": 1,
+      "return_channel": 0,
+      "events": [
+        {
+          "t": 100,
+          "channel": 0,
+          "cue": 1,
+          "note": "test A1"
+        },
+        {
+          "t": 200,
+          "channel": 0,
+          "cue": 2,
+          "note": "test A2"
+        },
+        {
+          "t": 350,
+          "channel": 1,
+          "cue": 1,
+          "note": "test B1"
+        },
+        {
+          "t": 500,
+          "channel": 2,
+          "cue": 1,
+          "note": "test 18M 1"
+        },
+        {
+          "t": 500,
+          "channel": 2,
+          "cue": 18,
+          "note": "test 18M 18"
+        }
+      ]
+    },
+    {
+      "id": "finale",
+      "name": "Finale",
+      "trigger_button": "STEP",
+      "return_channel": 0,
+      "events": [
+        {
+          "t": 0,
+          "channel": 0,
+          "cue": 3
+        },
+        {
+          "t": 150,
+          "channel": 0,
+          "cue": 4
+        },
+        {
+          "t": 150,
+          "channel": 0,
+          "cue": 5,
+          "note": "strobe with the comet"
+        },
+        {
+          "t": 400,
+          "channel": 2,
+          "cue": 1
+        },
+        {
+          "t": 2400,
+          "channel": 0,
+          "cue": 6
+        },
+        {
+          "t": 2450,
+          "channel": 2,
+          "cue": 18
+        }
+      ]
+    }
+  ],
+  "shows": [
+    {
+      "id": "bench",
+      "name": "Bench test",
+      "scene_ids": [
+        "bridgetest"
+      ]
+    },
+    {
+      "id": "evening",
+      "name": "Evening show",
+      "scene_ids": [
+        "bridgetest",
+        "finale"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "v": 1,
+  "kind": "cobra-library-import",
+  "source": "Recount after the test night",
+  "stock": [
+    {
+      "id": "bl-ss30-rp",
+      "name": "30mm Red Peony Single Shot",
+      "qty": 20
+    },
+    {
+      "id": "bl-c36-zip",
+      "name": "36 Shot Zipper Fan Cake",
+      "qty": 2,
+      "notes": "arrived"
+    },
+    {
+      "id": "gift-mini-cake",
+      "name": "Mini Cake from a Friend",
+      "qty": 1,
+      "category": "cake",
+      "shots": 9
+    }
+  ]
+}

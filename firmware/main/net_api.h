@@ -74,7 +74,7 @@ typedef void (*api_write_fn)(void *ctx, const char *data, size_t len);
  * bytes. Lines that do not fit are skipped (cannot happen with the limits).
  */
 void api_status_lines(const bridge_state_t *s, uint32_t now_ms, const char *fw_name, const char *fw_version,
-                      char *line, size_t cap, api_write_fn write, void *ctx);
+                      const char *device, char *line, size_t cap, api_write_fn write, void *ctx);
 
 /*
  * GET /api/scripts: per script one "script" line and its "event" lines, then
@@ -122,6 +122,7 @@ typedef struct {
     bool pending_verify;
     const char *rolled_back_from; /* NULL / "" = none */
     const char *key_fingerprint;  /* OTA public key fingerprint */
+    const char *device;           /* the board's fixed id (bridge_device_id()); NULL / "" -> null */
     uint32_t uptime_ms;
     uint32_t image_max;          /* largest image that keeps the stored data (library, CSV); 0 = not reported */
     uint32_t csv_from;           /* where the CSV store starts in the slot */

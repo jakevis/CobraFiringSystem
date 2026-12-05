@@ -1,0 +1,52 @@
+{
+  "v": 1,
+  "kind": "cobra-library-import",
+  "source": "Wiring plan front and back rails",
+  "inventory": [
+    {
+      "id": "c0-1",
+      "channel": 0,
+      "cue": 1,
+      "name": "30mm Red Peony Single Shot",
+      "stock_id": "bl-ss30-rp",
+      "wired": true
+    },
+    {
+      "id": "c0-7",
+      "channel": 0,
+      "cue": 7,
+      "name": "Blue Comet with Tail",
+      "stock_id": "bl-cm-blue"
+    },
+    {
+      "id": "c0-8",
+      "channel": 0,
+      "cue": 8,
+      "name": "Blue Comet with Tail",
+      "stock_id": "bl-cm-blue"
+    },
+    {
+      "id": "c1-2",
+      "channel": 1,
+      "cue": 2,
+      "name": "Silver Fountain 20 Second",
+      "stock_id": "bl-ft-sil20",
+      "duration_s": 20
+    },
+    {
+      "id": "back-cake-1",
+      "channel": 2,
+      "cue": 1,
+      "name": "25 Shot Gold Willow Cake",
+      "stock_id": "bl-c25-gw",
+      "duration_s": 20
+    },
+    {
+      "id": "c2-2",
+      "channel": 2,
+      "cue": 2,
+      "name": "75mm Salute Shell",
+      "stock_id": "bl-sh75-sal"
+    }
+  ]
+}

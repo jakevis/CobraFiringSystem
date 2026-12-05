@@ -1,5 +1,5 @@
 /**
- * The library: scenes, shows, the cue inventory and the wiring list, kept
+ * The library: scenes, shows, stock, the cue inventory and the wiring list, kept
  * on the bridge (and on this device), not on the remote. A show reaches
  * the remote only when it is sent (Show screen). Phone: a list per tab, tap
  * to edit. iPad: scenes and shows show the list beside the editor.
@@ -23,9 +23,10 @@ import { COLORS, RADIUS, SPACE, TYPE } from "../theme";
 import CuesPanel from "./CuesPanel";
 import { SceneEditorPanel } from "./SceneEditor";
 import { ShowEditorPanel } from "./ShowEditor";
+import StockPanel from "./StockPanel";
 import WireUpPanel from "./WireUpPanel";
 
-export const LIBRARY_TABS = ["Scenes", "Shows", "Cues", "Wire up"] as const;
+export const LIBRARY_TABS = ["Scenes", "Shows", "Stock", "Cues", "Wire up"] as const;
 export type LibraryTab = (typeof LIBRARY_TABS)[number];
 
 type Props = NativeStackScreenProps<LibraryStackParamList, "LibraryHome">;
@@ -155,8 +156,11 @@ export default function LibraryScreen({ navigation, route }: Props) {
 
   const head = (
     <View style={styles.head}>
-      <Segmented options={LIBRARY_TABS} value={tab} onChange={(t) => navigation.setParams({ tab: t })} accessibilityLabel="Library section" />
-      <SaveState />
+      <Segmented options={LIBRARY_TABS} value={tab} onChange={(t) => navigation.setParams({ tab: t })} accessibilityLabel="Library section" compact={!tablet} />
+      <View style={styles.headRow}>
+        <SaveState style={styles.saveState} />
+        <Button label="Paste import" icon="clipboard-outline" size="sm" variant="plain" onPress={() => navigation.navigate("Import")} />
+      </View>
       <ConflictBanner />
     </View>
   );
@@ -190,6 +194,7 @@ export default function LibraryScreen({ navigation, route }: Props) {
       {head}
       {tab === "Scenes" ? <SceneList selected={null} onOpen={openScene} /> : null}
       {tab === "Shows" ? <ShowList selected={null} onOpen={openShow} /> : null}
+      {tab === "Stock" ? <StockPanel /> : null}
       {tab === "Cues" ? <CuesPanel /> : null}
       {tab === "Wire up" ? <WireUpPanel onOpenScene={(id) => navigation.navigate("SceneEdit", { id })} /> : null}
       {note}
@@ -199,6 +204,8 @@ export default function LibraryScreen({ navigation, route }: Props) {
 
 const styles = StyleSheet.create({
   head: { gap: SPACE.sm },
+  headRow: { flexDirection: "row", alignItems: "center", gap: SPACE.sm, flexWrap: "wrap", justifyContent: "space-between" },
+  saveState: { flexShrink: 1 },
   note: { ...TYPE.caption, color: COLORS.text3, fontWeight: "400", paddingHorizontal: SPACE.xs },
   newButton: { alignSelf: "flex-start" },
   item: {

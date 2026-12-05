@@ -30,9 +30,89 @@ import {
   removeModule,
   setInventoryItem,
   setModule,
+  stockUsage,
 } from "../library/model";
 import { invKey, modKey } from "../library/sync";
 import { COLORS, RADIUS, SPACE, TYPE } from "../theme";
+import { leftText, stockDetails } from "./StockPanel";
+
+/** Pick the firework for a cue from stock: search, each with how many are left. */
+function StockPick({ stockId, ownId, onPick, onClear }: { stockId: string | null; ownId: string | null; onPick: (id: string) => void; onClear: () => void }) {
+  const { lib } = useLibrary();
+  const uses = stockUsage(lib);
+  const [q, setQ] = useState("");
+  const [open, setOpen] = useState(stockId === null);
+  if (!uses.length) return <Text style={styles.hint}>Fireworks listed under Stock can be picked here, with how many are left.</Text>;
+  const chosen = uses.find((u) => u.item.id === stockId) ?? null;
+  // Left once this cue is saved: the cue counts against what it carries.
+  const leftAfter = (id: string, left: number) => left - (id === ownId ? 0 : 1);
+  const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const hits = uses.filter((u) => {
+    const hay = [u.item.name, u.item.category, u.item.sku, u.item.supplier].filter((x) => typeof x === "string").join(" ").toLowerCase();
+    return words.every((w) => hay.includes(w));
+  });
+  return (
+    <View style={{ gap: SPACE.xs }}>
+      {chosen || !open ? <Text style={styles.label}>From stock</Text> : null}
+      {chosen ? (
+        <View style={styles.chosen}>
+          <Ionicons name="cube-outline" size={18} color={COLORS.text2} />
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text style={styles.cueName} numberOfLines={1}>
+              {chosen.item.name}
+            </Text>
+            <Text style={[styles.meta, leftAfter(chosen.item.id, chosen.left) < 0 && { color: COLORS.armedText }]}>
+              {leftText({ left: leftAfter(chosen.item.id, chosen.left) })} after this cue · {chosen.qty} owned
+            </Text>
+          </View>
+          <Button label="Not from stock" size="sm" variant="plain" onPress={onClear} />
+        </View>
+      ) : stockId ? (
+        <Text style={styles.warn}>Linked to a stock item that is no longer in stock.</Text>
+      ) : null}
+      {!open ? (
+        <Button label={chosen ? "Pick another" : "Pick from stock"} icon="search" size="sm" variant="plain" onPress={() => setOpen(true)} style={{ alignSelf: "flex-start" }} />
+      ) : (
+        <>
+          <Field label="From stock: search" value={q} format={(v) => v} parse={raw} onCommit={setQ} placeholder="name, category, code" />
+          <View style={styles.pickList}>
+            {hits.slice(0, 30).map((u) => {
+              const after = leftAfter(u.item.id, u.left);
+              const active = u.item.id === stockId;
+              return (
+                <Tap
+                  key={u.item.id}
+                  onPress={() => {
+                    onPick(u.item.id);
+                    setOpen(false);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  accessibilityLabel={`${u.item.name}, ${leftText(u)}`}
+                  style={[styles.pickRow, active && styles.chChipActive]}
+                >
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={styles.cueName} numberOfLines={1}>
+                      {u.item.name}
+                    </Text>
+                    {stockDetails(u.item) || u.item.category ? (
+                      <Text style={styles.meta} numberOfLines={1}>
+                        {[u.item.category, stockDetails(u.item)].filter(Boolean).join(" · ")}
+                      </Text>
+                    ) : null}
+                  </View>
+                  <Text style={[styles.pickLeft, after < 0 ? { color: COLORS.armedText } : u.left <= 0 ? { color: COLORS.text3 } : null]}>{leftText(u)}</Text>
+                </Tap>
+              );
+            })}
+            {hits.length === 0 ? <Text style={styles.hint}>Nothing in stock matches.</Text> : null}
+            {hits.length > 30 ? <Text style={styles.hint}>{hits.length - 30} more: search to narrow down.</Text> : null}
+          </View>
+        </>
+      )}
+    </View>
+  );
+}
 
 function ItemSheet({ channel, cue, onClose }: { channel: number; cue: number; onClose: () => void }) {
   const { lib, mutate } = useLibrary();
@@ -42,9 +122,20 @@ function ItemSheet({ channel, cue, onClose }: { channel: number; cue: number; on
   const durOk = durText.trim() === "" || /^\d+(\.\d+)?$/.test(durText.trim());
   const duration = durText.trim() && durOk ? Number(durText.trim()) : undefined;
   const [notes, setNotes] = useState(existing?.notes ?? "");
+  const [stockId, setStockId] = useState<string | null>(typeof existing?.stock_id === "string" ? existing.stock_id : null);
+  const pick = (id: string) => {
+    const s = (lib.stock ?? []).find((x) => x.id === id);
+    if (!s) return;
+    setStockId(id);
+    setName(s.name);
+    // The duration belongs to the firework: the stock's, or none (the old one was for another firework).
+    setDurText(typeof s.duration_s === "number" ? String(s.duration_s) : "");
+  };
   const ok = name.trim() !== "" && !textProblem(name) && !textProblem(notes) && durOk;
   const save = () => {
     const item: InventoryItem = { ...(existing ?? { id: newId("cue") }), channel, cue, name: name.trim() } as InventoryItem;
+    if (stockId) item.stock_id = stockId;
+    else delete item.stock_id;
     if (duration !== undefined) item.duration_s = duration;
     else delete item.duration_s;
     if (notes.trim()) item.notes = notes.trim();
@@ -76,7 +167,8 @@ function ItemSheet({ channel, cue, onClose }: { channel: number; cue: number; on
         </View>
       }
     >
-      <Field label="Firework" value={name} format={(v) => v} parse={raw} onCommit={setName} error={name.trim() ? textProblem(name) : null} placeholder="e.g. Red peony 3 in" autoFocus />
+      <StockPick stockId={stockId} ownId={typeof existing?.stock_id === "string" ? existing.stock_id : null} onPick={pick} onClear={() => setStockId(null)} />
+      <Field label="Firework" value={name} format={(v) => v} parse={raw} onCommit={setName} error={name.trim() ? textProblem(name) : null} placeholder="e.g. Red peony 3 in" autoFocus={!existing && !(lib.stock ?? []).length} />
       <Field
         label="Duration in seconds (optional)"
         value={durText}
@@ -274,6 +366,7 @@ export default function CuesPanel() {
                     </Text>
                   ) : null}
                 </View>
+                {item?.stock_id ? <Ionicons name="cube-outline" size={16} color={COLORS.text3} accessibilityLabel="From stock" /> : null}
                 {item?.wired ? <Ionicons name="checkmark-circle" size={18} color={COLORS.continuityText} accessibilityLabel="Wired" /> : null}
                 <Ionicons name={item ? "create-outline" : "add"} size={18} color={COLORS.text3} />
               </Tap>
@@ -317,4 +410,19 @@ const styles = StyleSheet.create({
   cueName: { ...TYPE.body, color: COLORS.text },
   empty: { color: COLORS.text3 },
   meta: { ...TYPE.caption, color: COLORS.text3, fontWeight: "400" },
+  hint: { ...TYPE.caption, color: COLORS.text3, fontWeight: "400" },
+  chosen: { flexDirection: "row", alignItems: "center", gap: SPACE.sm, padding: SPACE.sm, borderRadius: RADIUS.sm, backgroundColor: COLORS.surface2 },
+  pickList: { gap: SPACE.xxs },
+  pickRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: SPACE.sm,
+    minHeight: 48,
+    paddingHorizontal: SPACE.md,
+    borderRadius: RADIUS.sm,
+    backgroundColor: COLORS.surface2,
+    borderWidth: 1,
+    borderColor: "transparent",
+  },
+  pickLeft: { ...TYPE.callout, color: COLORS.text2, ...TYPE.num },
 });

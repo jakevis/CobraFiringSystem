@@ -83,10 +83,11 @@ bottom; on a phone, on the Fire and script screens).
   Status is polled every 250 ms while a script runs. Past / next comes from
   the bridge's `next_event`; only the clock is advanced locally between polls
   (at most 1 s past the last report).
-- **Library**: scenes, shows, the cue inventory and a wiring list. These
-  live on the bridge (`/api/library`, one JSON document) and on this device,
-  **not on the remote**: the Scripts tab shows what the remote holds now.
-  Four parts, picked at the top:
+- **Library**: scenes, shows, stock, the cue inventory and a wiring list.
+  These live on the bridge (`/api/library`, one JSON document) and on this
+  device, **not on the remote**: the Scripts tab shows what the remote holds
+  now. Five parts, picked at the top (Scenes, Shows, Stock, Cues, Wire up),
+  and **Paste import** beside the saved-state line on every part:
   - *Scenes*: a scene is one script for the remote: name, trigger button
     (1-18, STEP, AUTO-FIRE), optional trigger and return channel, and timed
     events (time, channel, cue, optional note). New, duplicate (gets the next
@@ -113,6 +114,13 @@ bottom; on a phone, on the Fire and script screens).
     when the bridge sends the events, each event; it lists what differs, so
     an older script with the same name is not taken as loaded. "Cancel the
     load" clears the arm (`POST /api/drive/stop`).
+  - *Stock*: the fireworks owned before they are on a cue (`stock`
+    section), grouped by category, each with how many are owned, on cues
+    (inventory entries whose `stock_id` is its id) and left; more cues than
+    owned is flagged "N short". Add, edit (name, category with suggestions,
+    how many, seconds, shots, calibre, supplier, product code, notes) and
+    delete (tap twice); deleting an item that cues use keeps the firework
+    name on those cues and removes only their `stock_id`.
   - *Cues*: planned modules, one `modules` entry per physical module: an
     18M covers its channel; `{"channel":N,"type":"36M"}` covers N (bank A)
     and N+1 (bank B), and every channel list names them "36M <name> bank
@@ -120,7 +128,23 @@ bottom; on a phone, on the Fire and script screens).
     modules the bridge sees now" turns the two live records of a 36M (same
     parent id) into one entry. An older document with a 36M as two entries
     on N and N+1 is read as one. Then per channel the 18 cues with the
-    firework on each (name, optional duration in seconds, notes).
+    firework on each (name, optional duration in seconds, notes). The
+    firework can be picked from stock (search; each shows how many are
+    left): that sets `stock_id` and copies the name and the duration; a
+    free name still works, and "Not from stock" removes the link.
+  - **Paste import** (`/Library/import`): paste an AI assistant's answer
+    (prose and a ```` ```json ```` fence are fine; on the web a "Paste from
+    clipboard" button too). The app takes the first JSON object with
+    `"v":1` (docs/scene-library.md, "Import"), then offers **Add items**
+    (match by id, modules by channel; pasted fields replace, others kept; a
+    pasted cue entry takes its channel and cue, a pasted module replaces the
+    ones it overlaps) or **Replace with** (each pasted section replaces that
+    section). The preview lists per section what is added, updated and
+    removed or replaced (tap a count for the names), new warnings, and the
+    validation errors, which block Apply. Apply is one library edit, saved
+    through the sync engine like any edit. Code: `src/library/importDoc.ts`,
+    `src/library/validate.ts` (the same checks as `tools/scenes.py
+    validate`), `src/screens/ImportScreen.tsx`.
   - *Wire up*: per channel, the cues in order with the firework for each, a
     tick box per cue (stored as `"wired": true`), and with the module live
     its continuity per cue, calling out "No continuity" on a planned cue and
@@ -165,14 +189,28 @@ first; `GET /api/library/info` for the rev). The AI assistant on the Mac
 writes to the same document, so the app expects it to change underneath it.
 Fields the app does not know are kept when it saves.
 
-- Every edit goes to the device's copy at once (AsyncStorage, per bridge
-  address, with the rev it was based on and which items changed) and is
+- Every edit goes to the device's copy at once (AsyncStorage, with the rev
+  it was based on and which items changed) and is
   sent to the bridge about 0.7 s later. With the bridge off or out of reach
   editing carries on, and a quiet line under the tabs says "On this device
   only: not saved to the bridge yet"; it is sent when the bridge answers
   again. Tap the line to sync now.
 - With nothing to send, the app checks the bridge's rev every 5 s and loads
   a newer document.
+- The copy is kept per bridge: under the bridge's fixed device id (the
+  `device` field in `GET /api/library/info`, also in `hello` and
+  `/api/version`) once seen, since the bridge moves between networks and
+  its address changes; the address -> device map is remembered, so an
+  offline start at a known address finds the copy. A copy kept under the
+  address (before the id was seen, or older firmware without `device`,
+  which stays address-keyed) moves to the device key the first time the id
+  is seen; unsaved edits move with it (merged onto a copy already there
+  from another address).
+- If the bridge's rev is lower than the rev the copy was based on, its
+  store was wiped or replaced. Nothing is overwritten: a banner gives the
+  counts on each side and offers "Put this device's copy on the bridge" or
+  "Use the bridge's". (With nothing on this side, the app simply follows
+  the bridge.)
 - On 409 the app fetches the bridge's document and puts back only the items
   changed here. If none of those was changed on the bridge too, it saves
   again at once. If one was, a banner names it (with the bridge's name for
@@ -203,7 +241,7 @@ moment, and is never resent on any path.
 ```
 cd app
 npm install
-npm test             # unit checks (parser, status model, can-fire rule, commands; library, CSV, sync)
+npm test             # unit checks (parser, status model, can-fire rule, commands; library, CSV, sync; stock, import)
 npm run typecheck
 npm run lint
 ```
@@ -217,7 +255,9 @@ npm run mock-bridge -- --old-firmware     # no /api/scripts, `fired` or `show` l
 npm run mock-bridge -- --port 8788        # another port
 ```
 
-It serves `/api/status`, `/api/scripts`, `/api/frames`, `/api/version`,
+It reports the device id `0123456789ab` (`MOCK_DEVICE=...` to change it) in
+`hello`, `/api/version` and `/api/library/info`, and serves `/api/status`,
+`/api/scripts`, `/api/frames`, `/api/version`,
 `/api/control/send`, `/api/restart`, the library (`/api/library`, in memory,
 with rev, `ETag`, `If-Match` and 409) and enough of drive mode for the send
 flow (`/api/drive/csv`, `/api/drive/start` with `"restart": false` only,
@@ -234,7 +274,9 @@ over HTTP:
 `POST /mock/load` (or `l`) acts as the remote powering up with the bridge
 as its drive: the uploaded CSV becomes the script list. `POST
 /mock/library-touch` changes the library as another writer would (renames
-the first scene), for trying a conflict; or PUT a document with curl:
+the first scene), for trying a conflict; `POST /mock/library-wipe` (or
+`w`) empties the store and sets its rev back to 0, as an erased bridge;
+or PUT a document with curl:
 `curl -X PUT localhost:8787/api/library -H 'If-Match: "3"' --data-binary @lib.json`.
 A fire or Play
 in TEST is accepted and logged but marks nothing fired; ARMED marks cues
@@ -257,8 +299,8 @@ npm run serve:web      # serves dist/ on port 8090 on all interfaces (--port N f
 ```
 
 Each tab has its own URL: `/Status`, `/Modules`, `/Modules/2`, `/Fire`,
-`/Scripts`, `/Scripts/0`, `/Library` (`?tab=Shows`, `Cues`, `Wire up`),
-`/Library/scene/<id>`, `/Library/show/<id>`, `/Settings`, and the browser tab title follows the
+`/Scripts`, `/Scripts/0`, `/Library` (`?tab=Shows`, `Stock`, `Cues`, `Wire up`),
+`/Library/scene/<id>`, `/Library/show/<id>`, `/Library/import`, `/Settings`, and the browser tab title follows the
 screen. `?bridge=<address>` on any URL sets the bridge address, e.g.
 `http://localhost:8090/Fire?bridge=localhost:8787` for the mock.
 
@@ -485,8 +527,9 @@ App.tsx, index.ts         entry
 src/api/                  bridge protocol: types, NDJSON parser, status model,
                           command builders, BridgeTransport + HTTP implementation,
                           library.ts (library store and drive mode over HTTP)
-src/library/              scenes, shows, inventory: model, CSV, checks, channels,
-                          rebase (sync.ts) and the sync engine (engine.ts)
+src/library/              scenes, shows, inventory, stock: model, CSV, checks, channels,
+                          rebase and migration (sync.ts), the sync engine (engine.ts),
+                          full validation (validate.ts), paste import (importDoc.ts)
 src/lib/                  can-fire rule (safety.ts), connection reducer, formatting
 src/theme.ts              colours, spacing, radii, type scale, mode colours (TEST / LIVE)
 src/hooks/                useBridge (context: settings, polling, fallback IP, send), useScripts,
@@ -498,17 +541,20 @@ src/components/           ui.tsx (Tap, Chip, Button, Section, Row, Tile, EmptySt
 src/components/icons/     custom SVG icons (24 pt grid, rounded strokes, currentColor)
 src/lib/haptics.ts        haptics (no-op on web)
 src/screens/              Status, Modules, Module detail, Fire, Scripts, Script detail, Settings,
-                          Library (Scenes / Shows / Cues / Wire up), Scene editor, Show editor,
+                          Library (Scenes / Shows / Stock / Cues / Wire up), Scene editor, Show editor,
+                          Paste import,
                           IconGallery (/Icons, not in the tabs)
 src/navigation/           custom tab bar / sidebar (TabBar.tsx), Modules, Scripts and Library stacks,
                           web URLs (linking.ts)
 docs/screenshots/         iPhone and iPad screenshots, icon gallery
 src/storage/settings.ts   address and poll interval (AsyncStorage)
-src/storage/library.ts    the device's copy of the library, per address
+src/storage/library.ts    the device's copy of the library, per bridge device id (or address)
 scripts/mock-bridge.ts    the mock bridge
 scripts/serve-web.ts      serves the web build (dist/) on the LAN
 scripts/verify-model.ts   unit checks (npm test)
-scripts/verify-library.ts library checks: CSV vs examples/cobra.csv, checks, rebase, engine
+scripts/verify-library.ts library checks: CSV vs examples/cobra.csv, checks, rebase, engine,
+                          device-id migration, wiped store
+scripts/verify-import.ts  stock, validation, paste import (and the examples/import fixtures)
 ```
 
 ## Notes

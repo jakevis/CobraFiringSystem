@@ -1,0 +1,396 @@
+{
+  "v": 1,
+  "modules": [
+    {
+      "channel": 0,
+      "type": "36M",
+      "name": "Front rail"
+    },
+    {
+      "channel": 2,
+      "type": "18M",
+      "name": "Back rail"
+    }
+  ],
+  "inventory": [
+    {
+      "id": "c0-1",
+      "channel": 0,
+      "cue": 1,
+      "name": "Red peony 30mm",
+      "duration_s": 2.5,
+      "wired": true
+    },
+    {
+      "id": "c0-2",
+      "channel": 0,
+      "cue": 2,
+      "name": "Green peony 30mm",
+      "duration_s": 2.5,
+      "wired": true
+    },
+    {
+      "id": "c0-3",
+      "channel": 0,
+      "cue": 3,
+      "name": "Gold willow 50mm",
+      "duration_s": 4,
+      "wired": true
+    },
+    {
+      "id": "c0-4",
+      "channel": 0,
+      "cue": 4,
+      "name": "Blue comet",
+      "duration_s": 3,
+      "wired": false
+    },
+    {
+      "id": "c0-5",
+      "channel": 0,
+      "cue": 5,
+      "name": "White strobe",
+      "duration_s": 6,
+      "notes": "loud"
+    },
+    {
+      "id": "c0-6",
+      "channel": 0,
+      "cue": 6,
+      "name": "Crackling mine",
+      "duration_s": 1.5
+    },
+    {
+      "id": "c1-1",
+      "channel": 1,
+      "cue": 1,
+      "name": "Silver fountain",
+      "duration_s": 20
+    },
+    {
+      "id": "c2-1",
+      "channel": 2,
+      "cue": 1,
+      "name": "25-shot cake",
+      "duration_s": 18
+    },
+    {
+      "id": "c2-18",
+      "channel": 2,
+      "cue": 18,
+      "name": "Salute",
+      "duration_s": 0.5
+    }
+  ],
+  "scenes": [
+    {
+      "id": "bridgetest",
+      "name": "BridgeTest",
+      "trigger_channel": 0,
+      "trigger_button": 1,
+      "return_channel": 0,
+      "events": [
+        {
+          "t": 100,
+          "channel": 0,
+          "cue": 1,
+          "note": "test A1"
+        },
+        {
+          "t": 200,
+          "channel": 0,
+          "cue": 2,
+          "note": "test A2"
+        },
+        {
+          "t": 350,
+          "channel": 1,
+          "cue": 1,
+          "note": "test B1"
+        },
+        {
+          "t": 500,
+          "channel": 2,
+          "cue": 1,
+          "note": "test 18M 1"
+        },
+        {
+          "t": 500,
+          "channel": 2,
+          "cue": 18,
+          "note": "test 18M 18"
+        }
+      ]
+    },
+    {
+      "id": "finale",
+      "name": "Finale",
+      "trigger_button": "STEP",
+      "return_channel": 0,
+      "events": [
+        {
+          "t": 0,
+          "channel": 0,
+          "cue": 3
+        },
+        {
+          "t": 150,
+          "channel": 0,
+          "cue": 4
+        },
+        {
+          "t": 150,
+          "channel": 0,
+          "cue": 5,
+          "note": "strobe with the comet"
+        },
+        {
+          "t": 400,
+          "channel": 2,
+          "cue": 1
+        },
+        {
+          "t": 2400,
+          "channel": 0,
+          "cue": 6
+        },
+        {
+          "t": 2450,
+          "channel": 2,
+          "cue": 18
+        }
+      ]
+    }
+  ],
+  "shows": [
+    {
+      "id": "bench",
+      "name": "Bench test",
+      "scene_ids": [
+        "bridgetest"
+      ]
+    },
+    {
+      "id": "evening",
+      "name": "Evening show",
+      "scene_ids": [
+        "bridgetest",
+        "finale"
+      ]
+    }
+  ],
+  "stock": [
+    {
+      "id": "bl-c25-gw",
+      "name": "25 Shot Gold Willow Cake",
+      "qty": 6,
+      "category": "cake",
+      "shots": 25,
+      "duration_s": 20,
+      "calibre_mm": 30,
+      "supplier": "Brightline Pyro Supply",
+      "sku": "BL-C25-GW",
+      "price": 38.5
+    },
+    {
+      "id": "bl-c49-rgb",
+      "name": "49 Shot Red Green and Blue Fan Cake",
+      "qty": 4,
+      "category": "cake",
+      "shots": 49,
+      "duration_s": 30,
+      "calibre_mm": 25,
+      "supplier": "Brightline Pyro Supply",
+      "sku": "BL-C49-RGB",
+      "price": 64
+    },
+    {
+      "id": "bl-c100-crk",
+      "name": "100 Shot Crackling Barrage",
+      "qty": 2,
+      "category": "cake",
+      "shots": 100,
+      "duration_s": 40,
+      "calibre_mm": 20,
+      "supplier": "Brightline Pyro Supply",
+      "sku": "BL-C100-CRK",
+      "price": 89
+    },
+    {
+      "id": "bl-c16-palm",
+      "name": "16 Shot Palm Tree Cake",
+      "qty": 3,
+      "category": "cake",
+      "shots": 16,
+      "calibre_mm": 45,
+      "supplier": "Brightline Pyro Supply",
+      "sku": "BL-C16-PALM",
+      "price": 52
+    },
+    {
+      "id": "bl-c36-zip",
+      "name": "36 Shot Zipper Fan Cake",
+      "qty": 0,
+      "category": "cake",
+      "shots": 36,
+      "notes": "back ordered",
+      "supplier": "Brightline Pyro Supply",
+      "sku": "BL-C36-ZIP",
+      "price": 47
+    },
+    {
+      "id": "bl-ss30-rp",
+      "name": "30mm Red Peony Single Shot",
+      "qty": 24,
+      "category": "single shot",
+      "shots": 1,
+      "calibre_mm": 30,
+      "supplier": "Brightline Pyro Supply",
+      "sku": "BL-SS30-RP",
+      "price": 3.2
+    },
+    {
+      "id": "bl-ss30-gp",
+      "name": "30mm Green Peony Single Shot",
+      "qty": 24,
+      "category": "single shot",
+      "shots": 1,
+      "calibre_mm": 30,
+      "supplier": "Brightline Pyro Supply",
+      "sku": "BL-SS30-GP",
+      "price": 3.2
+    },
+    {
+      "id": "bl-ss50-gw",
+      "name": "50mm Gold Willow Single Shot",
+      "qty": 12,
+      "category": "single shot",
+      "shots": 1,
+      "calibre_mm": 50,
+      "supplier": "Brightline Pyro Supply",
+      "sku": "BL-SS50-GW",
+      "price": 6.75
+    },
+    {
+      "id": "bl-cm-blue",
+      "name": "Blue Comet with Tail",
+      "qty": 18,
+      "category": "comet",
+      "shots": 1,
+      "supplier": "Brightline Pyro Supply",
+      "sku": "BL-CM-BLUE",
+      "price": 2.4
+    },
+    {
+      "id": "bl-cm-crk",
+      "name": "Crackling Comet",
+      "qty": 12,
+      "category": "comet",
+      "shots": 1,
+      "supplier": "Brightline Pyro Supply",
+      "sku": "BL-CM-CRK",
+      "price": 2.4
+    },
+    {
+      "id": "bl-mn-wst",
+      "name": "White Strobe Mine",
+      "qty": 10,
+      "category": "mine",
+      "duration_s": 6,
+      "supplier": "Brightline Pyro Supply",
+      "sku": "BL-MN-WST",
+      "price": 4.1
+    },
+    {
+      "id": "bl-mn-crk",
+      "name": "Crackling Mine",
+      "qty": 10,
+      "category": "mine",
+      "supplier": "Brightline Pyro Supply",
+      "sku": "BL-MN-CRK",
+      "price": 3.9
+    },
+    {
+      "id": "bl-ft-sil20",
+      "name": "Silver Fountain 20 Second",
+      "qty": 8,
+      "category": "fountain",
+      "duration_s": 20,
+      "supplier": "Brightline Pyro Supply",
+      "sku": "BL-FT-SIL20",
+      "price": 5.5
+    },
+    {
+      "id": "bl-ft-gold10",
+      "name": "Gold Gerb 10 Second",
+      "qty": 8,
+      "category": "fountain",
+      "duration_s": 10,
+      "supplier": "Brightline Pyro Supply",
+      "sku": "BL-FT-GOLD10",
+      "price": 4.25
+    },
+    {
+      "id": "bl-rc-10",
+      "name": "10 Ball Roman Candle",
+      "qty": 12,
+      "category": "roman candle",
+      "shots": 10,
+      "supplier": "Brightline Pyro Supply",
+      "sku": "BL-RC-10",
+      "price": 3
+    },
+    {
+      "id": "bl-sh75-brc",
+      "name": "75mm Brocade Crown Shell",
+      "qty": 6,
+      "category": "shell",
+      "shots": 1,
+      "calibre_mm": 75,
+      "supplier": "Brightline Pyro Supply",
+      "sku": "BL-SH75-BRC",
+      "price": 11
+    },
+    {
+      "id": "bl-sh75-sal",
+      "name": "75mm Salute Shell",
+      "qty": 6,
+      "category": "shell",
+      "shots": 1,
+      "calibre_mm": 75,
+      "notes": "very loud",
+      "supplier": "Brightline Pyro Supply",
+      "sku": "BL-SH75-SAL",
+      "price": 9.5
+    },
+    {
+      "id": "bl-wh-small",
+      "name": "Small Spinning Wheel",
+      "qty": 4,
+      "category": "wheel",
+      "supplier": "Brightline Pyro Supply",
+      "sku": "BL-WH-SMALL",
+      "price": 7.8
+    },
+    {
+      "id": "bl-nv-smoke-red",
+      "name": "Red Smoke Pot 60 Second",
+      "qty": 6,
+      "category": "novelty",
+      "duration_s": 60,
+      "supplier": "Brightline Pyro Supply",
+      "sku": "BL-NV-SMOKE-RED",
+      "price": 2.9
+    },
+    {
+      "id": "bl-ig-2m",
+      "name": "Electric Igniter 2 m Lead",
+      "qty": 100,
+      "category": "other",
+      "notes": "pack of 50 x 2",
+      "supplier": "Brightline Pyro Supply",
+      "sku": "BL-IG-2M",
+      "price": 0.45
+    }
+  ]
+}

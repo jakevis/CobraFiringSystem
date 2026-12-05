@@ -42,7 +42,9 @@
  * Library store (in memory): GET/PUT /api/library with ETag / If-Match and
  * 409 on a stale rev, GET /api/library/info. Change it under the app with
  *   curl -X PUT localhost:8787/api/library -H 'If-Match: "N"' -d @lib.json
- * or `POST /mock/library-touch` (renames the first scene, as another writer).
+ * or `POST /mock/library-touch` (renames the first scene, as another writer),
+ * or `POST /mock/library-wipe` (store erased: empty, rev 0). The bridge's
+ * fixed device id is 0123456789ab (MOCK_DEVICE=... to change it).
  * Drive mode: POST /api/drive/csv, /api/drive/start, /api/drive/stop and
  * GET /api/drive, enough for the app's send flow (`l` on stdin = /mock/load).
  */
@@ -194,6 +196,8 @@ setInterval(tickShow, 20);
 // ---------------------------------------------------------------- library store and drive mode
 
 const LIBRARY_MAX = 262144;
+/** The bridge's fixed id (made up), as in hello, /api/version and /api/library/info. */
+const DEVICE_ID = process.env.MOCK_DEVICE ?? "0123456789ab";
 let library: Record<string, unknown> = { v: 1, inventory: [], scenes: [], shows: [] };
 let libraryRev = 0;
 let libraryBytes = JSON.stringify(library).length;
@@ -270,6 +274,14 @@ function mockLoad() {
   return true;
 }
 
+/** As if the bridge's store was erased (full flash erase): empty document, rev 0. */
+function wipeLibrary() {
+  library = { v: 1, inventory: [], scenes: [], shows: [] };
+  libraryRev = 0;
+  libraryBytes = JSON.stringify(library).length;
+  console.log("[mock] library store wiped, rev 0");
+}
+
 function touchLibrary() {
   const scenes = library.scenes as Record<string, unknown>[];
   if (scenes.length) scenes[0] = { ...scenes[0], name: `${String(scenes[0].name)} (Mac)` };
@@ -315,6 +327,7 @@ function statusText(): string {
     up_ms: up(),
     read_only: false,
     control: "settings,firing",
+    device: DEVICE_ID,
   });
   out += line({
     t: "net",
@@ -735,6 +748,7 @@ const server = createServer(async (req, res) => {
       200,
       JSON.stringify({
         project: "cobra_bridge",
+        device: DEVICE_ID,
         version: "mock-0.1+20261204.120000",
         build_time: "2026-12-04T12:00:00Z",
         idf: "v5.5",
@@ -774,7 +788,7 @@ const server = createServer(async (req, res) => {
     return send(res, 200, JSON.stringify(library), "application/json", { ETag: `"${libraryRev}"` });
   }
   if (req.method === "GET" && path === "/api/library/info") {
-    return send(res, 200, JSON.stringify({ rev: libraryRev, bytes: libraryBytes, max_bytes: LIBRARY_MAX }), "application/json");
+    return send(res, 200, JSON.stringify({ rev: libraryRev, bytes: libraryBytes, max_bytes: LIBRARY_MAX, device: DEVICE_ID }), "application/json");
   }
   if (req.method === "PUT" && path === "/api/library") {
     const body = await readBody(req, LIBRARY_MAX + 1024);
@@ -867,6 +881,7 @@ const server = createServer(async (req, res) => {
     else if (path === "/mock/load") {
       if (!mockLoad()) return send(res, 409, '{"ok":false,"error":"not_armed"}', "application/json");
     } else if (path === "/mock/library-touch") touchLibrary();
+    else if (path === "/mock/library-wipe") wipeLibrary();
     else return send(res, 404, '{"ok":false}', "application/json");
     return send(res, 200, '{"ok":true}', "application/json");
   }
@@ -875,7 +890,7 @@ const server = createServer(async (req, res) => {
 
 server.listen(PORT, () => {
   console.log(`Mock Cobra bridge on http://localhost:${PORT}${OLD_FIRMWARE ? " (old firmware: no scripts, no fired lines)" : ""}`);
-  console.log("Keys: a = toggle ARMED, k = toggle 18M key, u = unplug/replug remote, d = drop for 10 s, r = reset, l = remote loads the drive CSV, q = quit");
+  console.log("Keys: a = toggle ARMED, k = toggle 18M key, u = unplug/replug remote, d = drop for 10 s, r = reset, l = remote loads the drive CSV, w = wipe the library store, q = quit");
 });
 
 if (process.stdin.isTTY) {
@@ -890,6 +905,7 @@ if (process.stdin.isTTY) {
       console.log("[mock] down for 10 s");
     } else if (k === "r") resetMock();
     else if (k === "l") mockLoad();
+    else if (k === "w") wipeLibrary();
     else if (k === "q") process.exit(0);
   });
 }

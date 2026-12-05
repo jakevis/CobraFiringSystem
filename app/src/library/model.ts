@@ -20,6 +20,27 @@ export interface InventoryItem {
   notes?: string;
   /** Ticked in the Wire up view: the firework is connected to this cue. */
   wired?: boolean;
+  /** The stock item on this cue (its name is copied into `name`). */
+  stock_id?: string;
+  [extra: string]: unknown;
+}
+
+/**
+ * A firework owned, before (or apart from) being put on a cue. `qty`
+ * absent means 1. Used and left are derived from the inventory entries
+ * whose `stock_id` is this id, never stored.
+ */
+export interface StockItem {
+  id: string;
+  name: string;
+  qty?: number;
+  category?: string;
+  duration_s?: number;
+  shots?: number;
+  calibre_mm?: number;
+  supplier?: string;
+  sku?: string;
+  notes?: string;
   [extra: string]: unknown;
 }
 
@@ -66,6 +87,7 @@ export interface Library {
   scenes: Scene[];
   shows: Show[];
   modules?: PlannedModule[];
+  stock?: StockItem[];
   [extra: string]: unknown;
 }
 
@@ -73,6 +95,20 @@ export const CHANNEL_MAX = 199;
 export const CUES_PER_CHANNEL = 18;
 export const MAX_SCRIPTS = 100;
 export const MODULE_TYPES = ["18M", "36M"] as const;
+/** Suggested stock categories (free text is allowed). */
+export const STOCK_CATEGORIES = [
+  "cake",
+  "single shot",
+  "comet",
+  "mine",
+  "fountain",
+  "rocket",
+  "roman candle",
+  "shell",
+  "wheel",
+  "novelty",
+  "other",
+] as const;
 export const TRIGGER_BUTTONS: TriggerButton[] = [
   ...Array.from({ length: 18 }, (_, i) => i + 1),
   "STEP",
@@ -104,6 +140,7 @@ export function parseLibrary(v: unknown): Library {
     })),
   };
   if ("modules" in v) lib.modules = objects<PlannedModule>(v.modules);
+  if ("stock" in v) lib.stock = objects<StockItem>(v.stock);
   return lib;
 }
 
@@ -174,6 +211,69 @@ export function sceneLengthCs(scene: Scene): number {
   let max = 0;
   for (const e of scene.events) if (typeof e.t === "number" && e.t > max) max = e.t;
   return max;
+}
+
+// ---------------------------------------------------------------- stock
+
+/** `qty` as the contract reads it: absent means 1. */
+export function stockQty(item: StockItem): number {
+  return typeof item.qty === "number" ? item.qty : 1;
+}
+
+export interface StockUse {
+  item: StockItem;
+  qty: number;
+  /** Inventory entries (cues) carrying this stock item. */
+  cues: InventoryItem[];
+  used: number;
+  /** qty - used; below 0 means more cues than owned. */
+  left: number;
+}
+
+/** Used and left for every stock item, in stock order. */
+export function stockUsage(lib: Library): StockUse[] {
+  const byId = new Map<string, InventoryItem[]>();
+  for (const i of lib.inventory) {
+    if (typeof i.stock_id !== "string") continue;
+    byId.set(i.stock_id, [...(byId.get(i.stock_id) ?? []), i]);
+  }
+  return (lib.stock ?? []).map((item) => {
+    const cues = byId.get(item.id) ?? [];
+    const qty = stockQty(item);
+    return { item, qty, cues, used: cues.length, left: qty - cues.length };
+  });
+}
+
+export function stockById(lib: Library, id: string | undefined): StockItem | null {
+  if (typeof id !== "string") return null;
+  return (lib.stock ?? []).find((s) => s.id === id) ?? null;
+}
+
+export function setStockItem(lib: Library, item: StockItem): Library {
+  return { ...lib, stock: upsertBy(lib.stock ?? [], item, (s) => s.id === item.id) };
+}
+
+/**
+ * Removes a stock item. The cues that carried it keep their firework name
+ * and lose the link (`stock_id`). Returns the ids of those cues too.
+ */
+export function removeStockItem(lib: Library, id: string): { lib: Library; cuesChanged: string[] } {
+  const cuesChanged: string[] = [];
+  const inventory = lib.inventory.map((i) => {
+    if (i.stock_id !== id) return i;
+    cuesChanged.push(i.id);
+    const next = { ...i };
+    delete next.stock_id;
+    return next;
+  });
+  return { lib: { ...lib, stock: (lib.stock ?? []).filter((s) => s.id !== id), inventory }, cuesChanged };
+}
+
+/** A cue entry carrying a stock item: link, name and (when the stock has one) duration copied. */
+export function assignStock(item: InventoryItem, stock: StockItem): InventoryItem {
+  const next: InventoryItem = { ...item, stock_id: stock.id, name: stock.name };
+  if (typeof stock.duration_s === "number") next.duration_s = stock.duration_s;
+  return next;
 }
 
 // ---------------------------------------------------------------- edits (pure)

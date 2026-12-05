@@ -38,6 +38,7 @@
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "library_logic.h"
+#include "version.h"   /* bridge_device_id() */
 #include "web.h"
 
 static const char *TAG = "library";
@@ -187,9 +188,10 @@ static esp_err_t library_info(httpd_req_t *req)
     lib_copy_t c[LIB_COPIES];
     int n = scan(c, buf);
     free(buf);
-    char body[96];
-    snprintf(body, sizeof(body), "{\"rev\":%" PRIu32 ",\"bytes\":%" PRIu32 ",\"max_bytes\":%u}\n",
-             n < 0 ? 0 : c[n].seq, n < 0 ? (uint32_t)strlen(EMPTY_DOC) : c[n].len, (unsigned)LIB_MAX);
+    char body[128];
+    snprintf(body, sizeof(body), "{\"rev\":%" PRIu32 ",\"bytes\":%" PRIu32 ",\"max_bytes\":%u,\"device\":\"%s\"}\n",
+             n < 0 ? 0 : c[n].seq, n < 0 ? (uint32_t)strlen(EMPTY_DOC) : c[n].len, (unsigned)LIB_MAX,
+             bridge_device_id());
     char etag[16];
     lib_headers(req, n < 0 ? 0 : c[n].seq, etag, sizeof(etag));
     httpd_resp_set_type(req, "application/json");

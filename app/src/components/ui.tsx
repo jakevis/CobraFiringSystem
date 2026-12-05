@@ -372,6 +372,7 @@ export function Segmented<T extends string | number>({
   label,
   disabled,
   accessibilityLabel,
+  compact,
 }: {
   options: readonly T[];
   value: T | null;
@@ -379,6 +380,8 @@ export function Segmented<T extends string | number>({
   label?: (v: T) => string;
   disabled?: boolean;
   accessibilityLabel?: string;
+  /** Tighter segments, so more fit on one line on a phone. */
+  compact?: boolean;
 }) {
   return (
     <View style={ui.segmented} accessibilityRole="radiogroup" accessibilityLabel={accessibilityLabel}>
@@ -391,9 +394,9 @@ export function Segmented<T extends string | number>({
             accessibilityState={{ selected: active, disabled }}
             disabled={disabled}
             onPress={() => onChange(o)}
-            style={[ui.segment, active && ui.segmentActive, disabled && ui.disabled]}
+            style={[ui.segment, compact && ui.segmentCompact, active && ui.segmentActive, disabled && ui.disabled]}
           >
-            <Text style={[ui.segmentText, active && ui.segmentTextActive]} numberOfLines={1}>
+            <Text style={[ui.segmentText, compact && ui.segmentTextCompact, active && ui.segmentTextActive]} numberOfLines={1}>
               {label ? label(o) : String(o)}
             </Text>
           </Tap>
@@ -531,6 +534,8 @@ export const ui = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
+  segmentCompact: { minWidth: 0, flexBasis: 0, paddingHorizontal: SPACE.xxs },
+  segmentTextCompact: { fontSize: 15 },
   segmentActive: { backgroundColor: COLORS.surface3, borderWidth: 1, borderColor: COLORS.accent },
   segmentText: { ...TYPE.headline, color: COLORS.text2, ...TYPE.num },
   segmentTextActive: { color: COLORS.text, fontWeight: "700" },

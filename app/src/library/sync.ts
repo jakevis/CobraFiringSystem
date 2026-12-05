@@ -9,17 +9,18 @@
  * item that the bridge also changed (it differs from `base` there) is a
  * conflict, and the person chooses: theirs (keep mine) or the newer one.
  */
-import type { InventoryItem, Library, PlannedModule, Scene, Show } from "./model";
+import type { InventoryItem, Library, PlannedModule, Scene, Show, StockItem } from "./model";
 
-export type ItemKey = string; // "scene:<id>" | "show:<id>" | "inv:<id>" | "mod:<channel>"
+export type ItemKey = string; // "scene:<id>" | "show:<id>" | "inv:<id>" | "mod:<channel>" | "stock:<id>"
 
 export const sceneKey = (id: string): ItemKey => `scene:${id}`;
 export const showKey = (id: string): ItemKey => `show:${id}`;
 export const invKey = (id: string): ItemKey => `inv:${id}`;
 export const modKey = (channel: number): ItemKey => `mod:${channel}`;
+export const stockKey = (id: string): ItemKey => `stock:${id}`;
 
-type ListName = "scenes" | "shows" | "inventory" | "modules";
-type AnyItem = Scene | Show | InventoryItem | PlannedModule;
+type ListName = "scenes" | "shows" | "inventory" | "modules" | "stock";
+type AnyItem = Scene | Show | InventoryItem | PlannedModule | StockItem;
 
 function parseKey(key: ItemKey): { list: ListName; match: (x: AnyItem) => boolean } | null {
   const i = key.indexOf(":");
@@ -29,6 +30,7 @@ function parseKey(key: ItemKey): { list: ListName; match: (x: AnyItem) => boolea
   if (kind === "show") return { list: "shows", match: (x) => (x as Show).id === id };
   if (kind === "inv") return { list: "inventory", match: (x) => (x as InventoryItem).id === id };
   if (kind === "mod") return { list: "modules", match: (x) => (x as PlannedModule).channel === Number(id) };
+  if (kind === "stock") return { list: "stock", match: (x) => (x as StockItem).id === id };
   return null;
 }
 
@@ -67,7 +69,7 @@ export function putItem(target: Library, key: ItemKey, item: AnyItem | null): Li
     next = [...list];
     next[i] = item;
   } else next = [...list, item];
-  if (k.list === "modules" && next.length === 0 && target.modules === undefined) return target;
+  if ((k.list === "modules" || k.list === "stock") && next.length === 0 && target[k.list] === undefined) return target;
   return { ...target, [k.list]: next };
 }
 
@@ -118,5 +120,59 @@ export function describeKey(key: ItemKey, local: Library, remote: Library | null
     return i ? `Cue ${i.channel}/${i.cue} "${i.name}"` : "An inventory cue";
   }
   if (kind === "mod") return `Module on channel ${key.slice(4)}`;
+  if (kind === "stock") return `Stock "${name ?? "?"}"`;
   return key;
+}
+
+/** Every item key in a library (scenes, shows, cues, modules, stock). */
+export function itemKeys(lib: Library): ItemKey[] {
+  return [
+    ...lib.scenes.map((s) => sceneKey(s.id)),
+    ...lib.shows.map((s) => showKey(s.id)),
+    ...lib.inventory.map((i) => invKey(i.id)),
+    ...(lib.modules ?? []).map((m) => modKey(m.channel)),
+    ...(lib.stock ?? []).map((s) => stockKey(s.id)),
+  ];
+}
+
+/** Keys of the items that differ between two libraries (present in one only, or changed). */
+export function differingKeys(a: Library, b: Library): ItemKey[] {
+  return [...new Set([...itemKeys(a), ...itemKeys(b)])].filter((k) => !sameItem(findItem(a, k), findItem(b, k)));
+}
+
+/** The parts of a stored copy that the migration looks at (storage/library.ts StoredLibrary). */
+export interface StoredCopy {
+  local: Library;
+  base: Library;
+  baseRev: number | null;
+  touched: ItemKey[];
+  syncedAt: number | null;
+}
+
+const isBlank = (s: StoredCopy) => s.baseRev === null && s.touched.length === 0 && itemKeys(s.local).length === 0;
+
+/**
+ * Moving the copy kept under a bridge address (`fromAddress`) to the
+ * bridge's device key, where a copy may already be (`atDevice`: the same
+ * bridge seen at another address). Nothing unsaved is lost: the edited
+ * items of the address copy are put back onto the device copy and stay
+ * pending; the sync engine then saves (or rebases) them as usual.
+ */
+export function mergeStored<T extends StoredCopy>(fromAddress: T, atDevice: T | null): T {
+  if (!atDevice || isBlank(atDevice)) return fromAddress;
+  if (isBlank(fromAddress)) return atDevice;
+  if (fromAddress.touched.length === 0) {
+    // No edits here: keep the device copy unless this one saw a newer rev.
+    if (atDevice.touched.length === 0 && (fromAddress.baseRev ?? -1) > (atDevice.baseRev ?? -1)) return fromAddress;
+    return atDevice;
+  }
+  let local = atDevice.local;
+  for (const k of fromAddress.touched) local = putItem(local, k, findItem(fromAddress.local, k));
+  return {
+    ...atDevice,
+    local,
+    touched: [...new Set([...atDevice.touched, ...fromAddress.touched])],
+    base: atDevice.baseRev === null ? fromAddress.base : atDevice.base,
+    baseRev: atDevice.baseRev ?? fromAddress.baseRev,
+  };
 }

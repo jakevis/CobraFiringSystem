@@ -17,7 +17,7 @@ import type { ModuleMsg } from "../src/api/types";
 import { channelInfos, plannedFromLive } from "../src/library/channels";
 import { emptyLibrary, Library, moduleAt, moduleOverlaps, parseLibrary, plannedModules, removedChannels, removeModule, removeScene, Scene, setScene, sortedEvents } from "../src/library/model";
 import { compareWithRemote } from "../src/library/remoteCheck";
-import { invKey, rebase, resolve, sceneKey, stableStringify } from "../src/library/sync";
+import { invKey, mergeStored, rebase, resolve, sceneKey, stableStringify } from "../src/library/sync";
 import { emptyStored, StoredLibrary } from "../src/storage/library";
 
 let pass = 0;
@@ -194,6 +194,7 @@ class FakeBridge {
   rev = 0;
   up = true;
   puts = 0;
+  device: string | null = null;
   private gate() {
     if (!this.up) throw new TransportError("Cannot reach fake", "unreachable");
   }
@@ -203,7 +204,7 @@ class FakeBridge {
   }
   async info() {
     this.gate();
-    return { rev: this.rev, bytes: null, maxBytes: null };
+    return { rev: this.rev, bytes: null, maxBytes: null, device: this.device };
   }
   async put(lib: Library, rev: number): Promise<PutResult> {
     this.gate();
@@ -347,7 +348,95 @@ async function engineChecks() {
   check("event differs", compareWithRemote([a], [withTimeline]).diffs, ['Scene 1 "Opener", event 2: 00:02.00 ch 0 cue 3 on the remote, 00:02.00 ch 0 cue 2 in the show.']);
 }
 
-engineChecks().then(() => {
+// ---------------------------------------------------------------- device id: migration and a wiped store
+
+async function deviceChecks() {
+  const sc = (id: string, name: string): Scene => ({ id, name, trigger_button: 1, events: [] });
+  const withScenes = (...xs: Scene[]): Library => ({ ...emptyLibrary(), scenes: xs });
+  {
+    // pure migration
+    const addr: StoredLibrary = { local: withScenes(sc("a", "A edited"), sc("n", "New")), base: withScenes(sc("a", "A")), baseRev: 3, touched: [sceneKey("a"), sceneKey("n")], syncedAt: 1 };
+    check("migrate: nothing at the device key: the address copy moves as it is", mergeStored(addr, null), addr);
+    check("migrate: blank device copy", mergeStored(addr, emptyStored()), addr);
+    const dev: StoredLibrary = { local: withScenes(sc("a", "A"), sc("b", "B mine")), base: withScenes(sc("a", "A"), sc("b", "B")), baseRev: 5, touched: [sceneKey("b")], syncedAt: 2 };
+    const m = mergeStored(addr, dev);
+    check("migrate: both edited: address edits put onto the device copy, all pending", [m.local.scenes.map((x) => x.name), m.touched, m.baseRev], [["A edited", "B mine", "New"], ["scene:b", "scene:a", "scene:n"], 5]);
+    const clean = { ...addr, local: addr.base, touched: [] };
+    check("migrate: no edits here, device copy kept", mergeStored(clean, dev), dev);
+    check("migrate: no edits anywhere, newer rev wins", mergeStored({ ...clean, baseRev: 9 }, { ...dev, local: dev.base, touched: [] }).baseRev, 9);
+  }
+  {
+    // engine: device id seen on the first sync of an address-keyed copy, with unsaved edits
+    const fake = new FakeBridge();
+    fake.device = "0123456789ab";
+    fake.write((l) => setScene(l, sc("a", "A")));
+    let stored: StoredLibrary = emptyStored();
+    const e = new LibraryEngine(fake, (s) => (stored = s), () => 0);
+    const atDevice: StoredLibrary = { local: withScenes(sc("a", "A")), base: withScenes(sc("a", "A")), baseRev: 1, touched: [], syncedAt: 0 };
+    const seen: [string, string | null][] = [];
+    e.onDevice = async (device, previous) => {
+      seen.push([device, previous.device]);
+      e.adoptDevice(device, atDevice);
+    };
+    e.load(emptyStored(), fake);
+    e.mutate([sceneKey("x")], (l) => setScene(l, sc("x", "Offline edit")));
+    await e.sync();
+    check("engine: device seen once, from an address copy", seen, [["0123456789ab", null]]);
+    check("engine: edit survives the move and is saved", [e.state.device, e.state.touched, fake.doc.scenes.map((x) => x.name), stored.local.scenes.length], ["0123456789ab", [], ["A", "Offline edit"], 2]);
+    await e.sync();
+    check("engine: same device: no second move", seen.length, 1);
+    // older firmware: no device, the copy stays address-keyed
+    const old = new FakeBridge();
+    const e2 = new LibraryEngine(old, () => undefined, () => 0);
+    let called = false;
+    e2.onDevice = async () => {
+      called = true;
+    };
+    e2.load(emptyStored(), old);
+    await e2.sync();
+    check("engine: no device id: nothing moves", [called, e2.state.device], [false, null]);
+  }
+  {
+    // engine: the bridge's store was wiped (rev went back)
+    const fake = new FakeBridge();
+    const e = new LibraryEngine(fake, () => undefined, () => 0);
+    e.load(emptyStored(), fake);
+    e.mutate([sceneKey("a")], (l) => setScene(l, sc("a", "A")));
+    await e.sync();
+    e.mutate([sceneKey("b")], (l) => setScene(l, sc("b", "B")));
+    await e.sync();
+    check("wipe: set up at rev 2", [fake.rev, e.state.baseRev], [2, 2]);
+    fake.doc = emptyLibrary();
+    fake.rev = 0;
+    await e.sync();
+    check("wipe: found, nothing overwritten", [e.state.wiped?.remoteRev, e.state.wiped?.localRev, e.state.local.scenes.length, fake.doc.scenes.length, fake.puts], [0, 2, 2, 0, 2]);
+    e.tick();
+    await e.sync();
+    check("wipe: stays stopped until the person chooses", fake.puts, 2);
+    e.resolveWiped("mine");
+    await new Promise((r) => setTimeout(r, 0));
+    await e.sync();
+    check("wipe: mine puts this copy on the bridge", [e.state.wiped, fake.doc.scenes.map((x) => x.id), e.state.touched, fake.rev], [null, ["a", "b"], [], 1]);
+
+    // wiped while this device has unsaved edits, then "use the bridge's"
+    fake.doc = withScenes(sc("z", "Other"));
+    fake.rev = 0;
+    e.mutate([sceneKey("a")], (l) => setScene(l, sc("a", "A changed")));
+    await e.sync();
+    check("wipe: found on save (409 with a lower rev)", e.state.wiped?.remoteRev, 0);
+    e.resolveWiped("theirs");
+    await new Promise((r) => setTimeout(r, 0));
+    check("wipe: theirs takes the bridge's copy", [e.state.wiped, e.state.local.scenes.map((x) => x.id), e.state.touched, fake.doc.scenes.map((x) => x.id)], [null, ["z"], [], ["z"]]);
+
+    // nothing here to lose: follows the bridge without asking
+    const e3 = new LibraryEngine(fake, () => undefined, () => 0);
+    e3.load({ ...emptyStored(), baseRev: 7 }, fake);
+    await e3.sync();
+    check("wipe: empty copy just follows the bridge", [e3.state.wiped, e3.state.baseRev, e3.state.local.scenes.length], [null, 0, 1]);
+  }
+}
+
+engineChecks().then(deviceChecks).then(() => {
   console.log(`library: ${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 });

@@ -17,6 +17,8 @@ export interface HelloMsg {
   up_ms: number | null;
   read_only: boolean | null;
   control: string | null;
+  /** The bridge's fixed id (12 lowercase hex), null on older firmware. */
+  device: string | null;
 }
 
 export interface NetMsg {
@@ -194,6 +196,8 @@ export type BridgeMessage =
 /** GET /api/version: one JSON object. */
 export interface VersionInfo {
   project: string | null;
+  /** The bridge's fixed id, null on older firmware. */
+  device: string | null;
   version: string | null;
   build_time: string | null;
   idf: string | null;

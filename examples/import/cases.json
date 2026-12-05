@@ -1,0 +1,15 @@
+[
+  {"import": "stock-order.json", "base": "../library.json", "mode": "add", "expected": "stock-order.add.expected.json"},
+  {"import": "stock-order.json", "base": "../library.json", "mode": "replace", "expected": "stock-order.replace.expected.json"},
+  {"import": "wiring.json", "base": "../library.json", "mode": "add", "expected": "wiring.add.expected.json"},
+  {"import": "wiring.json", "base": "../library.json", "mode": "replace", "expected": "wiring.replace.expected.json"},
+  {"import": "modules.json", "base": "../library.json", "mode": "add", "expected": "modules.add.expected.json"},
+  {"import": "modules.json", "base": "../library.json", "mode": "replace", "expected": "modules.replace.expected.json"},
+  {"import": "mixed.txt", "base": "../library.json", "mode": "add", "expected": "mixed.add.expected.json"},
+  {"import": "mixed.txt", "base": "../library.json", "mode": "replace", "expected": "error"},
+  {"import": "stock-recount.json", "base": "stock-order.add.expected.json", "mode": "add", "expected": "stock-recount.add.expected.json"},
+  {"import": "stock-recount.json", "base": "stock-order.add.expected.json", "mode": "replace", "expected": "stock-recount.replace.expected.json"},
+  {"import": "wiring.json", "base": "stock-order.add.expected.json", "mode": "add", "expected": "wiring-on-stock.add.expected.json"},
+  {"import": "bad.json", "base": "../library.json", "mode": "add", "expected": "error"},
+  {"import": "bad.json", "base": "../library.json", "mode": "replace", "expected": "error"}
+]

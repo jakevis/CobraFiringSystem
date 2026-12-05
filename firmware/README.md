@@ -398,7 +398,7 @@ authentication:
 | `GET /api/drive/image?lba=N&count=M` | raw sectors of the virtual disk, for checking it over WiFi |
 | `GET /api/library` | the scene library document, `ETag: "<rev>"`, see "Scene library" |
 | `PUT /api/library` | replace it (`If-Match: "<rev>"` required) |
-| `GET /api/library/info` | `{"rev":N,"bytes":N,"max_bytes":N}` |
+| `GET /api/library/info` | `{"rev":N,"bytes":N,"max_bytes":N,"device":"xxxxxxxxxxxx"}` |
 | `OPTIONS /api/...` | CORS preflight: 204 with `Access-Control-Allow-Methods: GET, POST, PUT, OPTIONS`, `Access-Control-Allow-Headers: Content-Type, If-Match` (not for `/api/ota`) |
 
 **CORS.** Every `/api/*` response except `/api/ota` (errors included, e.g. a
@@ -414,7 +414,8 @@ lists both forms.
 
 The status lines are exactly the Bluetooth LE ones (see "Messages" below),
 made by the same code (`ble_json.c`), so `tools/ble_status.py`'s parsing
-applies. `hello.fw_ver` is the build version. Line order: `hello`, `net`,
+applies. `hello.fw_ver` is the build version, `hello.device` the device id
+(below). Line order: `hello`, `net`,
 `control`, `bridge`, `remote`, `show`, `module`..., `modules_end`, `fired`...,
 `usbdev`... Two extra line types, only here:
 
@@ -471,10 +472,17 @@ it) are not verified; `status_hex` still carries the raw bytes.
 `/api/version`:
 
 ```
-{"project":"cobra_bridge","version":"d8d8ed6-dirty+20261204.153012","build_time":"2026-12-04T15:30:12Z",
+{"project":"cobra_bridge","device":"0123456789ab","version":"d8d8ed6-dirty+20261204.153012","build_time":"2026-12-04T15:30:12Z",
  "idf":"v5.5","partition":"ota_0","state":"valid","pending_verify":false,"verified":true,
  "rolled_back_from":null,"key":"450b110195a28cc8","up_ms":123456}
 ```
+
+**Device id.** `device` (in `/api/version`, `/api/library/info` and the
+`hello` status line, HTTP and Bluetooth) is the board's factory MAC from
+eFuse as 12 lowercase hex characters with no separators, e.g.
+`0123456789ab`. It never changes with restarts, updates or the network the
+bridge is on, so a client keys its per-bridge data (such as its copy of the
+scene library) on it instead of on the bridge's address.
 
 `version` is `<git describe --dirty>+<UTC build time>` and changes with every
 build. `state` is the running image's OTA state (`undefined` for an image
@@ -985,7 +993,7 @@ If-Match, which copy to use; host-tested in `test/test_library.c`).
 |---|---|
 | `GET /api/library` | 200, the document as stored, `ETag: "<rev>"`; nothing stored: `{"v":1,"inventory":[],"scenes":[],"shows":[]}` and `ETag: "0"` |
 | `PUT /api/library` | body = the whole document, `If-Match: "<rev>"`. 200 `{"ok":true,"rev":<new>}`; 409 `{"ok":false,"error":"conflict","rev":<current>}` if `If-Match` is missing or not the current rev; 400 `bad_json` (with a reason and byte offset); 413 `too_large` with `max_bytes`; 503 in drive mode or during an OTA upload |
-| `GET /api/library/info` | `{"rev":N,"bytes":N,"max_bytes":126976}` |
+| `GET /api/library/info` | `{"rev":N,"bytes":N,"max_bytes":126976,"device":"0123456789ab"}` (`device`: see "Device id") |
 
 The library responses also carry `Access-Control-Expose-Headers: ETag`, so
 a browser build of the app can read the rev.
@@ -1265,13 +1273,13 @@ milliseconds; `up_ms` is the bridge's uptime, fields ending `_ago_ms` /
 same state as the page rendered by `make -C test page`.
 
 **hello**: `v` protocol version (1), `fw` firmware (project) name, `fw_ver`
-firmware version (git describe), `up_ms`, `read_only` and `control`: false
+firmware version (git describe), `device` the device id (see "Device id"), `up_ms`, `read_only` and `control`: false
 and `"settings,firing"` (or `"settings"`, `"firing"`) when the firmware has
 the HTTP control path (see "Control"), true and `"none"` otherwise. The Bluetooth link
 itself is read-only either way.
 
 ```
-{"t":"hello","v":1,"fw":"cobra_bridge","fw_ver":"d8d8ed6-dirty","up_ms":1530900,"read_only":false,"control":"settings,firing"}
+{"t":"hello","v":1,"fw":"cobra_bridge","fw_ver":"d8d8ed6-dirty","device":"0123456789ab","up_ms":1530900,"read_only":false,"control":"settings,firing"}
 ```
 
 **bridge**: `up_ms`; `usb` (`starting`, `waiting`, `open`, `reenumerating`,

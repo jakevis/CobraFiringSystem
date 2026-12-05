@@ -230,13 +230,13 @@ static void test_status_lines(void)
 
     memset(&st, 0, sizeof(st));
     memset(&out, 0, sizeof(out));
-    api_status_lines(&st, 5000, "cobra_bridge", "d8d8ed6-dirty+20261204.153012", line, sizeof(line), sink, &out);
+    api_status_lines(&st, 5000, "cobra_bridge", "d8d8ed6-dirty+20261204.153012", "0123456789ab", line, sizeof(line), sink, &out);
     CHECK(lines_ok(&out, types, sizeof(types)));
     CHECK(!strcmp(types, "hello,net,control,bridge,remote,show,modules_end"));
     CHECK(strstr(out.text, "\"read_only\":true,\"control\":\"none\"") != NULL);
     CHECK(strstr(out.text, "{\"t\":\"control\",\"enabled\":false,\"settings\":false,\"firing\":false,\"maint\":false,\"auth\":\"none\",\"accepted\":0,\"refused\":0,"
                            "\"last\":null}\n") != NULL);
-    CHECK(strstr(out.text, "\"fw_ver\":\"d8d8ed6-dirty+20261204.153012\"") != NULL);
+    CHECK(strstr(out.text, "\"fw_ver\":\"d8d8ed6-dirty+20261204.153012\",\"device\":\"0123456789ab\",") != NULL);
     CHECK(strstr(out.text, "\"sta\":\"not_configured\",\"ssid\":null,\"ip\":null") != NULL);
     CHECK(strstr(out.text, "{\"t\":\"show\",\"running\":false,\"script\":null,") != NULL);
 
@@ -255,16 +255,17 @@ static void test_status_lines(void)
     snprintf(st.net.hostname, sizeof(st.net.hostname), "cobra-bridge");
     snprintf(st.net.ap_ssid, sizeof(st.net.ap_ssid), "cobra-bridge-1A2B");
     memset(&out, 0, sizeof(out));
-    api_status_lines(&st, 5000, "cobra_bridge", "v1", line, sizeof(line), sink, &out);
+    api_status_lines(&st, 5000, "cobra_bridge", "v1", NULL, line, sizeof(line), sink, &out);
     CHECK(lines_ok(&out, types, sizeof(types)));
     CHECK(!strcmp(types, "hello,net,control,bridge,remote,show,module,module,modules_end,usbdev,usbdev"));
+    CHECK(strstr(out.text, "\"device\":null,") != NULL);   /* no id given */
     /* Fired-cue lines after modules_end; script lines never in /api/status. */
     cobra_fired_t f = { .channel = 2, .width = 2, .fired = 1u | 1u << 17, .last = 1u };
     CHECK(cobra_fired_merge(&st.fired, &f, 4000));
     st.scripts.n = 1;
     st.scripts.s[0].hdr.id = 0;
     memset(&out, 0, sizeof(out));
-    api_status_lines(&st, 5000, "cobra_bridge", "v1", line, sizeof(line), sink, &out);
+    api_status_lines(&st, 5000, "cobra_bridge", "v1", NULL, line, sizeof(line), sink, &out);
     CHECK(lines_ok(&out, types, sizeof(types)));
     CHECK(!strcmp(types, "hello,net,control,bridge,remote,show,module,module,modules_end,fired,usbdev,usbdev"));
     CHECK(strstr(out.text, "{\"t\":\"fired\",\"channel\":2,\"fired\":[1,18],\"last\":[1],\"heard_ms\":1000}\n") != NULL);
@@ -433,11 +434,13 @@ static void test_version_json(void)
         .pending_verify = true,
         .rolled_back_from = NULL,
         .key_fingerprint = "450b110195a28cc8",
+        .device = "0123456789ab",
         .uptime_ms = 12345,
     };
     size_t n = api_version_json(out, sizeof(out), &v);
     CHECK(n > 0 && valid_line(out, n));
     CHECK(strstr(out, "\"version\":\"d8d8ed6-dirty+20261204.153012\"") != NULL);
+    CHECK(strstr(out, "{\"project\":\"cobra_bridge\",\"device\":\"0123456789ab\",") != NULL);
     CHECK(strstr(out, "\"partition\":\"ota_1\",\"state\":\"pending_verify\",\"pending_verify\":true,\"verified\":false") != NULL);
     CHECK(strstr(out, "\"rolled_back_from\":null") != NULL);
     CHECK(strstr(out, "\"up_ms\":12345}") != NULL);
@@ -456,8 +459,10 @@ static void test_version_json(void)
     CHECK(strstr(out, "\"verified\":true,\"rolled_back_from\":\"ota_0\"") != NULL);
     CHECK(strstr(out, "\"project\":\"we\\\"ird\\\\\"") != NULL);
     v.rolled_back_from = "";
+    v.device = NULL;
     n = api_version_json(out, sizeof(out), &v);
     CHECK(strstr(out, "\"rolled_back_from\":null") != NULL);
+    CHECK(strstr(out, "\"device\":null,") != NULL);
     CHECK(api_version_json(out, 40, &v) == 0 && out[0] == 0);
 
     n = api_result_json(out, sizeof(out), false, "signature does not match", "fingerprint \"x\"");

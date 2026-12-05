@@ -1,0 +1,27 @@
+Here is the import for your opener and the two extra items from the receipt {the 49 shot cake was already in your stock, so it is not repeated}.
+
+```json
+{
+  "v": 1,
+  "kind": "cobra-library-import",
+  "source": "Opener idea and receipt",
+  "stock": [
+    {"id": "bl-ss30-rp", "name": "30mm Red Peony Single Shot", "qty": 12, "category": "single shot", "calibre_mm": 30},
+    {"id": "rc-8-ball", "name": "8 Ball Roman Candle", "qty": 6, "category": "roman candle", "shots": 8}
+  ],
+  "scenes": [
+    {"id": "opener", "name": "Opener", "trigger_button": 2, "return_channel": 0,
+     "events": [
+       {"t": 0, "channel": 0, "cue": 1},
+       {"t": 50, "channel": 0, "cue": 2},
+       {"t": 100, "channel": 0, "cue": 3, "note": "willow to close"}
+     ]}
+  ],
+  "shows": [
+    {"id": "evening", "name": "Evening show", "scene_ids": ["opener", "bridgetest", "finale"]}
+  ]
+}
+```
+
+What is in it: 2 stock items, 1 scene (Opener, three cues on channel 0 over one second) and the Evening show with the opener first.
+Uncertain: the receipt did not say how many shots the red peony has, so it is left out.

@@ -67,6 +67,7 @@ python3 tools/deploy.py --host <ip>     # skip the slow name lookup
 python3 tools/bridge_ctl.py --help      # settings / fire / script / fired / refresh commands
 python3 tools/bridge_ctl.py refresh     # each command prints a before/after diff
 python3 tools/scenes.py --help          # scene library on the bridge (docs/scene-library.md)
+python3 tools/scenes.py import answer.txt --add   # load an AI-made import (skills/README.md); --yes to write
 ```
 
 - `tools/probe.py` talks to the remote directly over the Mac's USB. Only

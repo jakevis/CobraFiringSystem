@@ -93,8 +93,8 @@ static size_t jb_end(jb_t *b)
 
 /* ---------------------------------------------------------------- messages */
 
-size_t blej_hello(char *out, size_t cap, const char *fw_name, const char *fw_version, uint32_t now_ms,
-                  const char *control)
+size_t blej_hello(char *out, size_t cap, const char *fw_name, const char *fw_version, const char *device,
+                  uint32_t now_ms, const char *control)
 {
     bool none = !control || !strcmp(control, "none");
     jb_t b;
@@ -103,8 +103,11 @@ size_t blej_hello(char *out, size_t cap, const char *fw_name, const char *fw_ver
     jb_str_n(&b, fw_name, 32);
     jb_fmt(&b, ",\"fw_ver\":");
     jb_str_n(&b, fw_version, 32);
+    jb_fmt(&b, ",\"device\":");
+    if (device && device[0]) jb_str_n(&b, device, 16);
+    else jb_fmt(&b, "null");
     jb_fmt(&b, ",\"up_ms\":%" PRIu32 ",\"read_only\":%s,\"control\":", now_ms, none ? "true" : "false");
-    jb_str_n(&b, none ? "none" : control, 16);
+    jb_str_n(&b, none ? "none" : control, 32);
     jb_ch(&b, '}');
     return jb_end(&b);
 }

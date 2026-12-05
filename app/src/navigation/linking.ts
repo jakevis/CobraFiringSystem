@@ -39,6 +39,7 @@ export const linking: LinkingOptions<RootTabParamList> = {
           LibraryHome: "",
           SceneEdit: "scene/:id",
           ShowEdit: "show/:id",
+          Import: "import",
         },
       },
       Settings: "Settings",

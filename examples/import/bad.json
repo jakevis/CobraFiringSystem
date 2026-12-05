@@ -1,0 +1,41 @@
+{
+  "v": 1,
+  "kind": "cobra-library-import",
+  "source": "broken on purpose",
+  "stock": [
+    {
+      "id": "bl-c25-gw",
+      "name": "25 Shot Gold, Red Peony Cake",
+      "qty": 6
+    },
+    {
+      "id": "bl-c25-gw",
+      "name": "Duplicate id",
+      "qty": 1
+    },
+    {
+      "id": "bl-mn-x",
+      "name": "Mine",
+      "qty": -2,
+      "shots": 0
+    },
+    {
+      "id": "bl-sh-x",
+      "name": "Shell",
+      "calibre_mm": 0,
+      "duration_s": "long"
+    },
+    {
+      "name": "No id"
+    }
+  ],
+  "inventory": [
+    {
+      "id": "c0-19",
+      "channel": 0,
+      "cue": 19,
+      "name": "Cue 19 does not exist",
+      "stock_id": "bl-mn-x"
+    }
+  ]
+}

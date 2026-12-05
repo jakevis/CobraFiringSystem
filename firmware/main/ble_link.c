@@ -38,6 +38,7 @@
 #include "nimble/nimble_port_freertos.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
+#include "version.h"
 
 static const char *TAG = "ble";
 
@@ -424,8 +425,8 @@ static void status_task(void *arg)
                 /* The hello says whether the bridge has HTTP control, and of which classes. */
                 const char *ctl = control_word(&bridge_state_lock()->ctl);   /* a string literal */
                 bridge_state_unlock();
-                send_line(s_line, blej_hello(s_line, sizeof(s_line), app->project_name, app->version, bridge_now_ms(),
-                                             ctl));
+                send_line(s_line, blej_hello(s_line, sizeof(s_line), app->project_name, app->version,
+                                             bridge_device_id(), bridge_now_ms(), ctl));
                 send_snapshot(snap, &sent);
                 break;
             }

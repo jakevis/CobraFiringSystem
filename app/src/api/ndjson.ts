@@ -80,6 +80,7 @@ export function normalizeMessage(o: Obj): BridgeMessage | null {
         up_ms: num(o.up_ms),
         read_only: bool(o.read_only),
         control: str(o.control),
+        device: deviceId(o.device),
       } satisfies HelloMsg;
     case "net":
       return {
@@ -291,10 +292,16 @@ export class LineAssembler {
   }
 }
 
+/** A bridge's fixed id: 12 lowercase hex characters, else null. */
+export function deviceId(v: unknown): string | null {
+  return typeof v === "string" && /^[0-9a-f]{12}$/.test(v) ? v : null;
+}
+
 export function parseVersion(value: unknown): VersionInfo | null {
   if (!isObj(value)) return null;
   return {
     project: str(value.project),
+    device: deviceId(value.device),
     version: str(value.version),
     build_time: str(value.build_time),
     idf: str(value.idf),

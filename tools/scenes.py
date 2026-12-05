@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The scene library on the bridge: one JSON document with the planned modules, the cue inventory,
-scenes and shows, shared with the phone app (docs/scene-library.md). Standard library only.
+"""The scene library on the bridge: one JSON document with the stock, the planned modules, the cue
+inventory, scenes and shows, shared with the phone app (docs/scene-library.md). Standard library only.
 
 Nothing here talks to the remote. `send` only stores a show's CSV on the bridge (POST /api/drive/csv);
 it never starts drive mode. The bridge's HTTP API is unauthenticated (trusted network only).
@@ -9,7 +9,11 @@ Usage:
     tools/scenes.py [--host H] get [-o FILE] [--pretty]  the stored library (stdout or FILE); rev on stderr
     tools/scenes.py [--host H] info                      rev, size and the size limit
     tools/scenes.py [--host H] put FILE [--rev N]        validate FILE, then replace the library with it
-    tools/scenes.py validate FILE                        check FILE offline (errors and warnings)
+    tools/scenes.py validate FILE                        check FILE offline: a library, or an import document
+    tools/scenes.py [--host H] import FILE --add|--replace [--file LIB] [--yes]
+                                                         load an import document (e.g. from an AI assistant,
+                                                         skills/cobra-library): preview; writes only with --yes
+    tools/scenes.py [--host H] stock [--file LIB]        stock items with used / left
     tools/scenes.py [--host H] csv SHOW [-o FILE] [--file LIB]
                                                          the show's CSV, from the bridge's library or LIB
     tools/scenes.py [--host H] send SHOW [--file LIB]    build the show's CSV and store it on the bridge
@@ -46,10 +50,6 @@ DEFAULT_HOST = "cobra-bridge.local"
 HERE = os.path.dirname(os.path.abspath(__file__))
 EMPTY = {"v": 1, "inventory": [], "scenes": [], "shows": []}
 EMPTY_BYTES = b'{"v":1,"inventory":[],"scenes":[],"shows":[]}'
-BUTTON_WORDS = ("STEP", "AUTO-FIRE")
-T_MAX = 99 * 360000 + 59 * 6000 + 5999   # 99:59:59.99
-SCRIPTS_MAX = 100                        # the 18R2 holds at most 100 scripts
-EVENTS_MAX = 1000                        # per script, from the remote's error codes (older firmware)
 
 
 class BridgeError(Exception):
@@ -136,192 +136,13 @@ def store(host, body, rev):
 
 
 # ------------------------------------------------------------- validation
+# The rules live in one place, shared with the AI skill (skills/cobra-library/validate_import.py), so the
+# tool, the skill's own checker and docs/scene-library.md describe one format.
 
-def is_int(x):
-    return isinstance(x, int) and not isinstance(x, bool)
-
-
-def is_num(x):
-    return isinstance(x, (int, float)) and not isinstance(x, bool)
-
-
-def module_channels(m):
-    """The channels one planned module covers: a 36M is two banks, channels N (A) and N+1 (B); an 18M or any
-    other type is channel N."""
-    n = m["channel"]
-    return [n, n + 1] if m.get("type") == "36M" else [n]
-
-
-def validate(lib):
-    """(errors, warnings): lists of strings. Unknown fields are allowed and kept."""
-    errs, warns = [], []
-
-    def text(where, v, required=True, csv=False):
-        if v is None:
-            if required:
-                errs.append(f"{where}: missing")
-            return
-        if not isinstance(v, str):
-            errs.append(f"{where}: not a string")
-            return
-        bad = [c for c in (",", '"', "\n", "\r") if c in v]
-        if bad:
-            errs.append(f"{where}: {v!r} contains " + " ".join({',': 'a comma', '"': 'a quote', '\n': 'a newline',
-                                                               '\r': 'a newline'}[c] for c in bad))
-        if csv and any(ord(c) > 126 or ord(c) < 32 for c in v):
-            warns.append(f"{where}: {v!r} has characters outside plain ASCII (the remote may not show them)")
-
-    def rng(where, v, lo, hi, required=True):
-        if v is None:
-            if required:
-                errs.append(f"{where}: missing")
-            return False
-        if not is_int(v) or not lo <= v <= hi:
-            errs.append(f"{where}: {v!r} is not a whole number {lo}-{hi}")
-            return False
-        return True
-
-    def ident(where, v):
-        if not isinstance(v, str) or not v:
-            errs.append(f"{where}: missing or not a non-empty string")
-            return False
-        return True
-
-    if not isinstance(lib, dict):
-        return ["the top level is not an object"], []
-    if not (is_int(lib.get("v")) and lib.get("v") == 1):
-        errs.append(f'"v" is {lib.get("v")!r}, not 1')
-    for k in ("inventory", "scenes", "shows"):
-        if not isinstance(lib.get(k), list):
-            errs.append(f'"{k}": missing or not an array')
-    if "modules" in lib and not isinstance(lib["modules"], list):
-        errs.append('"modules": not an array')
-
-    mod_ch = {}   # channel -> index of the planned module covering it
-    modules = lib.get("modules") if isinstance(lib.get("modules"), list) else []
-    for i, m in enumerate(modules):
-        w = f"modules[{i}]"
-        if not isinstance(m, dict):
-            errs.append(f"{w}: not an object")
-            continue
-        if not isinstance(m.get("type"), str) or not m.get("type"):
-            errs.append(f"{w}.type: missing or empty")
-        else:
-            text(f"{w}.type", m["type"])
-        text(f"{w}.name", m.get("name"), required=False)
-        if not rng(f"{w}.channel", m.get("channel"), 0, 199):
-            continue
-        chans = module_channels(m)
-        if chans[-1] > 199:
-            errs.append(f"{w}: a 36M on channel {m['channel']} would need channel {chans[-1]} for bank B (0-199)")
-            continue
-        for c in chans:
-            if c in mod_ch:
-                o = modules[mod_ch[c]]
-                errs.append(f"{w}: channel {c} is already covered by modules[{mod_ch[c]}] "
-                            f"({o.get('type')} on channel {o.get('channel')})")
-            else:
-                mod_ch[c] = i
-    unplanned = {}   # channel used with no planned module covering it -> where first
-
-    def planned(where, ch):
-        if modules and ch not in mod_ch and ch not in unplanned:
-            unplanned[ch] = where
-
-    inv = {}
-    inv_ids = {}
-    for i, e in enumerate(lib.get("inventory") if isinstance(lib.get("inventory"), list) else []):
-        w = f"inventory[{i}]"
-        if not isinstance(e, dict):
-            errs.append(f"{w}: not an object")
-            continue
-        if ident(f"{w}.id", e.get("id")):
-            if e["id"] in inv_ids:
-                errs.append(f"{w}: id {e['id']!r} is used twice (inventory[{inv_ids[e['id']]}])")
-            inv_ids.setdefault(e["id"], i)
-        a = rng(f"{w}.channel", e.get("channel"), 0, 199)
-        b = rng(f"{w}.cue", e.get("cue"), 1, 18)
-        if a:
-            planned(w, e["channel"])
-        if a and b:
-            key = (e["channel"], e["cue"])
-            if key in inv:
-                errs.append(f"{w}: channel {key[0]} cue {key[1]} is already in inventory[{inv[key]}]")
-            else:
-                inv[key] = i
-        text(f"{w}.name", e.get("name"), csv=True)
-        if "duration_s" in e and not (is_num(e["duration_s"]) and e["duration_s"] >= 0):
-            errs.append(f"{w}.duration_s: {e['duration_s']!r} is not a number >= 0")
-        text(f"{w}.notes", e.get("notes"), required=False)
-        if "wired" in e and not isinstance(e["wired"], bool):
-            errs.append(f"{w}.wired: {e['wired']!r} is not true or false")
-
-    scene_ids = {}
-    for i, s in enumerate(lib.get("scenes") if isinstance(lib.get("scenes"), list) else []):
-        w = f"scenes[{i}]"
-        if not isinstance(s, dict):
-            errs.append(f"{w}: not an object")
-            continue
-        if ident(f"{w}.id", s.get("id")):
-            if s["id"] in scene_ids:
-                errs.append(f"{w}: scene id {s['id']!r} is used twice (scenes[{scene_ids[s['id']]}])")
-            scene_ids.setdefault(s["id"], i)
-            w = f"scene {s['id']!r}"
-        text(f"{w}.name", s.get("name"), csv=True)
-        rng(f"{w}.trigger_channel", s.get("trigger_channel"), 0, 199, required=False)
-        tb = s.get("trigger_button")
-        if not ((is_int(tb) and 1 <= tb <= 18) or tb in BUTTON_WORDS):
-            errs.append(f'{w}.trigger_button: {tb!r} is not 1-18, "STEP" or "AUTO-FIRE"')
-        rng(f"{w}.return_channel", s.get("return_channel"), 0, 199, required=False)
-        ev = s.get("events")
-        if not isinstance(ev, list):
-            errs.append(f"{w}.events: missing or not an array")
-            continue
-        if not ev:
-            warns.append(f"{w}: no events")
-        if len(ev) > EVENTS_MAX:
-            warns.append(f"{w}: {len(ev)} events; the remote's limit is about {EVENTS_MAX} per script")
-        for k, e in enumerate(ev):
-            we = f"{w}.events[{k}]"
-            if not isinstance(e, dict):
-                errs.append(f"{we}: not an object")
-                continue
-            rng(f"{we}.t", e.get("t"), 0, T_MAX)
-            a = rng(f"{we}.channel", e.get("channel"), 0, 199)
-            b = rng(f"{we}.cue", e.get("cue"), 1, 18)
-            text(f"{we}.note", e.get("note"), required=False, csv=True)
-            if a:
-                planned(we, e["channel"])
-            if a and b and (e["channel"], e["cue"]) not in inv:
-                warns.append(f"{we}: channel {e['channel']} cue {e['cue']} is not in the inventory")
-
-    for ch, where in sorted(unplanned.items()):
-        warns.append(f"channel {ch} is used ({where}, maybe more) but no planned module covers it")
-
-    show_ids = {}
-    for i, sh in enumerate(lib.get("shows") if isinstance(lib.get("shows"), list) else []):
-        w = f"shows[{i}]"
-        if not isinstance(sh, dict):
-            errs.append(f"{w}: not an object")
-            continue
-        if ident(f"{w}.id", sh.get("id")):
-            if sh["id"] in show_ids:
-                errs.append(f"{w}: show id {sh['id']!r} is used twice (shows[{show_ids[sh['id']]}])")
-            show_ids.setdefault(sh["id"], i)
-            w = f"show {sh['id']!r}"
-        text(f"{w}.name", sh.get("name"))
-        ids = sh.get("scene_ids")
-        if not isinstance(ids, list):
-            errs.append(f"{w}.scene_ids: missing or not an array")
-            continue
-        for sid in ids:
-            if sid not in scene_ids:
-                errs.append(f"{w}: scene {sid!r} does not exist")
-        if len(ids) > SCRIPTS_MAX:
-            errs.append(f"{w}: {len(ids)} scenes; the remote holds at most {SCRIPTS_MAX} scripts")
-        if not ids:
-            warns.append(f"{w}: no scenes")
-    return errs, warns
+sys.path.insert(0, os.path.join(HERE, "..", "skills", "cobra-library"))
+from validate_import import (BUTTON_WORDS, EVENTS_MAX, IMPORT_KIND, SCRIPTS_MAX, SECTIONS, T_MAX,  # noqa: E402,F401
+                             NotFound, find_import, is_import, is_int, is_num, module_channels, stock_qty,
+                             stock_usage, validate)
 
 
 def parse(data, where):
@@ -472,9 +293,213 @@ def apply_edit(a, lib):
     raise LibraryError(f"unknown edit {a.cmd}")
 
 
+# ------------------------------------------------------------- import
+
+MAX_BYTES = 126976      # what the bridge stores at most
+
+
+def read_import(path):
+    """The import document in a file of text: bare JSON, or prose and a ```json fence around it."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    try:
+        return find_import(text)
+    except NotFound as e:
+        raise LibraryError(f"{path}: {e}") from None
+
+
+def _key(section, item):
+    if not isinstance(item, dict):
+        return None
+    return item.get("channel") if section == "modules" else item.get("id")
+
+
+def _label(section, item):
+    if section == "modules":
+        return f"{item.get('type')} on channel {item.get('channel')}"
+    if section == "inventory":
+        return f"{item.get('id')} (channel {item.get('channel')} cue {item.get('cue')})"
+    return str(item.get("id"))
+
+
+def _covers(m):
+    if isinstance(m, dict) and is_int(m.get("channel")):
+        return set(module_channels(m))
+    return set()
+
+
+def merge_import(lib, doc, mode):
+    """(merged library, report) for an import document applied with mode "add" or "replace"
+    (docs/scene-library.md, "Import"). Neither argument is changed. report: {section: dict}."""
+    assert mode in ("add", "replace")
+    out = json.loads(json.dumps(lib))
+    report = {}
+    for k in SECTIONS:
+        if k not in doc:
+            continue
+        pasted = json.loads(json.dumps(doc[k]))
+        old = out.get(k) if isinstance(out.get(k), list) else []
+        r = {"added": [], "updated": [], "unchanged": [], "removed": [], "before": len(old)}
+        if mode == "replace":
+            old_keys = {_key(k, x) for x in old}
+            new_keys = {_key(k, x) for x in pasted}
+            for p in pasted:
+                (r["updated"] if _key(k, p) in old_keys else r["added"]).append(_label(k, p))
+            r["removed"] = [_label(k, x) for x in old if _key(k, x) not in new_keys]
+            out[k] = pasted
+        else:
+            items = list(old)
+            where = {}
+            for i, x in enumerate(items):
+                where.setdefault(_key(k, x), i)
+            mine = set()
+            for p in pasted:
+                key = _key(k, p)
+                mine.add(key)
+                if key in where:
+                    cur = items[where[key]]
+                    merged = {**cur, **p} if isinstance(cur, dict) else p
+                    r["updated" if merged != cur else "unchanged"].append(_label(k, p))
+                    items[where[key]] = merged
+                else:
+                    where[key] = len(items)
+                    items.append(p)
+                    r["added"].append(_label(k, p))
+            # Entries from the paste take their place: whatever else sits there goes (after all the updates,
+            # so two pasted entries that swap places do not remove each other).
+            if k == "inventory":
+                taken = {}
+                for x in items:
+                    if _key(k, x) in mine:
+                        taken[(x.get("channel"), x.get("cue"))] = x.get("id")
+                keep = []
+                for x in items:
+                    slot = (x.get("channel"), x.get("cue")) if isinstance(x, dict) else None
+                    if _key(k, x) not in mine and slot in taken:
+                        r["removed"].append(f"{_label(k, x)}: its cue goes to {taken[slot]}")
+                    else:
+                        keep.append(x)
+                items = keep
+            elif k == "modules":
+                covered = {}
+                for x in items:
+                    if _key(k, x) in mine:
+                        for c in _covers(x):
+                            covered[c] = x
+                keep = []
+                for x in items:
+                    hit = [covered[c] for c in sorted(_covers(x)) if c in covered]
+                    if _key(k, x) not in mine and hit:
+                        r["removed"].append(f"{_label(k, x)}: overlaps the pasted {_label(k, hit[0])}")
+                    else:
+                        keep.append(x)
+                items = keep
+            out[k] = items
+        r["after"] = len(out[k])
+        report[k] = r
+    return out, report
+
+
+def describe_report(report, mode):
+    lines = []
+    for k, r in report.items():
+        if mode == "replace":
+            head = (f"{k}: replace all {r['before']} with {r['after']} ({len(r['updated'])} with an id already "
+                    f"there, {len(r['added'])} new, {len(r['removed'])} dropped)")
+            if k == "modules":
+                head = head.replace("with an id", "on a channel")
+            lines.append(head)
+            if r["removed"]:
+                lines.append("    dropped: " + ", ".join(r["removed"]))
+            continue
+        parts = [f"{len(r['added'])} added", f"{len(r['updated'])} updated"]
+        if r["unchanged"]:
+            parts.append(f"{len(r['unchanged'])} unchanged")
+        if r["removed"]:
+            parts.append(f"{len(r['removed'])} removed")
+        lines.append(f"{k}: " + ", ".join(parts) + f" ({r['before']} -> {r['after']})")
+        if r["updated"]:
+            lines.append("    updated: " + ", ".join(r["updated"]))
+        for x in r["removed"]:
+            lines.append(f"    removed: {x}")
+    return lines
+
+
+def do_import(a, say):
+    doc = read_import(a.import_file)
+    errs, warns = validate(doc, partial=True)
+    if errs:
+        raise LibraryError(f"{a.import_file}: {len(errs)} error(s) in the import:\n" +
+                           "\n".join(f"  {e}" for e in errs))
+    mode = "add" if a.add else "replace"
+    if a.file:
+        lib, rev, target = read_json_file(a.file), None, a.file
+    else:
+        data, rev = fetch(a.host)
+        lib, target = parse(data, "the bridge's library"), f"the bridge's library (rev {rev})"
+    for k in ("inventory", "scenes", "shows"):
+        if not isinstance(lib.get(k), list):
+            raise LibraryError(f'{target} has no "{k}" array; fix it first')
+    merged, report = merge_import(lib, doc, mode)
+    src = f" from {doc['source']!r}" if isinstance(doc.get("source"), str) else ""
+    say(f"{a.import_file}{src}: " + ", ".join(f"{len(doc[k])} {k}" for k in report) +
+        f"; {'Add items' if a.add else 'Replace with'} into {target}")
+    for line in describe_report(report, mode):
+        say(f"  {line}")
+    for w in warns:
+        say(f"  in the import: {w}")
+    errs, warns = validate(merged)
+    for w in warns:
+        say(f"  warning: {w}")
+    if errs:
+        raise LibraryError(f"the library after the import would have {len(errs)} error(s); nothing was "
+                           "written:\n" + "\n".join(f"  {e}" for e in errs))
+    body = encode(merged)
+    if len(body) > MAX_BYTES:
+        raise LibraryError(f"the library after the import would be {len(body)} bytes; the bridge stores at most "
+                           f"{MAX_BYTES}. Nothing was written.")
+    if not a.yes:
+        say(f"dry run, nothing written ({len(body)} bytes after). Run again with --yes to apply.")
+        return merged
+    if a.file:
+        with open(a.file, "w", encoding="utf-8") as f:
+            f.write(json.dumps(merged, indent=2, ensure_ascii=False) + "\n")
+        say(f"written to {a.file}")
+    else:
+        new = store(a.host, body, rev)
+        say(f"imported: rev {rev} -> {new}, {len(body)} bytes")
+    return merged
+
+
+def stock_lines(lib):
+    rows = stock_usage(lib)
+    if not rows:
+        return ["no stock"]
+    w = max(len(str(s.get("id"))) for s, _, _ in rows)
+    out = [f"{'id':<{w}}  {'qty':>4} {'used':>4} {'left':>4}  name"]
+    tq = tu = 0
+    for s, used, left in rows:
+        q = stock_qty(s)
+        tq, tu = tq + q, tu + used
+        extra = ", ".join(str(x) for x in (s.get("category"),
+                                           f"{s['shots']} shot{'' if s['shots'] == 1 else 's'}" if "shots" in s else None,
+                                           f"{s['duration_s']} s" if "duration_s" in s else None,
+                                           f"{s['calibre_mm']} mm" if "calibre_mm" in s else None) if x)
+        flag = "  (more used than owned)" if left < 0 else ""
+        out.append(f"{str(s.get('id')):<{w}}  {q:>4} {used:>4} {left:>4}  {s.get('name')}"
+                   + (f"  [{extra}]" if extra else "") + flag)
+    out.append(f"{len(rows)} items, {tq} pieces, {tu} on cues, {tq - tu} left")
+    ids = {s.get("id") for s, _, _ in rows}
+    for e in lib.get("inventory") or []:
+        if isinstance(e, dict) and "stock_id" in e and e["stock_id"] not in ids:
+            out.append(f"inventory {e.get('id')} (channel {e.get('channel')} cue {e.get('cue')}): stock_id "
+                       f"{e['stock_id']!r} is not in the stock")
+    return out
+
+
 # ------------------------------------------------------------------ run
 
-EDITS = ("add-scene", "remove-scene", "set-inventory", "set-modules", "add-show", "remove-show")
+EDITS =("add-scene", "remove-scene", "set-inventory", "set-modules", "add-show", "remove-show")
 
 
 def load(a):
@@ -503,11 +528,31 @@ def run(a, say=print):
         i = info(host)
         say(f"rev {i['rev']}, {i['bytes']} bytes stored, at most {i['max_bytes']}")
     elif a.cmd == "validate":
-        lib = read_json_file(a.lib_file)
-        checked(lib, say, a.lib_file)
-        n = {k: len(lib[k]) for k in ("inventory", "scenes", "shows")}
-        say(f"{a.lib_file}: valid ({len(lib.get('modules', []))} modules, {n['inventory']} inventory entries, "
-            f"{n['scenes']} scenes, {n['shows']} shows; {len(encode(lib))} bytes compact)")
+        with open(a.lib_file, "rb") as f:
+            raw = f.read()
+        try:
+            lib = json.loads(raw)
+        except ValueError:   # maybe pasted text around an import document
+            lib = read_import(a.lib_file)
+        if is_import(lib):
+            errs, warns = validate(lib, partial=True)
+            for w in warns:
+                say(f"  warning: {w}")
+            if errs:
+                raise LibraryError(f"{a.lib_file}: {len(errs)} error(s):\n" + "\n".join(f"  {e}" for e in errs))
+            say(f"{a.lib_file}: valid import document with " +
+                ", ".join(f"{len(lib[k])} {k}" for k in SECTIONS if k in lib))
+        else:
+            checked(lib, say, a.lib_file)
+            n = {k: len(lib[k]) for k in ("inventory", "scenes", "shows")}
+            say(f"{a.lib_file}: valid ({len(lib.get('stock', []))} stock items, {len(lib.get('modules', []))} "
+                f"modules, {n['inventory']} inventory entries, {n['scenes']} scenes, {n['shows']} shows; "
+                f"{len(encode(lib))} bytes compact)")
+    elif a.cmd == "import":
+        do_import(a, say)
+    elif a.cmd == "stock":
+        for line in stock_lines(load(a)):
+            say(line)
     elif a.cmd == "put":
         lib = checked(read_json_file(a.lib_file), say, a.lib_file)
         body = encode(lib)
@@ -655,6 +700,125 @@ def selftest():
     check(not errs, f"unknown fields / optional fields: {errs}")
     check(show_csv(lib, "bench").startswith(b",AUTO-FIRE,,,,BridgeTest\r\n"), "header with absent fields")
     check(validate(dict(EMPTY))[0] == [], "empty document valid")
+
+    # ---- stock
+    def with_stock(lib):
+        lib["stock"] = [{"id": "cake25", "name": "25 shot cake", "qty": 2, "category": "cake", "shots": 25,
+                         "duration_s": 18, "calibre_mm": 30, "supplier": "S", "sku": "C-25", "price": 9.5},
+                        {"id": "salute", "name": "Salute"}]
+        lib["inventory"][7]["stock_id"] = "cake25"
+        return lib
+
+    lib = with_stock(json.loads(json.dumps(lib0)))
+    errs, warns = validate(lib)
+    check(not errs and not warns, f"stock valid: {errs} {warns}")
+    check(show_csv(lib, "evening") == show_csv(lib0, "evening"), "stock does not change the CSV")
+    check([(s["id"], u, left) for s, u, left in stock_usage(lib)] == [("cake25", 1, 1), ("salute", 0, 1)],
+          "used / left (qty absent = 1)")
+
+    def bad_stock(mutate, needle):
+        bad(lambda l: mutate(with_stock(l)), needle)
+
+    bad_stock(lambda l: l["stock"].append({"id": "cake25", "name": "x"}), "stock id 'cake25' is used twice")
+    bad_stock(lambda l: l["stock"].append({"id": "", "name": "x"}), "stock[2].id: missing")
+    bad_stock(lambda l: l["stock"].append({"id": "x"}), "stock 'x'.name: missing")
+    bad_stock(lambda l: l["stock"][0].update(name="Gold, red"), "a comma")
+    for k in ("category", "supplier", "sku", "notes"):
+        bad_stock(lambda l, k=k: l["stock"][0].update({k: 'a "b"'}), f"stock 'cake25'.{k}")
+    bad_stock(lambda l: l["stock"][0].update(qty=-1), "qty: -1")
+    bad_stock(lambda l: l["stock"][0].update(qty=1.5), "qty: 1.5")
+    bad_stock(lambda l: l["stock"][0].update(shots=0), "shots: 0")
+    bad_stock(lambda l: l["stock"][0].update(calibre_mm=0), "calibre_mm: 0")
+    bad_stock(lambda l: l["stock"][0].update(duration_s=-2), "duration_s: -2")
+    bad_stock(lambda l: l.update(stock={}), '"stock": not an array')
+    bad_stock(lambda l: l["inventory"][0].update(stock_id=5), "stock_id: 5")
+    lib = with_stock(json.loads(json.dumps(lib0)))
+    lib["stock"][0]["qty"] = 0
+    lib["inventory"][0]["stock_id"] = "nope"
+    errs, warns = validate(lib)
+    check(not errs and any("'nope' is not in the stock" in w for w in warns) and
+          any("stock 'cake25': 1 inventory entries use it but qty is 0" in w for w in warns), f"stock warnings {warns}")
+    lines = stock_lines(lib)
+    check(lines[1].split()[:4] == ["cake25", "0", "1", "-1"] and "more used than owned" in lines[1] and
+          "'nope' is not in the stock" in lines[-1], f"stock listing {lines}")
+    check(stock_lines(lib0) == ["no stock"], "stock listing, none")
+
+    # ---- import documents: finding one in pasted text, and partial validation
+    doc = {"v": 1, "stock": [{"id": "a", "name": "A"}]}
+    j = json.dumps(doc)
+    check(find_import(j) == doc, "bare JSON")
+    check(find_import(f"Here you go:\n```json\n{j}\n```\nDone {{really}}.") == doc, "fenced, prose")
+    check(find_import('An {aside} and {"x": {"v": 1}} then ' + j) == doc, "skips other objects, not nested")
+    check(find_import('{"v": 2} {"v": true} ' + j) == doc, "v must be exactly 1")
+    for t, needle in (("no json here", "no JSON object"), ('```json\n{"v": 1, "stock": [1,]}\n```', "does not parse")):
+        try:
+            find_import(t)
+            check(False, f"found an import in {t!r}")
+        except NotFound as e:
+            check(needle in str(e), f"NotFound {e}")
+    check(is_import(doc) and is_import({"v": 1, "kind": IMPORT_KIND, "inventory": [], "scenes": [], "shows": []})
+          and not is_import(lib0), "is_import")
+    errs, warns = validate({"v": 1, "shows": [{"id": "s", "name": "S", "scene_ids": ["finale"]}],
+                            "inventory": [{"id": "i", "channel": 0, "cue": 1, "name": "x", "stock_id": "elsewhere"}]},
+                           partial=True)
+    check(not errs and any("'finale' is not in this import" in w for w in warns) and
+          not any("stock" in w for w in warns), f"partial: references left to the merge {errs} {warns}")
+    check("none of the sections" in validate({"v": 1, "kind": IMPORT_KIND}, partial=True)[0][0], "empty import")
+    check(any("not imported" in w for w in validate({"v": 1, "stock": [], "extra": 1}, partial=True)[1]),
+          "extra top-level field noted")
+
+    # ---- merge rules
+    base = json.loads(json.dumps(lib0))
+    base["inventory"][0]["x_app"] = "kept"
+    snap = json.dumps(base)
+    swap = {"v": 1, "kind": IMPORT_KIND, "source": "s",
+            "inventory": [{"id": "c0-1", "channel": 0, "cue": 2, "name": "Red peony 30mm"},
+                          {"id": "c0-2", "channel": 0, "cue": 1, "name": "Green peony 30mm"}]}
+    m, r = merge_import(base, swap, "add")
+    check(json.dumps(base) == snap, "merge does not change its input")
+    check([(e["id"], e["cue"]) for e in m["inventory"][:2]] == [("c0-1", 2), ("c0-2", 1)] and
+          len(m["inventory"]) == 9 and not r["inventory"]["removed"] and m["inventory"][0]["x_app"] == "kept",
+          f"two pasted entries swapping cues keep both, fields kept: {r}")
+    check("kind" not in m and "source" not in m and set(r) == {"inventory"}, "kind/source not copied; one section")
+    m, r = merge_import(base, {"v": 1, "inventory": [dict(base["inventory"][0])]}, "add")
+    check(r["inventory"]["unchanged"] == ["c0-1 (channel 0 cue 1)"] and not r["inventory"]["updated"], "unchanged")
+    m, r = merge_import(base, {"v": 1, "modules": [{"channel": 1, "type": "36M"}, {"channel": 3, "type": "18M"}]},
+                        "add")
+    check(m["modules"] == [{"channel": 1, "type": "36M"}, {"channel": 3, "type": "18M"}] and
+          len(r["modules"]["removed"]) == 2, f"a pasted 36M pushes out what it overlaps {m['modules']}")
+
+    # ---- the shared fixtures (examples/import/cases.json; also used by the app's tests)
+    fx = os.path.join(HERE, "..", "examples", "import")
+    checker = os.path.join(HERE, "..", "skills", "cobra-library", "validate_import.py")
+    with open(os.path.join(fx, "cases.json")) as f:
+        cases = json.load(f)
+    check(len(cases) >= 10, "fixture cases")
+    for c in cases:
+        name = f"fixture {c['import']} {c['mode']} on {c['base']}"
+        base = read_json_file(os.path.join(fx, c["base"]))
+        doc = read_import(os.path.join(fx, c["import"]))
+        errs, _ = validate(doc, partial=True)
+        if not errs:
+            m, _ = merge_import(base, doc, c["mode"])
+            errs = validate(m)[0]
+        if c["expected"] == "error":
+            check(errs, f"{name}: expected an error")
+        else:
+            check(not errs, f"{name}: {errs}")
+            check(not errs and m == read_json_file(os.path.join(fx, c["expected"])), f"{name}: result differs")
+    # The skill's checker, run as an assistant would run it, agrees with the tool on every fixture.
+    import subprocess
+    for fn in sorted(os.listdir(fx)):
+        if fn == "cases.json" or not fn.endswith((".json", ".txt")):
+            continue
+        p = os.path.join(fx, fn)
+        doc = read_import(p)
+        errs, _ = validate(doc, partial=is_import(doc))
+        out = subprocess.run([sys.executable, checker, p], capture_output=True, text=True)
+        check(out.returncode == (1 if errs else 0) and out.stdout.count("ERROR:") == len(errs),
+              f"validate_import.py on {fn}: exit {out.returncode}, {out.stdout[-300:]}")
+    out = subprocess.run([sys.executable, checker], input="no json", capture_output=True, text=True)
+    check(out.returncode == 2, "validate_import.py: nothing found")
 
     # ---- a fake bridge
     state = {"lib": None, "rev": 0, "csv": None, "requests": []}
@@ -827,6 +991,48 @@ def selftest():
             check(any(s.startswith(f"{lf}: valid") for s in said), "local edit valid")
             check(read_json_file(lf)["shows"][-1]["id"] == "solo", "local add-show")
             check(len(state["requests"]) == n_req, "local edits touch no bridge")
+            # import: a dry run writes nothing; --yes writes once with the rev it read
+            so = os.path.join(fx, "stock-order.json")
+            rev0, lib_before, n_req = state["rev"], state["lib"], len(state["requests"])
+            run(ns(host=host, cmd="import", import_file=so, add=True, replace=False, file=None, yes=False), say)
+            check(state["rev"] == rev0 and state["lib"] == lib_before and
+                  not any(r[0] == "PUT" for r in state["requests"][n_req:]), "import dry run writes nothing")
+            check(any("dry run" in s for s in said) and any("stock: 20 added" in s for s in said), "import preview")
+            run(ns(host=host, cmd="import", import_file=so, add=True, replace=False, file=None, yes=True), say)
+            puts = [r for r in state["requests"][n_req:] if r[0] == "PUT"]
+            check(state["rev"] == rev0 + 1 and puts == [("PUT", "/api/library", f'"{rev0}"')], f"import --yes {puts}")
+            got = json.loads(state["lib"])
+            check(len(got["stock"]) == 20 and got["inventory"] == json.loads(lib_before)["inventory"],
+                  "import --yes stored the stock, nothing else changed")
+            # a result that would not validate is refused and nothing is sent
+            mx = os.path.join(fx, "mixed.txt")
+            n_req = len(state["requests"])
+            try:
+                run(ns(host=host, cmd="import", import_file=mx, add=False, replace=True, file=None, yes=True), say)
+                check(False, "invalid import result accepted")
+            except LibraryError as e:
+                check("nothing was written" in str(e) and "'bridgetest' does not exist" in str(e), f"refused: {e}")
+            check(not any(r[0] == "PUT" for r in state["requests"][n_req:]), "refused import sent nothing")
+            badf = os.path.join(fx, "bad.json")
+            try:
+                run(ns(host=host, cmd="import", import_file=badf, add=True, replace=False, file=None, yes=True), say)
+                check(False, "bad import accepted")
+            except LibraryError as e:
+                check("error(s) in the import" in str(e), f"bad import: {e}")
+            # stock listing from the bridge
+            n_said = len(said)
+            run(ns(host=host, cmd="stock", file=None), say)
+            check(any(s.startswith("20 items, 275 pieces, 0 on cues") for s in said[n_said:]), f"stock {said[-1]}")
+            # import into a local file: only with --yes
+            with open(lf, "w") as f:
+                json.dump(lib0, f)
+            wf = os.path.join(fx, "wiring.json")
+            run(ns(host="127.0.0.1:9", cmd="import", import_file=wf, add=True, replace=False, file=lf, yes=False), say)
+            check(read_json_file(lf) == lib0, "local import dry run")
+            run(ns(host="127.0.0.1:9", cmd="import", import_file=wf, add=True, replace=False, file=lf, yes=True), say)
+            check(read_json_file(lf) == read_json_file(os.path.join(fx, "wiring.add.expected.json")), "local import")
+            run(ns(host="127.0.0.1:9", cmd="validate", lib_file=mx), say)
+            check(said[-1].endswith("valid import document with 2 stock, 1 scenes, 1 shows"), f"validate import {said[-1]}")
         except Exception as e:  # noqa: BLE001
             fails.append(f"exception: {e!r}")
         finally:
@@ -854,6 +1060,15 @@ def main():
     s.add_argument("--rev", type=int, help="the rev FILE was based on (default: the bridge's current rev)")
     s = sub.add_parser("validate")
     s.add_argument("lib_file", metavar="FILE")
+    s = sub.add_parser("import")
+    s.add_argument("import_file", metavar="FILE")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--add", action="store_true", help="merge: add new items, update those with the same id")
+    g.add_argument("--replace", action="store_true", help="each section in FILE replaces that whole section")
+    s.add_argument("--file", help="a local library file instead of the bridge's library")
+    s.add_argument("--yes", action="store_true", help="write the result (without it: preview only)")
+    s = sub.add_parser("stock")
+    s.add_argument("--file", help="a library file instead of the bridge's library")
     for name in ("csv", "send"):
         s = sub.add_parser(name)
         s.add_argument("show", metavar="SHOW")

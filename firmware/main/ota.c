@@ -348,6 +348,7 @@ static esp_err_t version_get(httpd_req_t *req)
         .pending_verify = have_state && st == ESP_OTA_IMG_PENDING_VERIFY,
         .rolled_back_from = bad ? bad->label : NULL,
         .key_fingerprint = OTA_PUBKEY_FINGERPRINT,
+        .device = bridge_device_id(),
         .uptime_ms = bridge_now_ms(),
     };
     const esp_partition_t *next = esp_ota_get_next_update_partition(NULL);

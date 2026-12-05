@@ -13,6 +13,7 @@
  *   GET  /api/drive          `drive` line, then `drive_session` or `drive_last`
  */
 import { Library, parseLibrary } from "../library/model";
+import { deviceId } from "./ndjson";
 import { TransportError } from "./transport";
 
 const READ_MS = 5000;
@@ -27,6 +28,8 @@ export interface LibraryInfo {
   rev: number;
   bytes: number | null;
   maxBytes: number | null;
+  /** The bridge's fixed id; null on older firmware. */
+  device: string | null;
 }
 
 export interface DriveUpload {
@@ -102,7 +105,7 @@ export class LibraryClient {
     const v = JSON.parse(text) as Record<string, unknown>;
     const rev = num(v.rev);
     if (rev === null) throw new TransportError("/api/library/info: no rev", "http", 200);
-    return { rev, bytes: num(v.bytes), maxBytes: num(v.max_bytes) };
+    return { rev, bytes: num(v.bytes), maxBytes: num(v.max_bytes), device: deviceId(v.device) };
   }
 
   async put(lib: Library, rev: number): Promise<PutResult> {

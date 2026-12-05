@@ -67,7 +67,8 @@ app/             iPhone/iPad app and web build (React Native + Expo), mock bridg
 tools/           Mac tools: deploy, bench control, direct probing, capture, BLE reader
 docs/protocol/   18R2 serial protocol; verified.md is what has been seen on hardware
 docs/            script CSV format, original investigation plan
-examples/        example script CSV
+examples/        example library, script CSV, import fixtures
+skills/          AI assistant skill for making library imports
 AGENTS.md        working notes and rules for anyone picking the project up
 ```
 
@@ -109,6 +110,11 @@ never touches hardware).
 | `probe.py` | Talk to the remote directly over the Mac's USB (read-only unless `--set`) |
 | `capture.py` | Passive, timestamped capture of the remote's serial link |
 | `ble_status.py` | Read the bridge's status over Bluetooth LE (needs `bleak`) |
+| `scenes.py` | The scene library on the bridge: stock, modules, inventory, scenes, shows; imports, CSV for a show |
+
+AI import: `skills/cobra-library` is a skill that teaches an AI assistant
+(Claude, ChatGPT and others) to turn an order sheet, wiring plan or show
+idea into a block to paste into the app. Install notes: [skills/README.md](skills/README.md).
 
 ## App
 

@@ -11,13 +11,19 @@
  *   again at once; otherwise stop and let the person choose.
  * - With nothing to send, the bridge's rev is checked now and then, and a
  *   newer document is fetched, so changes made elsewhere show up.
+ * - Every sync starts with GET /api/library/info: it carries the bridge's
+ *   fixed device id (newer firmware), which the copy on this device is kept
+ *   under (useLibrary moves an address-keyed copy there), and the rev.
+ * - A bridge rev lower than the one this copy was based on means the
+ *   bridge's store was wiped or replaced. Neither side is overwritten: the
+ *   engine stops and the person chooses (resolveWiped).
  */
 import type { LibraryClient, PutResult } from "../api/library";
 import { TransportError } from "../api/transport";
 import type { Library } from "./model";
 import type { StoredLibrary } from "../storage/library";
 import { emptyStored } from "../storage/library";
-import { findItem, ItemKey, rebase, resolve, sameItem } from "./sync";
+import { differingKeys, findItem, ItemKey, itemKeys, mergeStored, rebase, resolve, sameItem } from "./sync";
 
 export type Reach = "unknown" | "ok" | "unreachable" | "unsupported";
 
@@ -27,7 +33,18 @@ export interface Conflict {
   remoteRev: number;
 }
 
+/** The bridge's store is behind this copy: wiped or replaced. */
+export interface Wiped {
+  remote: Library;
+  remoteRev: number;
+  /** The rev this device's copy was based on. */
+  localRev: number;
+}
+
 export interface EngineState extends StoredLibrary {
+  /** The bridge's fixed id this copy is kept under; null for an address-keyed copy. */
+  device: string | null;
+  wiped: Wiped | null;
   loaded: boolean;
   busy: boolean;
   reach: Reach;
@@ -49,7 +66,23 @@ export const CHECK_MS = 5000;
 export const UNSUPPORTED_RETRY_MS = 30000;
 
 export class LibraryEngine {
-  state: EngineState = { ...emptyStored(), loaded: false, busy: false, reach: "unknown", error: null, refused: null, conflict: null };
+  state: EngineState = {
+    ...emptyStored(),
+    device: null,
+    wiped: null,
+    loaded: false,
+    busy: false,
+    reach: "unknown",
+    error: null,
+    refused: null,
+    conflict: null,
+  };
+  /**
+   * Called when the bridge reports a device id other than the one this copy
+   * is kept under. It should read the copy stored for that device and call
+   * adoptDevice with it (and move where edits are stored).
+   */
+  onDevice: ((device: string, previous: StoredLibrary & { device: string | null }) => Promise<void>) | null = null;
   private listeners = new Set<() => void>();
   private editedAt = 0;
   private lastAttempt = 0;
@@ -79,15 +112,39 @@ export class LibraryEngine {
   }
 
   /** Starts over with what the device had stored (new bridge address). */
-  load(stored: StoredLibrary, client: ClientLike) {
+  load(stored: StoredLibrary, client: ClientLike, device: string | null = null) {
     this.generation++;
     this.client = client;
     this.lastAttempt = 0;
-    this.state = { ...stored, loaded: true, busy: false, reach: "unknown", error: null, refused: null, conflict: null };
+    this.state = { ...stored, device, wiped: null, loaded: true, busy: false, reach: "unknown", error: null, refused: null, conflict: null };
     this.listeners.forEach((l) => l());
   }
 
-  /** Where edits are stored on the device (per bridge address). */
+  setDeviceHandler(h: LibraryEngine["onDevice"]) {
+    this.onDevice = h;
+  }
+
+  /** The stored part of the state (what persist gets). */
+  stored(): StoredLibrary {
+    const { local, base, baseRev, touched, syncedAt } = this.state;
+    return { local, base, baseRev, touched, syncedAt };
+  }
+
+  /**
+   * Switches to the copy kept for `device` (`atDevice`, null if none). From
+   * an address-keyed copy it is a migration: unsaved edits here are carried
+   * over (mergeStored). From another device's copy (a different bridge at
+   * this address) the other copy is simply left. Returns the new stored state.
+   */
+  adoptDevice(device: string, atDevice: StoredLibrary | null): StoredLibrary {
+    const current = this.stored();
+    const next = this.state.device === null ? mergeStored(current, atDevice) : (atDevice ?? emptyStored());
+    const switched = next !== current;
+    this.set({ ...next, device, ...(switched ? { conflict: null, wiped: null, refused: null } : {}) }, true);
+    return next;
+  }
+
+  /** Where edits are stored on the device (per bridge). */
   setPersist(persist: (s: StoredLibrary) => void) {
     this.persist = persist;
   }
@@ -112,7 +169,7 @@ export class LibraryEngine {
   /** Called every second or so: saves or checks when it is time. */
   tick() {
     const s = this.state;
-    if (!s.loaded || s.busy || s.conflict) return;
+    if (!s.loaded || s.busy || s.conflict || s.wiped) return;
     const now = this.now();
     const since = now - this.lastAttempt;
     const wait = s.reach === "unsupported" ? UNSUPPORTED_RETRY_MS : s.reach === "unreachable" ? RETRY_MS : 0;
@@ -128,13 +185,20 @@ export class LibraryEngine {
 
   /** Saves (or fetches) now. */
   async sync(): Promise<void> {
-    if (this.state.busy || this.state.conflict || !this.state.loaded) return;
+    if (this.state.busy || this.state.conflict || this.state.wiped || !this.state.loaded) return;
     const gen = this.generation;
     this.lastAttempt = this.now();
     this.set({ busy: true });
     try {
+      const info = await this.client.info();
+      if (gen !== this.generation) return;
+      if (info.device && info.device !== this.state.device) {
+        if (this.onDevice) await this.onDevice(info.device, { ...this.stored(), device: this.state.device });
+        else this.set({ device: info.device });
+        if (gen !== this.generation) return;
+      }
       if (this.pending) await this.push(gen);
-      else await this.pull(gen);
+      else await this.pull(gen, info.rev);
       if (gen === this.generation) this.set({ reach: "ok", error: null });
     } catch (e) {
       if (gen !== this.generation) return;
@@ -148,18 +212,14 @@ export class LibraryEngine {
     }
   }
 
-  private async pull(gen: number) {
-    const s = this.state;
-    if (s.baseRev !== null) {
-      const info = await this.client.info();
-      if (gen !== this.generation) return;
-      if (info.rev === this.state.baseRev) {
-        this.set({ syncedAt: this.now() }, true);
-        return;
-      }
+  private async pull(gen: number, infoRev: number) {
+    if (this.state.baseRev !== null && infoRev === this.state.baseRev) {
+      this.set({ syncedAt: this.now() }, true);
+      return;
     }
     const { lib, rev } = await this.client.get();
     if (gen !== this.generation) return;
+    if (this.checkWiped(lib, rev)) return;
     if (this.pending) return; // edited meanwhile: the next save rebases
     this.set({ local: lib, base: lib, baseRev: rev, syncedAt: this.now() }, true);
   }
@@ -195,6 +255,7 @@ export class LibraryEngine {
   private async fetchAndRebase(gen: number): Promise<boolean> {
     const { lib: remote, rev } = await this.client.get();
     if (gen !== this.generation) return false;
+    if (this.checkWiped(remote, rev)) return false;
     const s = this.state;
     const r = rebase(s.base, s.local, remote, s.touched);
     if (r.conflicts.length) {
@@ -205,6 +266,41 @@ export class LibraryEngine {
     const touched = s.touched.filter((k) => !sameItem(findItem(r.merged, k), findItem(remote, k)));
     this.set({ local: r.merged, base: remote, baseRev: rev, touched }, true);
     return touched.length > 0;
+  }
+
+  /**
+   * The bridge is at a lower rev than this copy was based on: its store was
+   * wiped or replaced. Stops for the person to choose, unless there is
+   * nothing on this side to lose (empty, or the same as the bridge's).
+   */
+  private checkWiped(remote: Library, rev: number): boolean {
+    const s = this.state;
+    if (s.baseRev === null || rev >= s.baseRev) return false;
+    const nothingHere = itemKeys(s.local).length === 0 || (s.touched.length === 0 && differingKeys(s.local, remote).length === 0);
+    if (nothingHere) {
+      this.set({ local: remote, base: remote, baseRev: rev, touched: [], syncedAt: this.now() }, true);
+      return true;
+    }
+    this.set({ wiped: { remote, remoteRev: rev, localRev: s.baseRev } });
+    return true;
+  }
+
+  /**
+   * After a wipe: "mine" puts this device's copy on the bridge (every item
+   * that differs from the bridge's is saved); "theirs" takes the bridge's
+   * document and drops this copy.
+   */
+  resolveWiped(choice: "mine" | "theirs") {
+    const w = this.state.wiped;
+    if (!w) return;
+    if (choice === "theirs") {
+      this.set({ local: w.remote, base: w.remote, baseRev: w.remoteRev, touched: [], wiped: null, syncedAt: this.now() }, true);
+    } else {
+      const touched = differingKeys(this.state.local, w.remote);
+      this.set({ base: w.remote, baseRev: w.remoteRev, touched, wiped: null }, true);
+    }
+    this.editedAt = 0;
+    void this.sync();
   }
 
   /** The person chose: keep mine, or take the bridge's (newer) version of the items in conflict. */

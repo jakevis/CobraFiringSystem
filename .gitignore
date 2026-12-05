@@ -12,3 +12,4 @@ reference/
 *.xapk
 __pycache__/
 .venv/
+dist/

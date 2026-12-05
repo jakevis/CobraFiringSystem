@@ -1,0 +1,223 @@
+{
+  "v": 1,
+  "modules": [
+    {
+      "channel": 0,
+      "type": "36M",
+      "name": "Front rail"
+    },
+    {
+      "channel": 2,
+      "type": "18M",
+      "name": "Back rail"
+    }
+  ],
+  "inventory": [
+    {
+      "id": "c0-1",
+      "channel": 0,
+      "cue": 1,
+      "name": "Red peony 30mm",
+      "duration_s": 2.5,
+      "wired": true
+    },
+    {
+      "id": "c0-2",
+      "channel": 0,
+      "cue": 2,
+      "name": "Green peony 30mm",
+      "duration_s": 2.5,
+      "wired": true
+    },
+    {
+      "id": "c0-3",
+      "channel": 0,
+      "cue": 3,
+      "name": "Gold willow 50mm",
+      "duration_s": 4,
+      "wired": true
+    },
+    {
+      "id": "c0-4",
+      "channel": 0,
+      "cue": 4,
+      "name": "Blue comet",
+      "duration_s": 3,
+      "wired": false
+    },
+    {
+      "id": "c0-5",
+      "channel": 0,
+      "cue": 5,
+      "name": "White strobe",
+      "duration_s": 6,
+      "notes": "loud"
+    },
+    {
+      "id": "c0-6",
+      "channel": 0,
+      "cue": 6,
+      "name": "Crackling mine",
+      "duration_s": 1.5
+    },
+    {
+      "id": "c1-1",
+      "channel": 1,
+      "cue": 1,
+      "name": "Silver fountain",
+      "duration_s": 20
+    },
+    {
+      "id": "c2-1",
+      "channel": 2,
+      "cue": 1,
+      "name": "25-shot cake",
+      "duration_s": 18
+    },
+    {
+      "id": "c2-18",
+      "channel": 2,
+      "cue": 18,
+      "name": "Salute",
+      "duration_s": 0.5
+    }
+  ],
+  "scenes": [
+    {
+      "id": "bridgetest",
+      "name": "BridgeTest",
+      "trigger_channel": 0,
+      "trigger_button": 1,
+      "return_channel": 0,
+      "events": [
+        {
+          "t": 100,
+          "channel": 0,
+          "cue": 1,
+          "note": "test A1"
+        },
+        {
+          "t": 200,
+          "channel": 0,
+          "cue": 2,
+          "note": "test A2"
+        },
+        {
+          "t": 350,
+          "channel": 1,
+          "cue": 1,
+          "note": "test B1"
+        },
+        {
+          "t": 500,
+          "channel": 2,
+          "cue": 1,
+          "note": "test 18M 1"
+        },
+        {
+          "t": 500,
+          "channel": 2,
+          "cue": 18,
+          "note": "test 18M 18"
+        }
+      ]
+    },
+    {
+      "id": "finale",
+      "name": "Finale",
+      "trigger_button": "STEP",
+      "return_channel": 0,
+      "events": [
+        {
+          "t": 0,
+          "channel": 0,
+          "cue": 3
+        },
+        {
+          "t": 150,
+          "channel": 0,
+          "cue": 4
+        },
+        {
+          "t": 150,
+          "channel": 0,
+          "cue": 5,
+          "note": "strobe with the comet"
+        },
+        {
+          "t": 400,
+          "channel": 2,
+          "cue": 1
+        },
+        {
+          "t": 2400,
+          "channel": 0,
+          "cue": 6
+        },
+        {
+          "t": 2450,
+          "channel": 2,
+          "cue": 18
+        }
+      ]
+    },
+    {
+      "id": "opener",
+      "name": "Opener",
+      "trigger_button": 2,
+      "return_channel": 0,
+      "events": [
+        {
+          "t": 0,
+          "channel": 0,
+          "cue": 1
+        },
+        {
+          "t": 50,
+          "channel": 0,
+          "cue": 2
+        },
+        {
+          "t": 100,
+          "channel": 0,
+          "cue": 3,
+          "note": "willow to close"
+        }
+      ]
+    }
+  ],
+  "shows": [
+    {
+      "id": "bench",
+      "name": "Bench test",
+      "scene_ids": [
+        "bridgetest"
+      ]
+    },
+    {
+      "id": "evening",
+      "name": "Evening show",
+      "scene_ids": [
+        "opener",
+        "bridgetest",
+        "finale"
+      ]
+    }
+  ],
+  "stock": [
+    {
+      "id": "bl-ss30-rp",
+      "name": "30mm Red Peony Single Shot",
+      "qty": 12,
+      "category": "single shot",
+      "calibre_mm": 30
+    },
+    {
+      "id": "rc-8-ball",
+      "name": "8 Ball Roman Candle",
+      "qty": 6,
+      "category": "roman candle",
+      "shots": 8
+    }
+  ]
+}

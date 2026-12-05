@@ -207,7 +207,11 @@ export function SaveState({ style }: { style?: StyleProp<ViewStyle> }) {
   let icon: keyof typeof Ionicons.glyphMap = "checkmark-circle-outline";
   let color: string = COLORS.text3;
   let text: string;
-  if (state.conflict) {
+  if (state.wiped) {
+    icon = "alert-circle-outline";
+    color = COLORS.warningText;
+    text = "The bridge's library was erased or replaced: choose below";
+  } else if (state.conflict) {
     icon = "git-compare-outline";
     color = COLORS.warningText;
     text = "Changed here and on the bridge: choose above";
@@ -255,10 +259,41 @@ export function SaveState({ style }: { style?: StyleProp<ViewStyle> }) {
   );
 }
 
-/** Shown while a save found the same item changed on the bridge. */
+const count = (lib: Library) => {
+  const n = lib.scenes.length;
+  const parts = [`${n} scene${n === 1 ? "" : "s"}`, `${lib.shows.length} show${lib.shows.length === 1 ? "" : "s"}`, `${lib.inventory.length} cue${lib.inventory.length === 1 ? "" : "s"}`];
+  if (lib.stock?.length) parts.push(`${lib.stock.length} stock item${lib.stock.length === 1 ? "" : "s"}`);
+  return parts.join(", ");
+};
+
+/** Shown when the bridge's store went back to an older rev (erased, or replaced from elsewhere). */
+function WipedBanner() {
+  const { state, resolveWiped } = useLibrary();
+  const w = state.wiped;
+  if (!w) return null;
+  return (
+    <View style={styles.conflict} accessibilityRole="alert">
+      <View style={styles.conflictHead}>
+        <Ionicons name="alert-circle-outline" size={20} color={COLORS.warningText} />
+        <Text style={styles.conflictTitle}>{"The bridge's library was erased or replaced"}</Text>
+      </View>
+      <Text style={styles.conflictText}>
+        The bridge now has an older or empty library ({count(w.remote)}). This device has {count(state.local)}. Nothing has been overwritten. Which one should
+        be kept?
+      </Text>
+      <View style={styles.stackButtons}>
+        <Button label="Put this device's copy on the bridge" icon="cloud-upload-outline" onPress={() => resolveWiped("mine")} style={styles.wide} />
+        <Button label="Use the bridge's" icon="cloud-download-outline" onPress={() => resolveWiped("theirs")} style={styles.wide} />
+      </View>
+    </View>
+  );
+}
+
+/** Shown while a save found the same item changed on the bridge, or the bridge's store went back. */
 export function ConflictBanner() {
   const { state, lib, resolveConflict } = useLibrary();
   const c = state.conflict;
+  if (state.wiped) return <WipedBanner />;
   if (!c) return null;
   const names = c.keys.map((k) => {
     const mine = describeKey(k, lib, c.remote);
@@ -384,6 +419,8 @@ export function CuePicker({
 
 const styles = StyleSheet.create({
   flex: { flex: 1, paddingHorizontal: SPACE.sm },
+  wide: { paddingHorizontal: SPACE.sm },
+  stackButtons: { gap: SPACE.sm },
   field: { gap: SPACE.xs },
   fieldLabel: { ...TYPE.caption, color: COLORS.text2 },
   fieldHint: { ...TYPE.caption, color: COLORS.text3, fontWeight: "400" },

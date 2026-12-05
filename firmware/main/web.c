@@ -372,8 +372,8 @@ static esp_err_t api_status_get(httpd_req_t *req)
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     chunk_ctx_t c = { .req = req, .failed = false };
     const esp_app_desc_t *app = esp_app_get_description();
-    api_status_lines(b.snap, bridge_now_ms(), app->project_name, bridge_version(), b.line, BLEJ_LINE_MAX + 1,
-                     send_chunk, &c);
+    api_status_lines(b.snap, bridge_now_ms(), app->project_name, bridge_version(), bridge_device_id(), b.line,
+                     BLEJ_LINE_MAX + 1, send_chunk, &c);
     api_free(&b);
     return end_chunks(req, &c);
 }

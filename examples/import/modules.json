@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "kind": "cobra-library-import",
+  "source": "New rail layout",
+  "modules": [
+    {
+      "channel": 0,
+      "type": "18M",
+      "name": "Front left"
+    },
+    {
+      "channel": 1,
+      "type": "36M",
+      "name": "Middle pair"
+    }
+  ]
+}
