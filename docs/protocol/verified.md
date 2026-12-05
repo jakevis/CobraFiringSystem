@@ -265,11 +265,17 @@ All with the remote in TEST, sent through the bridge.
   does not create a fired record. On 6.1.9 the 0x6B request takes a
   **one-byte** channel: `6b 00 02` was answered for channel 0. The layout of
   a non-empty reply is still to be confirmed after a real fire.
-- **Reboot (`24 24`) takes the remote off USB and it does not come back.**
-  It stopped enumerating at once and stayed absent for over 20 minutes,
-  through a clean restart and a full reset of the bridge. Do not use it as a
-  way to clear fired cues. What state it leaves the remote in is not yet
-  known.
+- **Reboot (`24 24`): effect not established.** After it was sent the
+  remote stopped enumerating and stayed absent for over 20 minutes, through
+  a clean restart and a full reset of the bridge. The owner then found the
+  remote's batteries dead; with fresh batteries it answered again at once.
+  So the one test cannot tell "the reboot opcode keeps the remote off USB"
+  from "the batteries died about then". Do not send it again except as a
+  deliberate test with fresh batteries and the owner at the remote, and do
+  not use it as a way to clear fired cues.
+- **The remote's battery level gave no warning.** It read 9 (P9) in the
+  last status before the remote died, and 9 again on fresh batteries. Do
+  not rely on it to show a low battery; what it measures is unknown.
 
 ## The remote and a restarting host
 

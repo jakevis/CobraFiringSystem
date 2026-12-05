@@ -40,8 +40,10 @@ Pairing and authentication belong in the final phone control channel.
 
 ## Never do
 
-- Send the remote reboot opcode **0x24**. The remote drops off USB and does
-  not come back without hands on it.
+- Send the remote reboot opcode **0x24**. The one time it was sent the
+  remote dropped off USB and needed hands on it. Its batteries were found
+  dead afterwards, so the cause is unproven; test it only on purpose, with
+  fresh batteries and the owner at the remote.
 - Send unknown or random bytes to the remote.
 - Send clear-scripts (**0x77**) unless the owner asks.
 - Flash or probe the wrong serial port. The ESP32 is USB `303A:1001`, the
@@ -133,6 +135,8 @@ hard way:
 - Continuity: bytes 6-8 of the module record, six cues each in the low bits,
   lowest first. Needs a real igniter; a wire short reads open.
 - Battery level is relative to the module's voltage setting.
+- The remote's own battery level read 9 right up to its batteries dying.
+  If the remote vanishes from USB, suspect its batteries first.
 - Reading a module's igniter setting at the module means pressing a button
   that changes it. Read it from the record (byte 13).
 - 0x23 (remote channel) and 0x27 (module mode) work on 6.1.9; 0x80/0x81

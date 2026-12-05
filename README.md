@@ -55,8 +55,8 @@ at its power-on ([docs/script-format.md](docs/script-format.md)).
 - The bridge's HTTP control path has **no authentication**. Use it only on a
   trusted network. Pairing and authentication belong in the final phone
   control channel.
-- Some remote messages are dangerous to send (the reboot opcode takes the
-  remote off USB until someone handles it). The list is in
+- Some remote messages are dangerous to send (after the reboot opcode the
+  remote was off USB until someone handled it). The list is in
   [AGENTS.md](AGENTS.md) under "Never do".
 
 ## Repository layout
