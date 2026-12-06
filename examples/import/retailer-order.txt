@@ -18,7 +18,7 @@ The answer:
   "stock": [
     {"id": "thunder-valley-500g-cake-36-shots", "name": "Thunder Valley 500g Cake 36 Shots", "qty": 6, "category": "cake", "shots": 36, "supplier": "Example Fireworks Outlet", "notes": "3 cases of 2", "price": 44.99},
     {"id": "compound-cake-200s-gold-willow-to-salute", "name": "Compound Cake 200s Gold Willow to Salute", "qty": 1, "category": "cake", "shots": 200, "compound": true, "supplier": "Example Fireworks Outlet", "notes": "one compound of 3 chained cakes; pieces not listed", "price": 149.99},
-    {"id": "bulk-shells-6-pack-1-75-in-canister", "name": "Bulk Shells 6 Pack 1.75 in Canister", "qty": 16, "per_pack": 6, "category": "shell", "calibre_mm": 44, "supplier": "Example Fireworks Outlet", "notes": "1 case of 16 packs; advertised 6 inch break", "price": 3.12}
+    {"id": "bulk-shells-1-75-in-canister", "name": "Bulk Shells 1.75 in Canister", "qty": 16, "per_pack": 6, "category": "shell", "calibre_mm": 44, "supplier": "Example Fireworks Outlet", "notes": "1 case of 16 packs; advertised 6 inch break", "price": 3.12}
   ]
 }
 ```

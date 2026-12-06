@@ -141,18 +141,35 @@ export function calibreFromText(text: string): number | null {
   return null;
 }
 
-/** Shot count from "25-shot", "100 Shot", "8 ball"; "single shot" = 1. Null when none. */
+/** "42s", "200s": a whole number with a bare "s". */
+const BARE_S = /\b(\d{1,4})\s?s\b/;
+
+/**
+ * A bare "NNs" is a shot count in cake names ("42s Blue Tail", "Compound
+ * Cake 200s", "Cake 49s Elegance"): when it leads the name, or the name says
+ * cake, compound, barrage or repeater. Elsewhere ("Fountain 20s") it is seconds.
+ */
+function bareSIsShots(t: string): boolean {
+  return /^\s*\d{1,4}\s?s\b/.test(t) || /\b(cake|compound|barrage|repeater)s?\b/.test(t);
+}
+
+/** Shot count from "25-shot", "100 Shot", "8 ball", a cake's "42s"; "single shot" = 1. Null when none. */
 export function shotsFromText(text: string): number | null {
   const t = text.toLowerCase();
   if (/\bsingle[- ]shot\b/.test(t)) return 1;
   const m = /\b(\d{1,4})\s*[- ]?\s*(?:shots?|balls?)\b/.exec(t);
-  return m ? Number(m[1]) : null;
+  if (m) return Number(m[1]);
+  const s = bareSIsShots(t) ? BARE_S.exec(t) : null;
+  return s ? Number(s[1]) : null;
 }
 
-/** Burn time in seconds from "45 sec", "30 seconds", "20s". Null when none. */
+/** Burn time in seconds from "45 sec", "30 seconds", and "20s" except where that is a cake's shot count. Null when none. */
 export function durationFromText(text: string): number | null {
-  const m = /\b(\d+(?:\.\d+)?)\s*(?:s|secs?|seconds?)\b/.exec(text.toLowerCase());
-  return m ? Number(m[1]) : null;
+  const t = text.toLowerCase();
+  const m = /\b(\d+(?:\.\d+)?)\s*(?:secs?|seconds?)\b/.exec(t);
+  if (m) return Number(m[1]);
+  const s = bareSIsShots(t) ? null : /\b(\d+(?:\.\d+)?)\s?s\b/.exec(t);
+  return s ? Number(s[1]) : null;
 }
 
 /** Fan / zipper cakes sweep their shots side to side. */

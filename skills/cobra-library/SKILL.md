@@ -34,24 +34,39 @@ specs are elsewhere. For **each** product, work through these until you
 have shots, duration, tube size (calibre), sections, effects, colours and
 breaks, or run out of places:
 
-1. **Search by the SKU** (the maker's code, without retailer suffixes such
-   as "-Case" or "-Set"), then by **maker + product name** ("Raccoon Dream
-   Weaver 84 shot"). When the order has no product links, work out the
-   page from the name or the URL slug, or search for it.
-2. **The maker's own catalogue**, which usually has the full effect text,
+1. **Search by the item code** (without retailer suffixes such as "-Case"
+   or "-Set"), then by **maker + product name** ("Raccoon Dream Weaver 84
+   shot"). If the shop's code and the maker's code differ, search both.
+   When the order has no product links, work out the page from the name or
+   the URL slug, or search for it.
+2. **The shop's own site.** Many shops have a search page (often
+   `/search.php?q=<code>` or `/search?q=<code>`), and product pages often
+   follow a pattern you can guess from the code or the name.
+3. **The maker's own catalogue**, which usually has the full effect text,
    shot count, duration and tube size. Examples: Raccoon
    (raccoonfireworksusa.com/1-4g-pro), Sunwing
    (sunwingfireworks.com/product/<sku>), Dominator
    (dominatorfireworks.com/fireworks-info.html). The maker is often in the
    product name or the retailer's "brand" field.
-3. **Wholesale price lists**, often PDFs or shared spreadsheets, which list
-   tube size, shots and duration per SKU.
-4. **Other retailers' listings of the same SKU**; one of them often copies
+4. **Distributor catalogues and wholesale price lists**, often
+   PDFs or shared spreadsheets, which list tube size, shots and duration
+   per code.
+5. **Other retailers' listings of the same item**; one of them often copies
    the maker's description.
-5. **An archived copy** (for example the Wayback Machine) when the maker's
-   page errors or has moved.
-6. **YouTube demo videos**: titles and descriptions often carry the
-   maker's own effect text and the duration.
+6. **An archived copy** (web.archive.org/web/*/<page address>) when a page
+   errors or has moved.
+7. **YouTube demo videos**: read the **description** (often the maker's
+   own effect text). A title is a weak source.
+
+A chat in a browser may have fewer tools (no page fetch, no archive, no
+video descriptions). Do what you can, and mark in `notes` and the summary
+what you could not confirm.
+
+**When sources disagree**, trust them in this order: the item's own label
+or box; the maker's catalogue or spec page; a distributor or dealer list;
+a retailer's page; a demo video's description, then its title. A search
+result snippet alone (the page itself not opened) is weak: use it only
+with "unconfirmed" in `notes`.
 
 Take only what a source **states**. Put the source (the site's name, e.g.
 "maker's catalogue", "wholesale list", "demo video") and anything you
@@ -97,18 +112,18 @@ import. (Without it the app uses the person's only show, or asks them.)
 
 | Field | Required | Value |
 |---|---|---|
-| `id` | yes | Unique within stock. A lowercase slug: from the SKU / item code if there is one (`BL-C25-GW` -> `bl-c25-gw`), else from the name (`25 Shot Gold Willow Cake` -> `25-shot-gold-willow-cake`). Only a-z, 0-9 and dashes. |
-| `name` | yes | The product name, cleaned up (see the text rule). |
-| `qty` | no | Whole number, 0 or more: the number of **pieces** owned (absent means 1). See "Quantities". |
+| `id` | yes | Unique within stock. A lowercase slug: from the `sku` if there is one (`BL-C25-GW` -> `bl-c25-gw`), else from the name (`25 Shot Gold Willow Cake` -> `25-shot-gold-willow-cake`). Only a-z, 0-9 and dashes. If the person's library already has this item under another id, keep that id. |
+| `name` | yes | The product name, cleaned up (see the text rule). For shells in packs, name the shell, not the pack: "Double Break Shells (WPL175CS-04)", not "... 6 Pack" (the app shows "16 packs of 6" itself). |
+| `qty` | no | Whole number, 0 or more: the number of **pieces** owned (absent means 1), or of **packs** when `per_pack` is set. See "Quantities". |
 | `category` | no | One of: cake, single shot, comet, mine, fountain, rocket, roman candle, shell, wheel, novelty, other. Leave it out when none clearly fits. |
-| `duration_s` | no | Seconds, a number. Only when the sheet or the product name states it. |
+| `duration_s` | no | Seconds, a number. Only from a stated duration ("20 sec", "duration 35s" in a spec). A demo video's length is not it (intros, outros, several items in one video). |
 | `shots` | no | Whole number 1 or more. Only when stated ("25 Shot", "10 Ball"). |
-| `calibre_mm` | no | Millimetres, above 0. Only when stated; convert inches (1.2" = 30 mm, 1.5" = 38 mm, 1.75" = 44 mm, 2" = 50 mm, 3" = 75 mm). A product-family code that names the size counts as inferred from the family: "WPL175CS" (a 1.75" canister line) gives 44, with "calibre inferred from the 175 family code" in `notes`. |
+| `calibre_mm` | no | Millimetres, above 0. Only when stated; convert inches (0.8" = 20 mm, 1" = 25 mm, 1.2" = 30 mm, 1.5" = 38 mm, 1.75" = 44 mm, 2" = 50 mm, 3" = 75 mm). A product-family code that names the size counts as inferred from the family: "WPL175CS" (a 1.75" canister line) gives 44, with "calibre inferred from the 175 family code" in `notes`. |
 | `supplier` | no | The seller's name if the sheet shows it. |
-| `sku` | no | The maker's item code as on the sheet, without retailer suffixes such as "-Case", "-Set" or "-CS6" pack markers added by the shop ("RC1234-Case" -> "RC1234"). |
+| `sku` | no | The item code as on the order or receipt, without retailer suffixes such as "-Case", "-Set" or "-CS6" pack markers added by the shop ("RC1234-Case" -> "RC1234"). Never cut inside the maker's own code ("WPL175CS-04" stays whole). When the shop's code and the maker's code differ (shop PCS004, maker WPL175CS-04), `sku` is the shop's code (it is what the receipt shows) and the maker's code goes in the name or `notes`. |
 | `notes` | no | Short, only when useful ("back ordered", "pack of 12"). |
 | `price` | no | A number per piece, if the sheet shows prices, rounded to cents, no currency sign. When the line shows "N ×" and a line total, price = total / (N x units per case x `per_pack`); otherwise the unit price divided by the pieces it buys. Order-wide discounts are not applied. Say how you worked it out in the summary. |
-| `per_pack` | no | Whole number 1 or more. For any pack whose pieces are fired **one per cue**: a box of shells (identical or assorted, contents known or not), a pack of single shots. Then `qty` counts packs and the app counts `qty` x `per_pack` pieces. Not for a compound or a cake. See "Shell boxes". |
+| `per_pack` | no | Whole number 1 or more. Only for a box of shells fired one per cue (identical or assorted, contents known or not). Then `qty` counts boxes bought and pieces owned = `qty` x `per_pack` (16 packs of 6 = 96 shells); the app counts shells one by one. Not for single shots (multiply into `qty`, as in the worked example), cakes or compounds. See "Shell boxes". |
 | effect fields | no | `colours`, `burst`, `rising`, `pattern`, `breaks`, `height_m`, `segments`, `variants`: what the firework looks like, for the app's preview. See "Effect fields". |
 
 #### Effect fields (all optional, only what the sheet or name states)
@@ -120,10 +135,10 @@ allowed but only warned about, and the preview then ignores them.
 | Field | Value |
 |---|---|
 | `colours` | A list from: red, green, blue, gold, silver, white, purple, orange, pink, yellow, aqua. |
-| `burst` | One word or a list (a list alternates shot by shot) from: peony, chrysanthemum, willow, palm, crossette, strobe, crackle, ring, salute, crown, nishiki, lace, time rain, coconut. "brocade" and "kamuro" are written `willow`, "report" `salute`. |
+| `burst` | One word or a list from: peony, chrysanthemum, willow, palm, crossette, strobe, crackle, ring, salute, crown, nishiki, lace, time rain, coconut. A list means shots that **alternate** (one shot willow, the next crackle), never two effects at once. Other words: see "Effect words". |
 | `rising` | What it shows on the way up: none, tail, crackling tail, whistle, coconut tail. |
 | `pattern` | Cakes only: straight, fan, zipper, v. |
-| `breaks` | Multi-break shells (and cakes whose every shot breaks more than once): a list of 1 to 3 objects in the order they burst, each with its own `burst` and `colours`: `[{"burst": "peony", "colours": ["blue"]}, {"burst": "crown", "colours": ["gold"]}]`. When `breaks` is given, leave the item's own `burst` and `colours` out. |
+| `breaks` | Multi-break shells (and cakes whose every shot breaks more than once): a list of 1 to 3 objects in the order they burst, one after another (not at once), each with its own `burst` and `colours`: `[{"burst": "peony", "colours": ["blue"]}, {"burst": "crown", "colours": ["gold"]}]`. When `breaks` is given, leave the item's own `burst` and `colours` out. |
 | `height_m` | Break height in metres, only when the label states it (convert feet: 1 ft = 0.3048 m). |
 | `segments` | Sections of a cake in firing order (one cake with several effect sections, or a compound's chained cakes), see below. |
 | `variants` | Shell boxes with known contents, see "Shell boxes and assortments". |
@@ -150,17 +165,20 @@ source says. Two kinds:
 
 - **A compound cake**: 2 or 3 separate cakes chained together and fired
   from one cue as one unit. Mark it with `"compound": true` (the app also
-  takes the word "Compound" in the name). "Case of 3" or "3 pieces" in a
-  compound's name means the three chained cakes of one compound, not three
-  compounds. So:
-  - `qty` counts whole compounds (each goes on one cue); a single
-    "Compound Cake - 200s ... (Case of 3)" is `qty` 1.
+  takes the word "Compound" in the name). Only "Compound" or "chained"
+  makes a product a compound. On a compound, "Case of 2", "Case of 3" or
+  "3 pieces" means its chained cakes, not several compounds. So:
+  - `qty` counts whole compounds (each goes on one cue, and counts as one
+    piece); a single "Compound Cake - 200s ... (Case of 3)" is `qty` 1.
+    Never multiply `qty` by the number of cakes.
   - `shots` is the total across all the cakes (200). Shots implied by the
     SKU ("S70X2" = 2 cakes of 70) are inferred: use them and say so in
     `notes`.
   - `segments` lists the cakes in firing order, 2 or 3 of them, **when they
-    are known**. When they are not, leave `segments` out; item-level
-    `burst` and `colours` may then give the overall look.
+    are known**. When only their shot counts are known ("50 + 48 + 50"),
+    give segments with just `name` ("cake 1") and `shots`, no invented
+    effects; the item-level `burst` and `colours` then apply to all. When
+    nothing is known, leave `segments` out.
   - No `per_pack` for a compound.
 
 ```
@@ -176,19 +194,26 @@ source says. Two kinds:
 Any box of shells fired one per cue (a 6-pack of identical canisters, or
 24 shells in 4 kinds) is one stock item with:
 
-- `category` "shell", `qty` the number of boxes, `per_pack` the shells in
-  each box (24). The app then counts 24 shells used or left, not one box.
-  Use `per_pack` even when you cannot tell whether the shells differ.
+- `category` "shell", `qty` the number of boxes bought, `per_pack` the
+  shells in each box (24). Shells owned = `qty` x `per_pack`. Use `per_pack` even
+  when you cannot tell whether the shells differ.
+- A `name` for the shell, without the pack size ("6 inch Assorted Shells",
+  not "... 24 pack").
 - The box's `calibre_mm` when stated (or inferred from a family code, see
   the table).
 - `variants`, **only when the contents are known**: one object per kind
   of shell, each with a `name` (required, unique within the item) and its
   effect fields (`burst`, `colours`, `rising`, `breaks`); `calibre_mm` and
   `height_m` may differ per kind. Contents unknown: no `variants` (and no
-  guessing them). This rule wins over the "Assortments" rule below.
+  guessing them). When the maker shows more designs than a box holds (8
+  designs, 6 per box) and no source says which are in it, give no
+  `variants` (or only the ones a source confirms) and say so in `notes`.
+  When the designs number exactly the box size, list them and put "one of
+  each assumed" in `notes`. This rule wins over the "Assortments" rule
+  below.
 
 ```
-{"id": "assort-6in-24", "name": "6 inch Assorted Shells 24 pack", "qty": 1, "per_pack": 24, "category": "shell", "calibre_mm": 44, "notes": "advertised 6 inch break; 1.75 inch canister shells",
+{"id": "6-inch-assorted-shells", "name": "6 inch Assorted Shells", "qty": 1, "per_pack": 24, "category": "shell", "calibre_mm": 44, "notes": "advertised 6 inch break; 1.75 inch canister shells",
  "variants": [
    {"name": "Red peony to gold", "burst": "peony", "colours": ["red", "gold"]},
    {"name": "Double break green ring", "breaks": [{"burst": "ring", "colours": ["green"]}, {"burst": "strobe", "colours": ["white"]}]},
@@ -281,7 +306,8 @@ already in the person's app.
   "Gold, Red Peony" -> "Gold and Red Peony"; `12" Wheel` -> "12 inch
   Wheel"; "Cake, 25 shot" -> "Cake 25 shot". Plain ASCII where you can
   (the remote's display shows little else): "é" -> "e", "×" -> "x".
-- **Quantities from the sheet.** `qty` is pieces. If the sheet orders
+- **Quantities from the sheet.** `qty` is pieces (boxes for shells with
+  `per_pack`). If the sheet orders
   cases or packs and states the pack size ("4 cases, 6 per case", "Pack of
   12"), multiply and say so in the summary; keep the pack size in `notes`.
   If the pack size is not stated, use the number on the sheet as written
@@ -291,29 +317,58 @@ already in the person's app.
   quantity 3 is cases x units: `qty` 6 cakes. When the product itself is a
   pack ("Bulk Shells - 6 Pack ...", "Pack of 24") and the line says "1 Case
   (16 Units)", each unit is one pack: `qty` 16 packs with `per_pack` 6 (96
-  shells) when the shells are fired one per cue. A compound's "(Case of
-  3)" in the product name is still one compound (`qty` 1 per compound
-  ordered). Ask only if it is genuinely unclear.
+  shells) when the shells are fired one per cue. "(Case of N)" in a
+  cake's name: multiply by N only when the line sells the case (the option
+  or unit says Case, or the price is clearly a case price): `qty` = cases x
+  N. If the option says Each or already gives units, do not multiply
+  again. On a compound it is the chained cakes (see "A compound cake").
+  Ask if it is unclear.
 - **Never guess numbers.** `duration_s`, `shots` and `calibre_mm` only
   when the sheet, the product name or a researched source states them. A
   30 mm single shot states `calibre_mm` 30 and `shots` 1; "Silver
   Fountain" states nothing.
-- **Shots in a name:** "49s", "200s", "36 Shot", "25 Shots", "10 Ball"
-  are the shot count (`shots` 49, 200, 36, 25, 10).
-- **Effect words** to the fields' vocabulary (use only what a source
-  states):
+- **Shots in a name:** "42s", "200s", "36 Shot", "25 Shots", "10 Ball"
+  are the shot count (`shots` 42, 200, 36, 25, 10), never seconds.
+- **Effect words** in a maker's effect description (not words in a
+  product's name, such as "Thunder Valley") to the fields' vocabulary (use
+  only what a source states; write only the vocabulary word in the field):
+  - `peony`: star, stars, dahlia, colour dahlia, plum blossom (with "plum
+    blossom" in `notes`). Bare "plum" is a colour: `colours` ["purple"].
+  - `chrysanthemum`: chrys, mum. `crown`: crown; "brocade crown" is
+    `crown` with `colours` ["gold"].
+  - `willow`: brocade, kamuro, horsetail, golden rain, laser willow;
+    "crackling willow" is `willow` with "crackling" in `notes`.
+  - `strobe`: glitter, flash, twinkle, flitter, blinking.
+  - `crackle`: crackling, dragon eggs. `salute`: report, trueno, thunder,
+    bang.
+  - No good match (fish, bees, whistling bees, falling leaves, spinners):
+    use the shot's other burst if it has one, else leave `burst` out; put
+    the word in `notes`.
+  - Not a burst: "mine" (stars from the ground), "comet" (a star with a
+    tail, no break), "pearl" (a plain star, no tail, no break). A whole
+    item of them is `category` "mine" or "comet". Inside a cake, put the
+    word only in that section's `name` ("comet finale"), never in the
+    item's `name` or `notes` (the app then shows the whole cake as
+    comets), and give colours.
+  - "Tail", "tiger tail": `rising` "tail"; "whistling": `rising` "whistle".
+  - Pattern words: "wave", "sweep", "multi angle": `fan`; "W shape" or "V
+    shape": `v`; "I" or "straight up": `straight`; mixed shapes ("multi
+    shape", "IFW" = I, fan and W): `fan`, or leave `pattern` out.
   - "Ti", "titanium" (silver or white sparks): `colours` ["silver"].
-  - "star", "stars", "dahlia": `burst` "peony".
-  - "brocade crown": `burst` "crown" with `colours` ["gold"].
-  - "pigeon blood": `colours` ["red"].
-  - "multi shape" or "multi angle": `pattern` "fan", or leave `pattern` out.
+    "Pigeon blood": `colours` ["red"].
   - "colour", "color", "multi colour" without naming colours: leave
     `colours` out.
-  - "X with Y centre" or "pistil": `colours` [X, Y] (the outer colour
-    first); the preview shows both colours mixed, not a centre.
-  - "crackling willow": `burst` "willow" with "crackling" in `notes`; the
-    preview shows a plain willow. A cake alternating willow and crackle
-    shots is `burst` ["willow", "crackle"].
+  - "X with Y centre" or "pistil": on a shell or variant, `colours` [X,
+    Y] (the outer colour first; the preview mixes them). On a cake or a
+    section, `colours` [X] and the centre in `notes` (cake colours change
+    shot by shot).
+  - **Two effects in one break** (willow with strobe in the same burst):
+    the fields cannot show both at once. Give `burst` the main one (named
+    first, usually the bigger) and name the other in `notes` ("willow with
+    white strobe in the same break"). On a shell or variant, also add the
+    other's colour to `colours`; on a cake or section, keep only the main
+    effect's colours. Not a `burst` list (that alternates shots) and not
+    `breaks` (those burst one after another).
 - **One item per product.** If the same product appears on two lines, give
   one stock item with the quantities added, and say so.
 - **Assortments** of mixed kinds of fireworks (a "finale box", a "variety
@@ -322,12 +377,9 @@ already in the person's app.
   be listed separately if the person gives them. A box of **shells** is
   never this: it is "Shell boxes and assortments" (`category` "shell",
   `per_pack`, `variants` only when known).
-- **Compounds**: "Compound", "chained", "Case of 3" on one product is one
-  compound per cue: `qty` compounds, `"compound": true`, `shots` the
-  total, `segments` the cakes when known. Never multiply `qty` by the
-  number of cakes.
-- **Names:** clean them up but keep pack codes and sizes ("6 Pack",
-  "S70X2"); drop retailer noise ("Buy Cases and Save", "Free Shipping").
+- **Names:** clean them up but keep codes ("S70X2", a maker's code), and
+  drop the pack size from shells sold in packs (it is `per_pack`); drop
+  retailer noise ("Buy Cases and Save", "Free Shipping").
   "(No Tubes)" leaves the name and becomes a note: "no tubes: needs 1.75in
   mortars" (with the calibre the product states).
 - **No item code:** the id comes from the name, and `sku` is left out.
@@ -401,12 +453,14 @@ Run through this list every time:
 3. Every id is a lowercase slug, unique in its section, and comes from the
    SKU or name.
 4. No commas, double quotes or line breaks inside any text value.
-5. Every `qty` is a whole number of pieces, taken from the sheet (packs
+5. Every `qty` is a whole number of pieces (packs for items with
+   `per_pack`), taken from the sheet (packs
    multiplied only when the pack size is stated; case lines are cases x
    units); every line of fireworks on the sheet is there once; fees and
    supplies are out and listed as left out.
 6. `duration_s`, `shots`, `calibre_mm` and every effect field only where
-   stated (by the sheet or a source named in `notes`; 1.4G "6 inch" shells
+   stated (by the sheet or a source named in `notes`; no video length as
+   `duration_s`; 1.4G "6 inch" shells
    are 44 mm at most, never 150); compounds are `qty` compounds with
    `"compound": true` (and `segments` when the cakes are known); a cake
    with effect sections has `segments` and no `compound`; shell boxes are

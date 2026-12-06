@@ -190,8 +190,8 @@
           "id": "c0-3",
           "channel": 0,
           "cue": 3,
-          "name": "6 inch Assorted Shells 24 pack",
-          "stock_id": "assort-6in-24",
+          "name": "6 inch Assorted Shells",
+          "stock_id": "6-inch-assorted-shells",
           "variant": "Double break green ring",
           "position_id": "centre"
         },
@@ -199,8 +199,8 @@
           "id": "c0-5",
           "channel": 0,
           "cue": 5,
-          "name": "6 inch Assorted Shells 24 pack",
-          "stock_id": "assort-6in-24",
+          "name": "6 inch Assorted Shells",
+          "stock_id": "6-inch-assorted-shells",
           "notes": "the time rain one"
         },
         {
@@ -290,8 +290,8 @@
       ]
     },
     {
-      "id": "assort-6in-24",
-      "name": "6 inch Assorted Shells 24 pack",
+      "id": "6-inch-assorted-shells",
+      "name": "6 inch Assorted Shells",
       "qty": 1,
       "per_pack": 24,
       "category": "shell",

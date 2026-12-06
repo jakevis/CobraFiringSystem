@@ -20,7 +20,7 @@
        {"name": "nishiki and chrysanthemum", "shots": 70, "burst": ["nishiki", "chrysanthemum"], "colours": ["gold", "silver"], "pattern": "zipper"},
        {"name": "lace and salute finale", "shots": 60, "burst": ["lace", "salute"], "colours": ["white"], "pattern": "v"}
      ]},
-    {"id": "assort-6in-24", "name": "6 inch Assorted Shells 24 pack", "qty": 1, "per_pack": 24, "category": "shell", "calibre_mm": 44, "notes": "advertised 6 inch break; 1.75 inch canister shells",
+    {"id": "6-inch-assorted-shells", "name": "6 inch Assorted Shells", "qty": 1, "per_pack": 24, "category": "shell", "calibre_mm": 44, "notes": "advertised 6 inch break; 1.75 inch canister shells",
      "variants": [
        {"name": "Red peony to gold", "burst": "peony", "colours": ["red", "gold"]},
        {"name": "Double break green ring", "breaks": [{"burst": "ring", "colours": ["green"]}, {"burst": "strobe", "colours": ["white"]}]},
@@ -32,8 +32,8 @@
   ],
   "inventory": [
     {"id": "c2-1", "channel": 2, "cue": 1, "name": "Compound Cake 200s Gold Willow to Salute Finale", "stock_id": "compound-200"},
-    {"id": "c0-3", "channel": 0, "cue": 3, "name": "6 inch Assorted Shells 24 pack", "stock_id": "assort-6in-24", "variant": "Double break green ring", "position_id": "centre"},
-    {"id": "c0-5", "channel": 0, "cue": 5, "name": "6 inch Assorted Shells 24 pack", "stock_id": "assort-6in-24", "notes": "the time rain one"},
+    {"id": "c0-3", "channel": 0, "cue": 3, "name": "6 inch Assorted Shells", "stock_id": "6-inch-assorted-shells", "variant": "Double break green ring", "position_id": "centre"},
+    {"id": "c0-5", "channel": 0, "cue": 5, "name": "6 inch Assorted Shells", "stock_id": "6-inch-assorted-shells", "notes": "the time rain one"},
     {"id": "c2-18", "channel": 2, "cue": 18, "name": "75mm double break shell", "stock_id": "dbl-75"}
   ]
 }
