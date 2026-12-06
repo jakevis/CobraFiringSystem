@@ -4,7 +4,7 @@
  * and burn time from the words in its name and notes. Pure, no React.
  * The rules are written up in docs/simulation.md.
  */
-import type { Burst, ColourName, Delivery } from "./types";
+import type { Burst, ColourName, Delivery, Pattern, Rising } from "./types";
 
 export const COLOUR_HEX: Record<ColourName, string> = {
   red: "#ff3b2f",
@@ -92,11 +92,12 @@ export function deliveryFromText(text: string): Delivery | null {
 // ---------------------------------------------------------------- burst
 
 const BURST_WORDS: [RegExp, Burst][] = [
+  [/\btime[- ]?rain\b/, "timerain"],
   [/\bcrossettes?\b|\bcross\b/, "crossette"],
-  [/\b(willow|horsetail|kamuro|brocade|rain)s?\b/, "willow"],
-  [/\bpalms?\b/, "palm"],
-  [/\b(chrysanthemum|chrys|mum)s?\b/, "chrysanthemum"],
-  [/\b(strobe|strobing|glitter|twinkl\w*|blink\w*|flash)\b/, "strobe"],
+  [/\b(willow|horsetail|kamuro|brocade|nishiki|rain)s?\b/, "willow"],
+  [/\b(palm|coconut)s?\b/, "palm"],
+  [/\b(chrysanthemum|chrys|mum|crown)s?\b/, "chrysanthemum"],
+  [/\b(strobe|strobing|glitter|twinkl\w*|blink\w*|flash|lace)\b/, "strobe"],
   [/\b(crackl\w*|dragon eggs?)\b/, "crackle"],
   [/\b(salute|report|bang|thunder|boom)s?\b/, "report"],
   [/\b(ring|halo|heart)s?\b/, "ring"],
@@ -162,4 +163,75 @@ export function isFan(text: string): boolean {
 /** Cake shots that rise as comets (no break), e.g. "Gold comet cake". */
 export function isCometShots(text: string): boolean {
   return /\b(comet|meteor)s?\b/i.test(text);
+}
+
+// ---------------------------------------------------------------- explicit stock fields
+
+const COLOUR_SET = new Set(Object.keys(COLOUR_HEX));
+
+/** A stock item's `colours` (or a break's): the known names in order, lower case. Null when absent, not a list or none known. */
+export function coloursFromField(v: unknown): ColourName[] | null {
+  if (!Array.isArray(v)) return null;
+  const out: ColourName[] = [];
+  for (const c of v) {
+    const n = typeof c === "string" ? c.trim().toLowerCase() : "";
+    if (COLOUR_SET.has(n) && !out.includes(n as ColourName)) out.push(n as ColourName);
+  }
+  return out.length ? out : null;
+}
+
+const BURST_FIELD: Record<string, Burst> = {
+  peony: "peony",
+  chrysanthemum: "chrysanthemum",
+  willow: "willow",
+  brocade: "willow",
+  palm: "palm",
+  crossette: "crossette",
+  strobe: "strobe",
+  crackle: "crackle",
+  ring: "ring",
+  salute: "report",
+  report: "report",
+  crown: "chrysanthemum",
+  nishiki: "willow",
+  kamuro: "willow",
+  lace: "strobe",
+  "time rain": "timerain",
+  coconut: "palm",
+};
+
+/** A stock item's `burst` (or a break's). Null when absent or not a known word. */
+export function burstFromField(v: unknown): Burst | null {
+  return typeof v === "string" ? (BURST_FIELD[v.trim().toLowerCase()] ?? null) : null;
+}
+
+const RISING_FIELD: Record<string, Rising> = { none: "none", tail: "tail", "crackling tail": "crackle", whistle: "whistle", "coconut tail": "coconut" };
+
+/** A stock item's `rising`. Null when absent or not a known word. */
+export function risingFromField(v: unknown): Rising | null {
+  return typeof v === "string" ? (RISING_FIELD[v.trim().toLowerCase()] ?? null) : null;
+}
+
+/** `burst` as one word or a list (alternated shot by shot): the known ones in order. Null when none known. */
+export function burstsFromField(v: unknown): Burst[] | null {
+  const out: Burst[] = [];
+  for (const w of Array.isArray(v) ? v : [v]) {
+    const b = burstFromField(w);
+    if (b && !out.includes(b)) out.push(b);
+  }
+  return out.length ? out : null;
+}
+
+const PATTERN_FIELD: Record<string, Pattern> = { straight: "straight", fan: "fan", zipper: "zipper", v: "v" };
+
+/** A cake's `pattern`. Null when absent or not a known word. */
+export function patternFromField(v: unknown): Pattern | null {
+  return typeof v === "string" ? (PATTERN_FIELD[v.trim().toLowerCase()] ?? null) : null;
+}
+
+/** Pattern from words: zipper, V / W shape, fan / sweep. Null when none. */
+export function patternFromText(text: string): Pattern | null {
+  if (/\bzipper\b/i.test(text)) return "zipper";
+  if (/\b[vw][- ](shape|pattern)\b/i.test(text)) return "v";
+  return isFan(text) ? "fan" : null;
 }

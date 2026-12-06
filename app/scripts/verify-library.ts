@@ -15,9 +15,20 @@ import type { BridgeStatus } from "../src/api/status";
 import type { Script } from "../src/api/scripts";
 import type { ModuleMsg } from "../src/api/types";
 import { channelInfos, plannedFromLive } from "../src/library/channels";
-import { emptyLibrary, Library, moduleAt, moduleOverlaps, parseLibrary, plannedModules, removedChannels, removeModule, removeScene, Scene, setScene, sortedEvents } from "../src/library/model";
+import { calibreText, lengthText, lengthValue, M_PER_FT, parseLength } from "../src/lib/units";
+import { validateLibrary } from "../src/library/validate";
+import {
+  cuePosition,
+  movePosition,
+  pickVariant,
+  positionUses,
+  removePosition,
+  setModulePosition,
+  stockUsage,
+} from "../src/library/model";
+import { applyView, editShow, isCompound, emptyLibrary, Library, moduleAt, moduleOverlaps, newShow, parseLibrary, plannedModules, removedChannels, removeModule, removeScene, removeStockItem, Scene, setScene, setShow, showView, sortedEvents, stockUsageByShow } from "../src/library/model";
 import { compareWithRemote } from "../src/library/remoteCheck";
-import { invKey, mergeStored, rebase, resolve, sceneKey, stableStringify } from "../src/library/sync";
+import { describeKey, differingKeys, invKey, mergeStored, mposKey, posKey, posOrderKey, rebase, resolve, sceneKey, showKey, stableStringify } from "../src/library/sync";
 import { emptyStored, StoredLibrary } from "../src/storage/library";
 
 let pass = 0;
@@ -151,8 +162,10 @@ check("time: bad", [parseTimeInput("x"), parseTimeInput("1.234"), parseTimeInput
 {
   const raw = { v: 1, extra: { x: 1 }, inventory: [{ id: "i", channel: 0, cue: 1, name: "P", color: "red" }, 5], scenes: [{ id: "s", name: "S", trigger_button: 1 }], shows: [] };
   const lib = parseLibrary(raw);
-  check("parse: unknown fields kept", [lib.extra, lib.inventory[0].color], [{ x: 1 }, "red"]);
-  check("parse: non-objects dropped, events defaulted", [lib.inventory.length, lib.scenes[0].events], [1, []]);
+  const inv0 = lib.shows[0]?.inventory ?? [];
+  check("parse: unknown fields kept (old inventory moved into a default show)", [lib.extra, inv0[0]?.color], [{ x: 1 }, "red"]);
+  check("parse: non-objects dropped, events defaulted", [inv0.length, lib.scenes[0].events, lib.inventory], [1, [], []]);
+  check("parse: default show", [lib.shows[0].id, lib.shows[0].name, lib.shows[0].scene_ids], ["main", "Main show", []]);
   check("parse: junk", parseLibrary("nope"), emptyLibrary());
   check("stable stringify ignores key order", stableStringify({ b: 1, a: [1, { d: 1, c: 2 }] }), stableStringify({ a: [1, { c: 2, d: 1 }], b: 1 }));
 }
@@ -176,6 +189,108 @@ check("time: bad", [parseTimeInput("x"), parseTimeInput("1.234"), parseTimeInput
   check("rebase: local delete applied", r3.merged.scenes.map((s) => s.id), ["s2"]);
   const r4 = rebase(base, local, { ...base, scenes: [s2] }, [sceneKey("s1")]);
   check("rebase: edited here, deleted there is a conflict", r4.conflicts, ["scene:s1"]);
+}
+
+// ---------------------------------------------------------------- cue maps per show
+
+{
+  // migration: the old global cue map goes into every show; old files load
+  const old = {
+    v: 1,
+    inventory: [{ id: "i1", channel: 0, cue: 1, name: "Cake", position_id: "p1" }],
+    positions: [{ id: "p1", name: "Left", x_m: -10 }],
+    modules: [{ channel: 0, type: "18M", position_id: "p1" }],
+    stock: [{ id: "st1", name: "Cake", qty: 2 }],
+    scenes: [],
+    shows: [
+      { id: "a", name: "A", scene_ids: [] },
+      { id: "b", name: "B", scene_ids: [] },
+    ],
+  };
+  const lib = parseLibrary(old);
+  check("migrate: each show gets the cue map", lib.shows.map((x) => [x.inventory?.length, x.positions?.length, x.module_positions]), [
+    [1, 1, [{ channel: 0, position_id: "p1" }]],
+    [1, 1, [{ channel: 0, position_id: "p1" }]],
+  ]);
+  check("migrate: legacy fields emptied", [lib.inventory, "positions" in lib, lib.modules?.[0].position_id, lib.stock?.[0]], [[], false, undefined, { id: "st1", name: "Cake", qty: 2 }]);
+  check("migrate: idempotent", parseLibrary(JSON.parse(JSON.stringify(lib))), lib);
+  check("migrate: copies are separate", lib.shows[0].inventory === lib.shows[1].inventory, false);
+
+  // a view and back
+  const v = showView(lib, "a");
+  check("view: show's cue map", [v.inventory[0].id, v.positions?.[0].id, v.modules?.[0].position_id], ["i1", "p1", "p1"]);
+  check("view: round trip is a no-op", applyView(lib, "a", v), lib);
+  const edited = editShow(lib, "b", (x) => ({ ...x, inventory: [...x.inventory, { id: "i2", channel: 0, cue: 2, name: "Mine" }] }));
+  check("editShow: only that show", edited.shows.map((x) => x.inventory?.length), [1, 2]);
+  check("editShow keys", differingKeys(lib, edited), [invKey("b", "i2")]);
+  const noShow = editShow(lib, null, (x) => ({ ...x, inventory: [{ id: "z", channel: 1, cue: 1, name: "Lost" }] }));
+  check("editShow with no show keeps only shared parts", noShow, lib);
+  const moved = editShow(lib, "a", (x) => ({ ...x, modules: x.modules?.map((m) => ({ ...m, position_id: undefined })).map((m) => { const c = { ...m }; delete c.position_id; return c; }) }));
+  check("module position is per show", [moved.shows[0].module_positions ?? [], moved.shows[1].module_positions], [[], [{ channel: 0, position_id: "p1" }]]);
+  check("module position key", differingKeys(lib, moved), [mposKey("a", 0)]);
+
+  // new show: empty or a copy
+  const fresh = newShow(lib, "C");
+  check("new show empty", [fresh.inventory, fresh.positions, fresh.scene_ids], [undefined, undefined, []]);
+  const copy = newShow(lib, "C", "a");
+  check("new show copies the cue map", [copy.inventory?.[0].name, copy.positions?.[0].name, copy.module_positions?.length, copy.inventory === lib.shows[0].inventory], ["Cake", "Left", 1, false]);
+
+  // stock per show: owned 2; A uses 1, B uses 3
+  const busy = editShow(lib, "b", (x) => ({
+    ...x,
+    inventory: [
+      { ...x.inventory[0], stock_id: "st1" },
+      { id: "i3", channel: 0, cue: 3, name: "Cake", stock_id: "st1" },
+      { id: "i4", channel: 0, cue: 4, name: "Cake", stock_id: "st1" },
+    ],
+  }));
+  const busy2 = editShow(busy, "a", (x) => ({ ...x, inventory: [{ ...x.inventory[0], stock_id: "st1" }] }));
+  const u = stockUsageByShow(busy2)[0];
+  check("stock by show", [u.shows.map((x) => [x.show.id, x.used]), u.maxUsed, u.left, u.over.map((x) => x.id), u.total], [[["a", 1], ["b", 3]], 3, -1, ["b"], 4]);
+  const gone = removeStockItem(busy2, "st1");
+  check("remove stock unlinks in every show", [gone.cuesChanged.length, gone.lib.shows.flatMap((x) => x.inventory ?? []).some((i) => i.stock_id)], [4, false]);
+
+  // rebase with per-show keys: same cue id in two shows are different items
+  const mine = editShow(lib, "a", (x) => ({ ...x, inventory: [{ ...x.inventory[0], name: "Mine A" }] }));
+  const theirs = editShow(lib, "b", (x) => ({ ...x, inventory: [{ ...x.inventory[0], name: "Theirs B" }] }));
+  const rb = rebase(lib, mine, theirs, differingKeys(lib, mine));
+  check("rebase: per-show cue edits merge", [rb.conflicts, rb.merged.shows.map((x) => x.inventory?.[0].name)], [[], ["Mine A", "Theirs B"]]);
+  const theirsA = editShow(lib, "a", (x) => ({ ...x, inventory: [{ ...x.inventory[0], name: "Theirs A" }] }));
+  const rb2 = rebase(lib, mine, theirsA, differingKeys(lib, mine));
+  check("rebase: same cue in the same show conflicts", rb2.conflicts, [invKey("a", "i1")]);
+  check("describe a per-show key", describeKey(invKey("a", "i1"), mine, theirsA).includes('"A"'), true);
+
+  // show edits do not touch its cue map, and the reverse
+  const renamed = setShow(lib, { ...lib.shows[0], name: "A2" });
+  const rb3 = rebase(lib, renamed, mine, [showKey("a")]);
+  check("rebase: show rename keeps the other side's cue edit", [rb3.conflicts, rb3.merged.shows[0].name, rb3.merged.shows[0].inventory?.[0].name], [[], "A2", "Mine A"]);
+
+  // position order syncs as its own key
+  const two = editShow(lib, "a", (x) => ({ ...x, positions: [...(x.positions ?? []), { id: "p2", name: "Right", x_m: 10 }] }));
+  const swapped = editShow(two, "a", (x) => movePosition(x, "p2", -1));
+  check("position order key", differingKeys(two, swapped), [posOrderKey("a")]);
+  const otherSide = editShow(two, "b", (x) => ({ ...x, inventory: [] }));
+  const rb4 = rebase(two, swapped, otherSide, differingKeys(two, swapped));
+  check("rebase: reorder kept", [rb4.conflicts, rb4.merged.shows[0].positions?.map((p) => p.id), rb4.merged.shows[1].inventory], [[], ["p2", "p1"], []]);
+  check("pos key", differingKeys(lib, two), [posOrderKey("a"), posKey("a", "p2")]);
+
+  // validation: per-show messages; events checked against each holding show
+  const sc: Scene = { id: "s", name: "S", trigger_button: 1, events: [{ t: 0, channel: 0, cue: 9 }] };
+  const vlib = { ...lib, scenes: [sc], shows: [{ ...lib.shows[0], scene_ids: ["s"] }, lib.shows[1]] };
+  const vr = validateLibrary(JSON.parse(JSON.stringify(vlib)));
+  check("validate: event not in the holding show's cue map", vr.warnings.some((w) => w.includes("cue map") && w.includes('"A"')), true);
+  check("validate: migrated library has no errors", vr.errors, []);
+}
+
+// ---------------------------------------------------------------- sections and compounds
+
+{
+  const sections = { id: "dw", name: "Dream Weaver 84 Shot", shots: 84, segments: [{ shots: 30 }, { shots: 30 }, { shots: 24 }] };
+  check("sections: one cake is not a compound", isCompound(sections), false);
+  check("compound by flag", isCompound({ ...sections, compound: true }), true);
+  check("compound by name, no segments", [isCompound({ name: "Compound Cake 200s" }), isCompound({ name: "Compounding" })], [true, false]);
+  const bad = validateLibrary({ v: 1, stock: [{ id: "x", name: "X", compound: "yes" }], inventory: [], scenes: [], shows: [] });
+  check("compound must be true or false", bad.errors.some((e) => e.includes("compound")), true);
 }
 
 // ---------------------------------------------------------------- api helpers
@@ -273,12 +388,13 @@ async function engineChecks() {
   check("engine: take theirs", [e.state.local.scenes.find((s) => s.id === "a")?.name, e.state.touched], ["Newer", []]);
 
   // inventory unknown fields survive a rewrite by the app
-  fake.write((l) => ({ ...l, inventory: [{ id: "i", channel: 0, cue: 1, name: "P", supplier: "x" }] }));
+  fake.write((l) => ({ ...l, shows: [{ id: "m", name: "M", scene_ids: [], inventory: [{ id: "i", channel: 0, cue: 1, name: "P", supplier: "x" }] }] }));
   await e.sync();
-  e.mutate([invKey("i")], (l) => ({ ...l, inventory: l.inventory.map((i) => ({ ...i, wired: true })) }));
+  e.mutate([], (l) => editShow(l, "m", (v) => ({ ...v, inventory: v.inventory.map((i) => ({ ...i, wired: true })) })));
+  check("engine: per-show key touched", e.state.touched, [invKey("m", "i")]);
   clock += 1000;
   await e.sync();
-  check("engine: unknown fields preserved", fake.doc.inventory[0], { id: "i", channel: 0, cue: 1, name: "P", supplier: "x", wired: true });
+  check("engine: unknown fields preserved", fake.doc.shows[0].inventory?.[0], { id: "i", channel: 0, cue: 1, name: "P", supplier: "x", wired: true });
 }
 
 // ---------------------------------------------------------------- modules (one entry per physical module)
@@ -434,6 +550,84 @@ async function deviceChecks() {
     await e3.sync();
     check("wipe: empty copy just follows the bridge", [e3.state.wiped, e3.state.baseRev, e3.state.local.scenes.length], [null, 0, 1]);
   }
+}
+
+// ---------------------------------------------------------------- units (metres stored, feet shown on request)
+
+check("units: metres to 0.1", [lengthValue(12.345, "m"), lengthText(12, "m"), lengthValue(-0.04, "m")], ["12.3", "12 m", "0"]);
+check("units: feet to the whole foot", [lengthValue(12, "ft"), lengthText(30.48, "ft")], ["39", "100 ft"]);
+check("units: typed metres stored to the cm", parseLength("12.345", "m"), { ok: true, value: 12.35 });
+check("units: typed feet stored as metres", parseLength("100", "ft"), { ok: true, value: 30.48 });
+check("units: feet round trip shows what was typed", ["7", "39", "41", "250"].map((t) => lengthValue((parseLength(t, "ft") as { value: number }).value, "ft")), ["7", "39", "41", "250"]);
+check("units: empty is none, negative allowed for places, comma decimal", [parseLength(" ", "m"), parseLength("-5", "ft").ok, parseLength("2,5", "m")], [{ ok: true, value: undefined }, true, { ok: true, value: 2.5 }]);
+check("units: heights must be above 0; text refused", [parseLength("0", "m", true).ok, parseLength("abc", "ft").ok], [false, false]);
+check("units: calibre stays mm, inches beside in feet", [calibreText(75, "m"), calibreText(75, "ft"), calibreText(150, "ft")], ["75 mm", "75 mm (3 in)", "150 mm (6 in)"]);
+check("units: foot constant", M_PER_FT, 0.3048);
+
+// ---------------------------------------------------------------- firing positions and new stock fields (model + validation)
+
+{
+  // an old file (global cue map): seen through the default show it migrates into
+  const full = parseLibrary({
+    v: 1,
+    positions: [
+      { id: "l", name: "Left", x_m: 0 },
+      { id: "r", name: "Right", x_m: 20, depth_m: 5 },
+    ],
+    modules: [{ channel: 0, type: "36M", position_id: "l" }],
+    inventory: [
+      { id: "a", channel: 0, cue: 1, name: "A" },
+      { id: "b", channel: 1, cue: 2, name: "B", position_id: "r" },
+    ],
+    scenes: [],
+    shows: [],
+  });
+  const lib: Library = showView(full, "main");
+  check("positions: a cue takes its module's (36M bank B too)", [cuePosition(lib, 0, 1)?.position.id, cuePosition(lib, 1, 1)?.from], ["l", "module"]);
+  check("positions: a cue override wins", [cuePosition(lib, 1, 2)?.position.id, cuePosition(lib, 1, 2)?.from], ["r", "cue"]);
+  check("positions: no module, no override = none", cuePosition(lib, 5, 1), null);
+  const uses = positionUses(lib, "r");
+  check("positions: uses", [positionUses(lib, "l").modules.length, uses.cues.map((c) => c.id)], [1, ["b"]]);
+  const gone = removePosition(lib, "l");
+  check("positions: delete clears the references", [gone.lib.positions?.map((p) => p.id), gone.modulesChanged, gone.lib.modules?.[0].position_id, gone.cuesChanged], [["r"], [0], undefined, []]);
+  check("positions: move down / at the end", [movePosition(lib, "l", 1).positions?.map((p) => p.id), movePosition(lib, "r", 1).positions?.map((p) => p.id)], [["r", "l"], ["l", "r"]]);
+  check("positions: module position set / cleared", [setModulePosition(lib, 0, "r").modules?.[0].position_id, setModulePosition(lib, 0, null).modules?.[0].position_id], ["r", undefined]);
+  check("positions: valid", validateLibrary(full), { errors: [], warnings: ['Show "Main show": no scenes.'] });
+  const bad = validateLibrary({ ...lib, positions: [{ id: "l", name: "A, B", x_m: "3" }, { id: "l", name: "C", x_m: 1, depth_m: "x" }], modules: [{ channel: 0, type: "18M", position_id: "nope" }] });
+  check("positions: errors", bad.errors.length >= 4 && bad.errors.some((e) => e.includes("x_m")) && bad.errors.some((e) => e.includes("used twice")) && bad.errors.some((e) => e.includes("depth_m")), true);
+  check("positions: unknown position id is a warning", bad.warnings.some((w) => w.includes('position "nope"')), true);
+}
+{
+  const lib = (stock: Record<string, unknown>, inv: Record<string, unknown> = {}) =>
+    ({ v: 1, stock: [{ id: "s", name: "S", ...stock }], inventory: [{ id: "c", channel: 0, cue: 1, name: "C", stock_id: "s", ...inv }], scenes: [], shows: [] }) as unknown as Library;
+  const okFx = validateLibrary(
+    lib({
+      colours: ["red", "Gold"],
+      burst: ["peony", "salute"],
+      rising: "crackling tail",
+      pattern: "V",
+      height_m: 60,
+      breaks: [{ burst: "peony" }, { colours: ["white"] }],
+      per_pack: 6,
+      segments: [{ name: "gold willow", shots: 10, burst: "time rain" }],
+      variants: [{ name: "One", calibre_mm: 150, height_m: 120 }, { name: "Two", breaks: [{}, {}, {}] }],
+    }, { variant: "two" }),
+  );
+  check("stock effect: all fields valid", okFx, { errors: [], warnings: [] });
+  const badFx = validateLibrary(lib({ colours: "red", burst: 5, rising: 3, height_m: 0, breaks: [{}, {}, {}, {}], per_pack: 0, segments: [], variants: [{ name: "A" }, { name: "a" }, {}] }));
+  check("stock effect: wrong types are errors", ["colours", "burst", "rising", "height_m", "breaks", "per_pack", "segments", "used twice", "variant 3 name"].map((k) => badFx.errors.some((e) => e.includes(k))), Array(9).fill(true));
+  const odd = validateLibrary(lib({ colours: ["mauve"], burst: "sparkle", rising: "loud", pattern: "spiral", shots: 30, segments: [{ shots: 10 }, { shots: 10 }] }, { variant: "x" }));
+  check("stock effect: unknown words and a sum that differs are warnings", [odd.errors, ["mauve", "sparkle", "loud", "spiral", "add up to 20", 'variant "x"'].map((k) => odd.warnings.some((w) => w.includes(k)))], [[], Array(6).fill(true)]);
+  const packs = lib({ qty: 2, per_pack: 6 });
+  check("per pack: used and left count pieces", stockUsage(packs).map((u) => [u.qty, u.perPack, u.units, u.used, u.left]), [[2, 6, 12, 1, 11]]);
+  check("per pack: more cues than pieces warns in pieces", validateLibrary(lib({ qty: 0, per_pack: 6 })).warnings.some((w) => w.includes("only 0 are owned")), true);
+  const v = { variants: [{ name: "Red peony" }, { name: "Green ring" }] } as never;
+  check("variant: by name, by notes, else the first (assumed)", [pickVariant(v, { variant: "GREEN RING", name: "x" }), pickVariant(v, { name: "x", notes: "red peony here" }), pickVariant(v, { name: "x" })].map((p) => p && [p.variant.name, p.assumed]), [
+    ["Green ring", false],
+    ["Red peony", false],
+    ["Red peony", true],
+  ]);
+  check("variant: none on a plain item", pickVariant({ id: "s", name: "S" }, { name: "x" }), null);
 }
 
 engineChecks().then(deviceChecks).then(() => {

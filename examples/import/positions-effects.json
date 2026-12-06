@@ -1,0 +1,39 @@
+{
+  "v": 1,
+  "show": "evening",
+  "kind": "cobra-library-import",
+  "source": "Field layout and pro order (made up)",
+  "positions": [
+    {"id": "left-rack", "name": "Left rack", "x_m": 0},
+    {"id": "centre", "name": "Centre", "x_m": 15, "depth_m": 3},
+    {"id": "right-rack", "name": "Right rack", "x_m": 30}
+  ],
+  "modules": [
+    {"channel": 0, "type": "36M", "name": "Front rail", "position_id": "left-rack"},
+    {"channel": 2, "type": "18M", "name": "Back rail", "position_id": "right-rack"}
+  ],
+  "stock": [
+    {"id": "compound-200", "name": "Compound Cake 200s Gold Willow to Salute Finale", "qty": 1, "category": "cake", "compound": true,
+     "shots": 200, "duration_s": 75, "calibre_mm": 30,
+     "segments": [
+       {"name": "gold willow", "shots": 70, "burst": "willow", "colours": ["gold"], "rising": "tail", "pattern": "fan"},
+       {"name": "nishiki and chrysanthemum", "shots": 70, "burst": ["nishiki", "chrysanthemum"], "colours": ["gold", "silver"], "pattern": "zipper"},
+       {"name": "lace and salute finale", "shots": 60, "burst": ["lace", "salute"], "colours": ["white"], "pattern": "v"}
+     ]},
+    {"id": "assort-6in-24", "name": "6 inch Assorted Shells 24 pack", "qty": 1, "per_pack": 24, "category": "shell", "calibre_mm": 44, "notes": "advertised 6 inch break; 1.75 inch canister shells",
+     "variants": [
+       {"name": "Red peony to gold", "burst": "peony", "colours": ["red", "gold"]},
+       {"name": "Double break green ring", "breaks": [{"burst": "ring", "colours": ["green"]}, {"burst": "strobe", "colours": ["white"]}]},
+       {"name": "Time rain", "burst": "time rain", "colours": ["gold"], "rising": "crackling tail"},
+       {"name": "Coconut", "burst": "coconut", "colours": ["gold"], "rising": "coconut tail"}
+     ]},
+    {"id": "dbl-75", "name": "75mm double break shell", "qty": 6, "category": "shell", "calibre_mm": 75, "height_m": 85,
+     "breaks": [{"burst": "peony", "colours": ["blue"]}, {"burst": "crown", "colours": ["gold"]}]}
+  ],
+  "inventory": [
+    {"id": "c2-1", "channel": 2, "cue": 1, "name": "Compound Cake 200s Gold Willow to Salute Finale", "stock_id": "compound-200"},
+    {"id": "c0-3", "channel": 0, "cue": 3, "name": "6 inch Assorted Shells 24 pack", "stock_id": "assort-6in-24", "variant": "Double break green ring", "position_id": "centre"},
+    {"id": "c0-5", "channel": 0, "cue": 5, "name": "6 inch Assorted Shells 24 pack", "stock_id": "assort-6in-24", "notes": "the time rain one"},
+    {"id": "c2-18", "channel": 2, "cue": 18, "name": "75mm double break shell", "stock_id": "dbl-75"}
+  ]
+}

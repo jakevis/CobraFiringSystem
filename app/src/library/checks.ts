@@ -3,7 +3,7 @@
  * sending a show to the remote. Pure functions, tested in npm test.
  */
 import { showScenes } from "./csv";
-import { CHANNEL_MAX, CUES_PER_CHANNEL, inventoryAt, Library, MAX_SCRIPTS, Scene, Show, TriggerButton, triggerLabel } from "./model";
+import { CHANNEL_MAX, CUES_PER_CHANNEL, inventoryAt, Library, MAX_SCRIPTS, Scene, Show, showView, TriggerButton, triggerLabel } from "./model";
 
 /** Characters the script file cannot hold in a name or note. */
 export function textProblem(s: string): string | null {
@@ -99,31 +99,32 @@ export function showCheck(lib: Library, show: Show): ShowCheck {
     blockers.push(`${group.map((g) => `"${g.name}"`).join(", ")} share ${ch} and ${triggerLabel(s.trigger_button).toLowerCase()}. Give each its own trigger.`);
   }
   const ids = new Set<string>();
+  const view = showView(lib, show.id);
   for (const s of scenes) {
     if (ids.has(s.id)) blockers.push(`"${s.name}" is in the show twice.`);
     ids.add(s.id);
-    const iss = sceneIssues(s, lib);
+    const iss = sceneIssues(s, view);
     for (const f of iss.fields) blockers.push(`"${s.name || "Unnamed"}": ${f}`);
     if (iss.invalid.size) blockers.push(`"${s.name}": ${iss.invalid.size} event${iss.invalid.size > 1 ? "s are" : " is"} not valid.`);
     if (s.events.length === 0) warnings.push(`"${s.name}" has no events.`);
     if (iss.duplicate.size) warnings.push(`"${s.name}" uses a cue more than once.`);
     if (iss.notInInventory.size)
-      warnings.push(`"${s.name}": ${iss.notInInventory.size} event${iss.notInInventory.size > 1 ? "s" : ""} on a cue with nothing in the inventory.`);
+      warnings.push(`"${s.name}": ${iss.notInInventory.size} event${iss.notInInventory.size > 1 ? "s" : ""} on a cue with nothing in this show's cue map.`);
   }
   return { blockers, warnings };
 }
 
-/** Inventory items no scene uses. */
-export function unusedInventory(lib: Library) {
+/** Cue entries of a show that none of its scenes uses (pass a show view; `scenes`: that show's). */
+export function unusedInventory(lib: Library, scenes: Scene[] = lib.scenes) {
   const used = new Set<string>();
-  for (const s of lib.scenes) for (const e of s.events) used.add(`${e.channel}/${e.cue}`);
+  for (const s of scenes) for (const e of s.events) used.add(`${e.channel}/${e.cue}`);
   return lib.inventory.filter((i) => !used.has(`${i.channel}/${i.cue}`));
 }
 
-/** Scene events pointing at a cue with nothing in the inventory. */
-export function eventsOnEmptyCues(lib: Library) {
+/** Scene events pointing at a cue with nothing in the cue map (pass a show view; `scenes`: that show's). */
+export function eventsOnEmptyCues(lib: Library, scenes: Scene[] = lib.scenes) {
   const out: { scene: Scene; index: number; channel: number; cue: number }[] = [];
-  for (const s of lib.scenes)
+  for (const s of scenes)
     s.events.forEach((e, index) => {
       if (!inventoryAt(lib, e.channel, e.cue)) out.push({ scene: s, index, channel: e.channel, cue: e.cue });
     });

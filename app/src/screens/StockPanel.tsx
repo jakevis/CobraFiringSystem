@@ -8,23 +8,65 @@ import Ionicons from "@expo/vector-icons/Ionicons";
 import { useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 
+import {
+  burstList,
+  EFFECT_MODE_SEGMENTED,
+  EffectFieldsEditor,
+  effectMode,
+  effectProblems,
+  ExpandHeader,
+  hasEffect,
+  SegmentsEditor,
+  switchMode,
+  VariantsEditor,
+} from "../components/EffectEditor";
 import { ChipGrid, Field, raw, Sheet } from "../components/LibraryBits";
-import { Button, Chip, ConfirmButton, EmptyState, Section, Tap } from "../components/ui";
+import { Button, Chip, ConfirmButton, EmptyState, Section, Segmented, Tap } from "../components/ui";
 import { useLibrary } from "../hooks/useLibrary";
+import { useUnits } from "../hooks/useUnits";
 import { textProblem } from "../library/checks";
-import { newId, removeStockItem, setStockItem, STOCK_CATEGORIES, StockItem, stockUsage, StockUse } from "../library/model";
-import { invKey, stockKey } from "../library/sync";
+import { EffectFields, isCompound, newId, removeStockItem, setStockItem, STOCK_CATEGORIES, StockItem, StockSegment, StockShowUse, stockUsageByShow, StockUse, StockVariant } from "../library/model";
+import { HEIGHT_M_PER_MM } from "../sim/effects";
+import { calibreText, lengthText, lengthValue, parseLength, unitLabel, Units } from "../lib/units";
+import { stockKey } from "../library/sync";
 import { COLORS, SPACE, TYPE } from "../theme";
 
-/** "25 shots · 30 mm · 18 s" (whatever is known). */
-export function stockDetails(s: StockItem): string {
+/** "25 shots · 30 mm · 18 s · 3 segments" (whatever is known). */
+export function stockDetails(s: StockItem, units: Units = "m"): string {
+  const segs = Array.isArray(s.segments) ? s.segments.length : 0;
+  const vars = Array.isArray(s.variants) ? s.variants.length : 0;
   return [
+    typeof s.per_pack === "number" && s.per_pack > 1 ? `${s.per_pack} per pack` : null,
     typeof s.shots === "number" ? `${s.shots} shot${s.shots === 1 ? "" : "s"}` : null,
-    typeof s.calibre_mm === "number" ? `${s.calibre_mm} mm` : null,
+    typeof s.calibre_mm === "number" ? calibreText(s.calibre_mm, units) : null,
     typeof s.duration_s === "number" ? `${s.duration_s} s` : null,
+    segs > 1 ? (isCompound(s) ? `compound of ${segs}` : `${segs} sections`) : isCompound(s) ? "compound" : null,
+    vars ? `${vars} different shell${vars === 1 ? "" : "s"}` : null,
   ]
     .filter(Boolean)
     .join(" · ");
+}
+
+const EFFECT_KEYS = ["colours", "burst", "rising", "pattern", "breaks", "segments", "variants", "compound"] as const;
+
+/** One line for the closed Effect section: what is set, or that it is guessed. */
+function effectSummary(fx: Record<string, unknown>, heightM: number | undefined, units: Units, name = ""): string {
+  const mode = effectMode(fx);
+  const parts: string[] = [];
+  const n = mode === "segments" ? (fx.segments as unknown[]).length : 0;
+  if (mode === "segments") parts.push(isCompound({ name, compound: fx.compound }) ? `compound of ${n} cakes` : `${n} section${n === 1 ? "" : "s"}`);
+  else if (mode === "variants") parts.push(`${(fx.variants as unknown[]).length} different shells`);
+  else {
+    const breaks = Array.isArray(fx.breaks) && fx.breaks.length > 1 ? fx.breaks.length : 1;
+    const cols = Array.isArray(fx.colours) ? (fx.colours as string[]).join(" ") : "";
+    const bursts = burstList(fx.burst).join("/");
+    if (cols || bursts) parts.push([cols, bursts].filter(Boolean).join(" "));
+    if (breaks > 1) parts.push(`${breaks} breaks`);
+    if (typeof fx.rising === "string" && fx.rising !== "none") parts.push(fx.rising);
+    if (typeof fx.pattern === "string") parts.push(fx.pattern === "v" ? "V" : fx.pattern);
+  }
+  if (heightM !== undefined) parts.push(`${lengthText(heightM, units)} high`);
+  return parts.length ? parts.join(" · ") : "Not set: guessed from the name and notes";
 }
 
 /** "4 left", "none left", "2 short". */
@@ -48,7 +90,7 @@ function num(text: string, rule: "whole0" | "num0" | "whole1" | "pos", what: str
 }
 const asText = (v: unknown) => (v === undefined || v === null ? "" : String(v));
 
-function StockSheet({ existing, use, onClose }: { existing: StockItem | null; use: StockUse | null; onClose: () => void }) {
+function StockSheet({ existing, use, onClose }: { existing: StockItem | null; use: StockShowUse | null; onClose: () => void }) {
   const { mutate } = useLibrary();
   const [name, setName] = useState(existing?.name ?? "");
   const [category, setCategory] = useState(asText(existing?.category));
@@ -59,12 +101,25 @@ function StockSheet({ existing, use, onClose }: { existing: StockItem | null; us
   const [supplier, setSupplier] = useState(asText(existing?.supplier));
   const [sku, setSku] = useState(asText(existing?.sku));
   const [notes, setNotes] = useState(asText(existing?.notes));
+  const units = useUnits();
+  const [perPack, setPerPack] = useState(asText(existing?.per_pack));
+  const [fx, setFx] = useState<Record<string, unknown>>(() => {
+    const o: Record<string, unknown> = {};
+    for (const k of EFFECT_KEYS) if (existing && existing[k] !== undefined) o[k] = existing[k];
+    return o;
+  });
+  const [heightText, setHeightText] = useState(typeof existing?.height_m === "number" ? lengthValue(existing.height_m, units) : "");
+  const height = parseLength(heightText, units, true);
+  const [fxOpen, setFxOpen] = useState(() => hasEffect(existing ?? {}));
+  const mode = effectMode(fx);
+  const nPack = num(perPack, "whole1", "per pack");
+  const fxProblems = effectProblems(fx);
   const nQty = num(qty, "whole0", "how many you have");
   const nDur = num(dur, "num0", "seconds");
   const nShots = num(shots, "whole1", "shots");
   const nCal = num(cal, "pos", "mm");
   const texts = [name, category, supplier, sku, notes];
-  const ok = name.trim() !== "" && texts.every((t) => !textProblem(t)) && [nQty, nDur, nShots, nCal].every((n) => !n.error);
+  const ok = name.trim() !== "" && texts.every((t) => !textProblem(t)) && [nQty, nDur, nShots, nCal, nPack].every((n) => !n.error) && height.ok && fxProblems.length === 0;
 
   const save = () => {
     if (!ok) return;
@@ -81,15 +136,26 @@ function StockSheet({ existing, use, onClose }: { existing: StockItem | null; us
     put("supplier", supplier.trim());
     put("sku", sku.trim());
     put("notes", notes.trim());
+    put("per_pack", nPack.value);
+    // the effect fields: what the section holds, nothing else (cleared ones are removed)
+    for (const k of EFFECT_KEYS) delete item[k];
+    for (const [k, v] of Object.entries(fx)) if (v !== undefined && !(Array.isArray(v) && v.length === 0)) item[k] = v;
+    if (height.ok && height.value !== undefined) {
+      // keep the stored value when the shown (rounded) one was not changed
+      const keep = typeof existing?.height_m === "number" && lengthValue(existing.height_m, units) === heightText.trim();
+      item.height_m = keep ? existing!.height_m : height.value;
+    } else delete item.height_m;
     mutate([stockKey(item.id)], (l) => setStockItem(l, item));
     onClose();
   };
   const remove = () => {
     if (!existing) return;
-    mutate([stockKey(existing.id), ...(use?.cues ?? []).map((c) => invKey(c.id))], (l) => removeStockItem(l, existing.id).lib);
+    // the unlinked cues are found by the engine (it adds every key that changed)
+    mutate([stockKey(existing.id)], (l) => removeStockItem(l, existing.id).lib);
     onClose();
   };
-  const cues = use?.cues ?? [];
+  const byShow = use?.shows ?? [];
+  const nCues = use?.total ?? 0;
 
   return (
     <Sheet
@@ -111,22 +177,95 @@ function StockSheet({ existing, use, onClose }: { existing: StockItem | null; us
         <ChipGrid options={STOCK_CATEGORIES} value={category.trim().toLowerCase()} onChange={(c) => setCategory(c)} accessibilityLabel="Suggested categories" />
       </View>
       <View style={styles.row}>
-        <Field label="How many" value={qty} format={(v) => v} parse={raw} onCommit={setQty} error={nQty.error} placeholder="1" keyboardType="number-pad" style={styles.cell} />
-        <Field label="Seconds (optional)" value={dur} format={(v) => v} parse={raw} onCommit={setDur} error={nDur.error} placeholder="18" keyboardType="decimal-pad" style={styles.cell} />
+        <Field label={nPack.value && nPack.value > 1 ? "How many packs" : "How many"} value={qty} format={(v) => v} parse={raw} onCommit={setQty} error={nQty.error} placeholder="1" keyboardType="number-pad" style={styles.cell} />
+        <Field
+          label="Per pack (optional)"
+          value={perPack}
+          format={(v) => v}
+          parse={raw}
+          onCommit={setPerPack}
+          error={nPack.error}
+          placeholder="e.g. 24 shells"
+          keyboardType="number-pad"
+          style={styles.cell}
+          hint={nPack.value && nPack.value > 1 && nQty.value !== undefined ? `${nQty.value * nPack.value} pieces; each cue uses one` : undefined}
+        />
       </View>
       <View style={styles.row}>
+        <Field label="Seconds (optional)" value={dur} format={(v) => v} parse={raw} onCommit={setDur} error={nDur.error} placeholder="18" keyboardType="decimal-pad" style={styles.cell} />
         <Field label="Shots (optional)" value={shots} format={(v) => v} parse={raw} onCommit={setShots} error={nShots.error} placeholder="25" keyboardType="number-pad" style={styles.cell} />
-        <Field label="Calibre mm (optional)" value={cal} format={(v) => v} parse={raw} onCommit={setCal} error={nCal.error} placeholder="30" keyboardType="decimal-pad" style={styles.cell} />
+      </View>
+      <Field
+        label="Calibre mm (optional)"
+        value={cal}
+        format={(v) => v}
+        parse={raw}
+        onCommit={setCal}
+        error={nCal.error}
+        placeholder="30"
+        keyboardType="decimal-pad"
+        hint={nCal.value ? `${calibreText(nCal.value, units)}; breaks at about ${lengthText(nCal.value * HEIGHT_M_PER_MM, units)}` : undefined}
+      />
+      <View style={styles.fxBox}>
+        <ExpandHeader open={fxOpen} onToggle={() => setFxOpen(!fxOpen)} title="Effect" summary={effectSummary(fx, height.ok ? height.value : undefined, units, name)} />
+        {fxOpen ? (
+          <View style={styles.fxBody}>
+            <Text style={styles.fxHint}>All optional, for the preview. What is left empty is guessed from the name and notes.</Text>
+            <Segmented<string>
+              options={EFFECT_MODE_SEGMENTED.options}
+              value={mode}
+              onChange={(m) => setFx(switchMode(fx, m as typeof mode))}
+              label={(m) => EFFECT_MODE_SEGMENTED.label(m as typeof mode)}
+              accessibilityLabel="Kind of effect"
+              compact
+            />
+            {mode === "segments" && Array.isArray(fx.segments) && fx.segments.length > 0 ? (
+              <SegmentsEditor
+                segments={fx.segments as StockSegment[]}
+                onChange={(v) => setFx({ ...fx, segments: v })}
+                itemShots={nShots.value}
+                compound={fx.compound === true}
+                compoundByName={isCompound({ name })}
+                onCompound={(c) => {
+                  const next = { ...fx };
+                  if (c) next.compound = true;
+                  else delete next.compound;
+                  setFx(next);
+                }}
+              />
+            ) : mode === "variants" ? (
+              <VariantsEditor variants={fx.variants as StockVariant[]} onChange={(v) => setFx({ ...fx, variants: v })} />
+            ) : (
+              <EffectFieldsEditor value={fx as EffectFields} onChange={(v) => setFx(v as Record<string, unknown>)} />
+            )}
+            <Field
+              label={`Height override, ${unitLabel(units)} (optional)`}
+              value={heightText}
+              format={(v) => v}
+              parse={raw}
+              onCommit={setHeightText}
+              error={height.ok ? null : height.error}
+              placeholder={nCal.value ? lengthValue(nCal.value * HEIGHT_M_PER_MM, units) : ""}
+              keyboardType="decimal-pad"
+              hint="Break height, if the label gives one; otherwise worked out from the calibre."
+            />
+            {fxProblems.map((p) => (
+              <Text key={p} style={styles.warn}>
+                {p}
+              </Text>
+            ))}
+          </View>
+        ) : null}
       </View>
       <View style={styles.row}>
         <Field label="Supplier (optional)" value={supplier} format={(v) => v} parse={raw} onCommit={setSupplier} error={textProblem(supplier)} style={styles.cell} />
         <Field label="Product code (optional)" value={sku} format={(v) => v} parse={raw} onCommit={setSku} error={textProblem(sku)} style={styles.cell} />
       </View>
       <Field label="Notes (optional)" value={notes} format={(v) => v} parse={raw} onCommit={setNotes} error={textProblem(notes)} placeholder="Where it is stored, angle, anything" />
-      {existing && cues.length ? (
+      {existing && nCues ? (
         <Text style={styles.warn}>
-          On {cues.length} cue{cues.length === 1 ? "" : "s"} ({cues.map((c) => `${c.channel}/${c.cue}`).join(", ")}). Deleting it from stock keeps the firework name on
-          {cues.length === 1 ? " that cue" : " those cues"} and only removes the link to stock.
+          On {byShow.map((x) => `${x.cues.length} cue${x.cues.length === 1 ? "" : "s"} in ${x.show.name} (${x.cues.map((c) => `${c.channel}/${c.cue}`).join(", ")})`).join("; ")}. Deleting it
+          from stock keeps the firework name on {nCues === 1 ? "that cue" : "those cues"} and only removes the link to stock.
         </Text>
       ) : null}
     </Sheet>
@@ -136,20 +275,28 @@ function StockSheet({ existing, use, onClose }: { existing: StockItem | null; us
 const ORDER: string[] = [...STOCK_CATEGORIES];
 const catRank = (c: string) => (c === "" ? 1000 : ORDER.includes(c) ? ORDER.indexOf(c) : 500);
 
+/** "used by Bench: 3, Evening: 2", or "not on any cue". */
+export function usedText(u: StockShowUse): string {
+  if (u.shows.length === 0) return "not on any cue";
+  return `used by ${u.shows.map((x) => `${x.show.name}: ${x.used}`).join(", ")}`;
+}
+
 export default function StockPanel() {
   const { lib } = useLibrary();
-  const uses = stockUsage(lib);
-  const [editing, setEditing] = useState<{ use: StockUse | null } | null>(null);
+  const uses = stockUsageByShow(lib);
+  const [editing, setEditing] = useState<{ use: StockShowUse | null } | null>(null);
 
-  const groups = new Map<string, StockUse[]>();
+  const groups = new Map<string, StockShowUse[]>();
   for (const u of uses) {
     const c = typeof u.item.category === "string" ? u.item.category.trim().toLowerCase() : "";
     groups.set(c, [...(groups.get(c) ?? []), u]);
   }
   const cats = [...groups.keys()].sort((a, b) => catRank(a) - catRank(b) || a.localeCompare(b));
-  const owned = uses.reduce((n, u) => n + u.qty, 0);
-  const used = uses.reduce((n, u) => n + u.used, 0);
-  const short = uses.filter((u) => u.left < 0);
+  const units = useUnits();
+  const owned = uses.reduce((n, u) => n + u.units, 0);
+  const short = uses.filter((u) => u.over.length > 0);
+  const several = lib.shows.length > 1;
+  const across = uses.filter((u) => u.shows.length > 1);
 
   return (
     <>
@@ -157,13 +304,21 @@ export default function StockPanel() {
         <Button label="Add firework" icon="add" onPress={() => setEditing({ use: null })} variant="filled" />
         {uses.length ? (
           <Text style={styles.summary}>
-            {uses.length} product{uses.length === 1 ? "" : "s"} · {owned} owned · {used} on cues · {owned - used} left
+            {uses.length} product{uses.length === 1 ? "" : "s"} · {owned} owned
           </Text>
         ) : null}
       </View>
+      {uses.length ? (
+        <Text style={styles.note}>
+          {several
+            ? "One pile for every show. Each show has its own cue map, so \"used by\" counts per show and \"left\" is what the busiest show leaves."
+            : "One pile for every show: \"used by\" counts the cues in the show's cue map (Cues tab) that use each firework."}
+        </Text>
+      ) : null}
       {short.length ? (
         <Text style={styles.warn}>
-          <Ionicons name="alert-circle" size={14} color={COLORS.armedText} /> More cues than fireworks for {short.map((u) => u.item.name).join(", ")}.
+          <Ionicons name="alert-circle" size={14} color={COLORS.armedText} /> More cues than fireworks:{" "}
+          {short.map((u) => `${u.item.name} (${u.over.map((s) => s.name).join(", ")})`).join("; ")}.
         </Text>
       ) : null}
       {uses.length === 0 ? (
@@ -177,13 +332,13 @@ export default function StockPanel() {
       {cats.map((c) => (
         <Section key={c || "-"} title={`${c || "No category"} · ${groups.get(c)!.length}`}>
           {groups.get(c)!.map((u) => {
-            const details = stockDetails(u.item);
+            const details = stockDetails(u.item, units);
             return (
               <Tap
                 key={u.item.id}
                 onPress={() => setEditing({ use: u })}
                 accessibilityRole="button"
-                accessibilityLabel={`${u.item.name}, ${u.qty} owned, ${u.used} on cues, ${leftText(u)}`}
+                accessibilityLabel={`${u.item.name}, ${usedText(u)}, you own ${u.units}, ${leftText(u)}`}
                 style={styles.item}
                 pressedStyle={{ opacity: 0.6 }}
               >
@@ -194,6 +349,9 @@ export default function StockPanel() {
                   <Text style={styles.meta} numberOfLines={1}>
                     {[details, u.item.supplier, u.item.notes].filter(Boolean).join(" · ") || " "}
                   </Text>
+                  <Text style={[styles.meta, u.over.length > 0 && styles.overText]} numberOfLines={2}>
+                    {usedText(u)}
+                  </Text>
                 </View>
                 <View style={styles.counts}>
                   {u.left < 0 ? (
@@ -202,7 +360,8 @@ export default function StockPanel() {
                     <Text style={[styles.left, u.left === 0 && styles.none]}>{leftText(u)}</Text>
                   )}
                   <Text style={styles.of}>
-                    {u.used} of {u.qty} on cues
+                    you own {u.units}
+                    {u.perPack > 1 ? ` (${u.qty} × ${u.perPack})` : ""}
                   </Text>
                 </View>
               </Tap>
@@ -210,6 +369,11 @@ export default function StockPanel() {
           })}
         </Section>
       ))}
+      {across.length ? (
+        <Text style={styles.note}>
+          Used across shows (not consumed, each show uses the same pile): {across.map((u) => `${u.item.name} ${u.total} cues`).join(", ")}.
+        </Text>
+      ) : null}
       {editing ? <StockSheet existing={editing.use?.item ?? null} use={editing.use} onClose={() => setEditing(null)} /> : null}
     </>
   );
@@ -219,15 +383,20 @@ const styles = StyleSheet.create({
   top: { flexDirection: "row", alignItems: "center", gap: SPACE.md, flexWrap: "wrap" },
   summary: { ...TYPE.callout, color: COLORS.text2, flexShrink: 1, ...TYPE.num },
   warn: { ...TYPE.callout, color: COLORS.armedText },
+  note: { ...TYPE.caption, color: COLORS.text3, fontWeight: "400" },
   footRow: { flexDirection: "row", alignItems: "center", gap: SPACE.sm, flexWrap: "wrap" },
   row: { flexDirection: "row", gap: SPACE.md, flexWrap: "wrap" },
   cell: { flexGrow: 1, flexBasis: 150, minWidth: 0 },
+  fxBox: { borderTopWidth: 1, borderBottomWidth: 1, borderColor: COLORS.hairline, paddingVertical: SPACE.xs },
+  fxBody: { gap: SPACE.md, paddingBottom: SPACE.sm },
+  fxHint: { ...TYPE.caption, color: COLORS.text3, fontWeight: "400" },
   item: { flexDirection: "row", alignItems: "center", gap: SPACE.md, minHeight: 60, paddingVertical: SPACE.xs },
   texts: { flex: 1, minWidth: 0, gap: 2 },
   name: { ...TYPE.headline, color: COLORS.text },
   meta: { ...TYPE.caption, color: COLORS.text3, fontWeight: "400", ...TYPE.num },
   counts: { alignItems: "flex-end", gap: 2 },
+  overText: { color: COLORS.armedText },
   left: { ...TYPE.headline, color: COLORS.text, ...TYPE.num },
   none: { color: COLORS.text3 },
-  of: { ...TYPE.caption, color: COLORS.text3, fontWeight: "400", ...TYPE.num },
+  of: { ...TYPE.caption, color: COLORS.text3, fontWeight: "400", textAlign: "right", ...TYPE.num },
 });

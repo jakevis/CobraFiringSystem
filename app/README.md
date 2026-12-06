@@ -96,7 +96,11 @@ bottom; on a phone, on the Fire and script screens).
   Status is polled every 250 ms while a script runs. Past / next comes from
   the bridge's `next_event`; only the clock is advanced locally between polls
   (at most 1 s past the last report).
-- **Library**: scenes, shows, stock, the cue inventory and a wiring list.
+- **Library**: scenes, shows, stock, each show's cue map and a wiring list.
+  Stock, planned modules and scenes are shared; each show has its own cue
+  map (which firework is on which cue, the firing positions, where each
+  module stands). The Cues and Wire up parts work on one show, picked at
+  their top (remembered on this device; with one show it is that show).
   These live on the bridge (`/api/library`, one JSON document) and on this
   device, **not on the remote**: the Scripts tab shows what the remote holds
   now. Five parts, picked at the top (Scenes, Shows, Stock, Cues, Wire up),
@@ -107,14 +111,18 @@ bottom; on a phone, on the Fire and script screens).
     free trigger button), delete (tap twice; also takes it out of its shows).
     An event is picked from the channels of the planned modules, merged with
     the modules the bridge sees now (with their continuity), and shows the
-    firework from the inventory on each cue. The editor shows the length and
-    flags a cue used twice, a cue with nothing in the inventory and events
+    firework on each cue from the cue map of the scene's show (in several
+    shows: a pick at the top of its events; in none: the only show, else
+    none). The editor shows the length and flags a cue used twice, a cue
+    with nothing in that cue map and events
     out of time order (with "Sort by time"). Names and notes cannot hold
     commas, quote marks or line breaks (the remote's file is CSV).
     **Preview** (on a scene, and on a show) plays it full screen as a rough
     fireworks picture from the library, with play/pause, scrub and names on
     or off ([../docs/simulation.md](../docs/simulation.md)).
-  - *Shows*: a named, ordered set of scenes. Sending is blocked when two
+  - *Shows*: a named, ordered set of scenes, each with its own cue map.
+    **New show**, when there are shows already, asks whether to start with
+    an empty cue map or a copy of another show's (optionally its scenes too). Sending is blocked when two
     scenes share a trigger channel and button, the show is empty, it has
     over 100 scenes or a scene is not valid; other findings are warnings.
     "Show the file" shows the CSV. **Send to remote** warns that it replaces
@@ -131,9 +139,11 @@ bottom; on a phone, on the Fire and script screens).
     an older script with the same name is not taken as loaded. "Cancel the
     load" clears the arm (`POST /api/drive/stop`).
   - *Stock*: the fireworks owned before they are on a cue (`stock`
-    section), grouped by category, each with how many are owned, on cues
-    (inventory entries whose `stock_id` is its id) and left; more cues than
-    owned is flagged "N short". Add, edit (name, category with suggestions,
+    section), grouped by category, each with how many are owned and how
+    many each show's cue map uses ("used by Bench: 3, Evening: 2 · you own
+    10"; cues whose `stock_id` is its id); "left" is what the busiest show
+    leaves, a show needing more than owned is flagged "N short" and named,
+    and a line lists what is used across shows (not consumed). Add, edit (name, category with suggestions,
     how many, seconds, shots, calibre, supplier, product code, notes) and
     delete (tap twice); deleting an item that cues use keeps the firework
     name on those cues and removes only their `stock_id`.
@@ -155,7 +165,9 @@ bottom; on a phone, on the Fire and script screens).
     (match by id, modules by channel; pasted fields replace, others kept; a
     pasted cue entry takes its channel and cue, a pasted module replaces the
     ones it overlaps) or **Replace with** (each pasted section replaces that
-    section). The preview lists per section what is added, updated and
+    section). A cue map in the paste (inventory, positions, module
+    positions) goes into one show: the paste's `"show"`, the only show, or
+    the one picked on the screen. The preview lists per section what is added, updated and
     removed or replaced (tap a count for the names), new warnings, and the
     validation errors, which block Apply. Apply is one library edit, saved
     through the sync engine like any edit. Code: `src/library/importDoc.ts`,
@@ -165,7 +177,8 @@ bottom; on a phone, on the Fire and script screens).
     tick box per cue (stored as `"wired": true`), and with the module live
     its continuity per cue, calling out "No continuity" on a planned cue and
     "Continuity, but nothing planned here". Runs of empty cues fold into one
-    line. Below: inventory no scene uses, and scene events on an empty cue.
+    line. Below: cues of this show that none of its scenes use, and its
+    scenes' events on an empty cue.
 - **Settings**: bridge address (`cobra-bridge.local` by default; quick picks
   `192.168.4.1` for the bridge's own WiFi and, in development builds,
   `localhost:8787` for the mock), fallback IP, status polling interval,
@@ -257,7 +270,7 @@ Fields the app does not know are kept when it saves.
 The CSV for a show (`src/library/csv.ts`): per scene in show order a header
 row `trigger_channel,trigger_button,,return_channel,,name`, then its events
 sorted by time as `hh:mm:ss.ss,channel,cue,description` (the event's note,
-else the inventory name, else empty), then `end`, CRLF line endings. A unit
+else the name in that show's cue map, else empty), then `end`, CRLF line endings. A unit
 test checks it against `../examples/cobra.csv` byte for byte.
 
 ### Fallback IP

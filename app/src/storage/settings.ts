@@ -2,6 +2,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { Platform } from "react-native";
 
 import { DEFAULT_ADDRESS, usableIp } from "../lib/address";
+import { UNIT_OPTIONS, Units } from "../lib/units";
 
 export interface AppSettings {
   /** Host name or IP of the bridge (http is implied). */
@@ -15,6 +16,10 @@ export interface AppSettings {
   fallbackIp: string | null;
   /** The address `fallbackIp` belongs to; the IP is used only for that address. */
   fallbackFor: string | null;
+  /** How lengths are shown and typed (the library always stores metres). */
+  units: Units;
+  /** The show last picked on the Cues, Wire up and Stock tabs (whose cue map they show). */
+  cueShowId: string | null;
 }
 
 export const POLL_OPTIONS = [500, 1000, 2000, 5000] as const;
@@ -24,6 +29,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   pollMs: 1000,
   fallbackIp: null,
   fallbackFor: null,
+  units: "m",
+  cueShowId: null,
 };
 
 const KEY = "cobra-bridge.settings.v1";
@@ -56,6 +63,8 @@ export async function loadSettings(): Promise<AppSettings> {
             : DEFAULT_SETTINGS.pollMs,
         fallbackIp: typeof v.fallbackIp === "string" ? usableIp(v.fallbackIp) : null,
         fallbackFor: typeof v.fallbackFor === "string" ? v.fallbackFor : null,
+        units: UNIT_OPTIONS.includes(v.units as Units) ? (v.units as Units) : DEFAULT_SETTINGS.units,
+        cueShowId: typeof v.cueShowId === "string" ? v.cueShowId : null,
       };
     }
   } catch {

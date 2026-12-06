@@ -1,0 +1,72 @@
+/**
+ * Which show's cue map a tab works on. Each show has its own cue map
+ * (inventory, firing positions, module positions); planned modules and
+ * stock are shared. The pick is remembered on this device.
+ */
+import { StyleSheet, Text, View } from "react-native";
+
+import { ChipGrid } from "./LibraryBits";
+import type { CueShow, SceneShow } from "../hooks/useCueShow";
+import { COLORS, SPACE, TYPE } from "../theme";
+
+export function ShowPicker({ cs, what = "cue map" }: { cs: CueShow; what?: string }) {
+  if (!cs.shows.length)
+    return <Text style={styles.hint}>No shows yet. Each show has its own {what}: make a show in the Shows tab first.</Text>;
+  if (cs.shows.length === 1)
+    return (
+      <Text style={styles.one} accessibilityRole="header">
+        Show: <Text style={styles.name}>{cs.show?.name}</Text>
+      </Text>
+    );
+  const names = new Map(cs.shows.map((s) => [s.id, s.name]));
+  return (
+    <View style={{ gap: SPACE.xs }}>
+      <Text style={styles.label}>Show</Text>
+      <ChipGrid options={cs.shows.map((s) => s.id)} value={cs.show?.id ?? null} onChange={cs.pick} label={(id) => names.get(id) ?? id} accessibilityLabel="Show whose cue map is shown" />
+      <Text style={styles.hint}>Each show has its own {what}; modules and stock are shared.</Text>
+    </View>
+  );
+}
+
+/**
+ * Which show's cue map a scene is seen through (scene editor, preview). The
+ * scene's own show; a pick when it is in several; with none, a show can be
+ * picked or the fireworks are guessed from their names.
+ */
+export function SceneShowPicker({ ss }: { ss: SceneShow }) {
+  const names = new Map(ss.shows.map((s) => [s.id, s.name]));
+  if (ss.inShow && ss.shows.length === 1)
+    return (
+      <Text style={styles.one}>
+        Fireworks from the cue map of <Text style={styles.name}>{ss.show?.name}</Text>
+      </Text>
+    );
+  if (!ss.shows.length) return <Text style={styles.hint}>No shows yet, so nothing is known about the fireworks: the preview guesses from the names.</Text>;
+  const NONE = "\u0000none";
+  const options = ss.inShow ? ss.shows.map((s) => s.id) : [...ss.shows.map((s) => s.id), NONE];
+  return (
+    <View style={{ gap: SPACE.xs }}>
+      <Text style={styles.hint}>
+        {ss.inShow
+          ? "This scene is in several shows. Fireworks come from the cue map of:"
+          : ss.show
+            ? "This scene is in no show yet. Fireworks come from the cue map of:"
+            : "This scene is in no show yet, so nothing is known about its fireworks (guessed from names). Use the cue map of:"}
+      </Text>
+      <ChipGrid
+        options={options}
+        value={ss.show?.id ?? NONE}
+        onChange={(id) => ss.pick(id === NONE ? null : id)}
+        label={(id) => (id === NONE ? "No show" : (names.get(id) ?? id))}
+        accessibilityLabel="Show whose cue map the scene uses"
+      />
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  label: { ...TYPE.caption, color: COLORS.text2 },
+  hint: { ...TYPE.caption, color: COLORS.text3 },
+  one: { ...TYPE.caption, color: COLORS.text2 },
+  name: { color: COLORS.text, fontWeight: "600" },
+});

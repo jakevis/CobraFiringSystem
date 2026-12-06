@@ -10,10 +10,13 @@ Usage:
     tools/scenes.py [--host H] info                      rev, size and the size limit
     tools/scenes.py [--host H] put FILE [--rev N]        validate FILE, then replace the library with it
     tools/scenes.py validate FILE                        check FILE offline: a library, or an import document
-    tools/scenes.py [--host H] import FILE --add|--replace [--file LIB] [--yes]
+    tools/scenes.py [--host H] import FILE --add|--replace [--show SHOW] [--file LIB] [--yes]
                                                          load an import document (e.g. from an AI assistant,
-                                                         skills/cobra-library): preview; writes only with --yes
-    tools/scenes.py [--host H] stock [--file LIB]        stock items with used / left
+                                                         skills/cobra-library): preview; writes only with --yes.
+                                                         Its cue map goes into SHOW (else the import's "show",
+                                                         else the only show)
+    tools/scenes.py [--host H] stock [--show SHOW] [--file LIB]
+                                                         stock items with used / left (in SHOW, or per show)
     tools/scenes.py [--host H] csv SHOW [-o FILE] [--file LIB]
                                                          the show's CSV, from the bridge's library or LIB
     tools/scenes.py [--host H] send SHOW [--file LIB]    build the show's CSV and store it on the bridge
@@ -21,12 +24,20 @@ Usage:
   Editing helpers (on the bridge's library, or on a local file with --file LIB):
     tools/scenes.py [--host H] add-scene FILE [--file LIB]     add a scene, or replace the one with its id
     tools/scenes.py [--host H] remove-scene ID [--file LIB]    (also removes it from every show)
-    tools/scenes.py [--host H] set-inventory FILE [--file LIB] replace the whole inventory
-    tools/scenes.py [--host H] set-modules FILE [--file LIB]   replace the planned modules
-    tools/scenes.py [--host H] add-show ID NAME SCENE_ID... [--file LIB]
-                                                         add a show, or replace the one with this id
+    tools/scenes.py [--host H] set-inventory FILE [--show SHOW] [--file LIB]
+                                                         replace a show's whole inventory (cue map)
+    tools/scenes.py [--host H] set-modules FILE [--show SHOW] [--file LIB]
+                                                         replace the planned modules (shared); their
+                                                         position_id, if any, goes into SHOW
+    tools/scenes.py [--host H] add-show ID NAME SCENE_ID... [--copy-from SHOW] [--file LIB]
+                                                         add a show, or replace the one with this id;
+                                                         --copy-from copies that show's cue map
     tools/scenes.py [--host H] remove-show ID [--file LIB]
     tools/scenes.py --selftest                           fake bridge on 127.0.0.1; never touches the board
+
+Each show has its own cue map (inventory, positions, module positions); planned modules, stock and scenes
+are shared. An older library with one global inventory is read as that inventory copied into every show.
+--show may be left out when the library has one show.
 
 SHOW is a show id, or its name if no id matches. The FILE for add-scene is one scene object; for
 set-inventory and set-modules a JSON array, or an object holding "inventory" / "modules" (so a whole
@@ -142,7 +153,8 @@ def store(host, body, rev):
 sys.path.insert(0, os.path.join(HERE, "..", "skills", "cobra-library"))
 from validate_import import (BUTTON_WORDS, EVENTS_MAX, IMPORT_KIND, SCRIPTS_MAX, SECTIONS, T_MAX,  # noqa: E402,F401
                              NotFound, find_import, is_import, is_int, is_num, module_channels, stock_qty,
-                             stock_usage, validate)
+                             stock_per_pack, stock_units, migrate_cue_maps, show_view, apply_view,
+                             stock_usage, stock_usage_by_show, validate, DEFAULT_SHOW_ID, DEFAULT_SHOW_NAME)
 
 
 def parse(data, where):
@@ -189,11 +201,23 @@ def find_show(lib, show):
     raise LibraryError(f"no show {show!r} (shows: " + ", ".join(repr(s.get("id")) for s in shows) + ")")
 
 
+def target_show(lib, show):
+    """The show a cue-map command acts on: SHOW, else the only show."""
+    if show:
+        return find_show(lib, show)
+    shows = [s for s in lib.get("shows", []) if isinstance(s, dict)]
+    if len(shows) == 1:
+        return shows[0]
+    raise LibraryError(f"cue maps belong to a show and the library has {len(shows)}; say which with --show")
+
+
 def show_csv(lib, show):
-    """The CSV bytes for a show (docs/script-format.md): CRLF lines, `end` last."""
+    """The CSV bytes for a show (docs/script-format.md): CRLF lines, `end` last. Descriptions come from
+    that show's cue map."""
+    lib = migrate_cue_maps(lib)
     sh = find_show(lib, show)
     scenes = {s["id"]: s for s in lib.get("scenes", [])}
-    names = {(e["channel"], e["cue"]): e.get("name", "") for e in lib.get("inventory", [])}
+    names = {(e["channel"], e["cue"]): e.get("name", "") for e in show_view(lib, sh["id"])["inventory"]}
 
     def f(v):
         return "" if v is None else str(v)
@@ -260,8 +284,53 @@ def edit_set(lib, key, doc):
     return f"set {key}: {len(items)} entr{'y' if len(items) == 1 else 'ies'}"
 
 
-def edit_add_show(lib, sid, name, scene_ids):
+def edit_in_show(lib, show, change):
+    """Applies change(view) to SHOW's view and writes it back into lib (in place). Returns the show."""
+    sh = target_show(lib, show)
+    view = show_view(lib, sh["id"])
+    change(view)
+    out = apply_view(lib, sh["id"], view)
+    lib.clear()
+    lib.update(out)
+    return sh
+
+
+def file_inventory(doc, show):
+    """The inventory in a list file: an array, or a whole library file (whose cue maps are per show:
+    the show with SHOW's id or name, else its only show)."""
+    if isinstance(doc, dict) and isinstance(doc.get("shows"), list):
+        m = migrate_cue_maps(json.loads(json.dumps(doc)))
+        shows = [sh for sh in m["shows"] if isinstance(sh, dict)]
+        want = str(show).strip().lower() if show else None
+        same = [sh for sh in shows if want and want in (str(sh.get("id")).lower(), str(sh.get("name", "")).strip().lower())]
+        if same or len(shows) == 1:
+            return (same or shows)[0].get("inventory", [])
+        if shows:
+            raise LibraryError("the library file has several shows, each with its own cue map, and none matches --show")
+    return pick_list(doc, "inventory")
+
+
+def edit_set_inventory(lib, show, doc):
+    items = file_inventory(doc, show)
+    sh = edit_in_show(lib, show, lambda v: v.update(inventory=items))
+    return f"set the inventory of show {sh.get('id')!r}: {len(items)} entr{'y' if len(items) == 1 else 'ies'}"
+
+
+def edit_set_modules(lib, show, doc):
+    items = pick_list(doc, "modules")
+    if any(isinstance(m, dict) and "position_id" in m for m in items):
+        sh = edit_in_show(lib, show, lambda v: v.update(modules=items))
+        return f"set modules: {len(items)}, positions in show {sh.get('id')!r}"
+    return edit_set(lib, "modules", items)
+
+
+def edit_add_show(lib, sid, name, scene_ids, copy_from=None):
     show = {"id": sid, "name": name, "scene_ids": list(scene_ids)}
+    if copy_from:
+        src = find_show(lib, copy_from)
+        for k in ("inventory", "positions", "module_positions"):
+            if src.get(k):
+                show[k] = json.loads(json.dumps(src[k]))
     for i, sh in enumerate(lib["shows"]):
         if isinstance(sh, dict) and sh.get("id") == sid:
             keep = {k: v for k, v in sh.items() if k not in show}   # unknown fields stay
@@ -280,7 +349,7 @@ def edit_remove_show(lib, sid):
 
 
 def apply_edit(a, lib):
-    for k in ("inventory", "scenes", "shows"):
+    for k in ("scenes", "shows"):
         if not isinstance(lib.get(k), list):
             raise LibraryError(f'the library has no "{k}" array; fix it first')
     if a.cmd == "add-scene":
@@ -288,11 +357,11 @@ def apply_edit(a, lib):
     if a.cmd == "remove-scene":
         return edit_remove_scene(lib, a.id)
     if a.cmd == "set-inventory":
-        return edit_set(lib, "inventory", read_json_file(a.list_file))
+        return edit_set_inventory(lib, getattr(a, "show", None), read_json_file(a.list_file))
     if a.cmd == "set-modules":
-        return edit_set(lib, "modules", read_json_file(a.list_file))
+        return edit_set_modules(lib, getattr(a, "show", None), read_json_file(a.list_file))
     if a.cmd == "add-show":
-        return edit_add_show(lib, a.id, a.name, a.scene_ids)
+        return edit_add_show(lib, a.id, a.name, a.scene_ids, getattr(a, "copy_from", None))
     if a.cmd == "remove-show":
         return edit_remove_show(lib, a.id)
     raise LibraryError(f"unknown edit {a.cmd}")
@@ -333,17 +402,63 @@ def _covers(m):
     return set()
 
 
-def merge_import(lib, doc, mode):
+APPLY_ORDER = ("stock", "scenes", "shows", "modules", "positions", "inventory")
+PER_SHOW = ("positions", "inventory")
+
+
+def needs_show(doc):
+    """Whether an import carries a cue map (inventory, positions or module positions)."""
+    return any(k in doc for k in PER_SHOW) or any(isinstance(m, dict) and "position_id" in m
+                                                     for m in doc.get("modules") or [])
+
+
+def import_show(lib, doc, show=None):
+    """(show, created) a cue-map import goes into: show (the --show pick), else the import's "show", matched by
+    id then name (any case), else the only show; a library with no shows gets a new "Main show"."""
+    want = show or doc.get("show")
+    shows = [s for s in lib.get("shows", []) if isinstance(s, dict)]
+    if want:
+        for s in shows:
+            if s.get("id") == want:
+                return s, False
+        for s in shows:
+            if isinstance(s.get("name"), str) and s["name"].strip().lower() == str(want).strip().lower():
+                return s, False
+        raise LibraryError(f"the import is for show {want!r}, which is not in the library or the import's shows")
+    if len(shows) == 1:
+        return shows[0], False
+    if not shows:
+        return {"id": DEFAULT_SHOW_ID, "name": DEFAULT_SHOW_NAME, "scene_ids": []}, True
+    raise LibraryError(f"cue maps belong to a show and the library has {len(shows)}: say which (\"show\" in the "
+                       "import, or --show)")
+
+
+def merge_import(lib, doc, mode, show=None):
     """(merged library, report) for an import document applied with mode "add" or "replace"
-    (docs/scene-library.md, "Import"). Neither argument is changed. report: {section: dict}."""
+    (docs/scene-library.md, "Import"). Neither argument is changed. report: {section: dict}, plus
+    report["_show"] = the show id the cue map went into (when it has one). The inventory and positions
+    sections and the modules' position_id go into one show (see import_show)."""
     assert mode in ("add", "replace")
-    out = json.loads(json.dumps(lib))
+    out = migrate_cue_maps(json.loads(json.dumps(lib)))
     report = {}
-    for k in SECTIONS:
+    target = None
+    for k in APPLY_ORDER:
         if k not in doc:
             continue
         pasted = json.loads(json.dumps(doc[k]))
-        old = out.get(k) if isinstance(out.get(k), list) else []
+        if k in PER_SHOW or (k == "modules" and needs_show(doc)):
+            if target is None:
+                sh, created = import_show(out, doc, show)
+                target = sh["id"]
+                if created:
+                    out["shows"] = list(out.get("shows") or []) + [sh]
+        placed = {}
+        if k == "modules":
+            placed = {m.get("channel"): m["position_id"] for m in pasted if isinstance(m, dict) and "position_id" in m}
+            pasted = [{kk: v for kk, v in m.items() if kk != "position_id"} if isinstance(m, dict) else m
+                      for m in pasted]
+        scope = show_view(out, target) if k in PER_SHOW else out
+        old = scope.get(k) if isinstance(scope.get(k), list) else []
         r = {"added": [], "updated": [], "unchanged": [], "removed": [], "before": len(old)}
         if mode == "replace":
             old_keys = {_key(k, x) for x in old}
@@ -351,7 +466,15 @@ def merge_import(lib, doc, mode):
             for p in pasted:
                 (r["updated"] if _key(k, p) in old_keys else r["added"]).append(_label(k, p))
             r["removed"] = [_label(k, x) for x in old if _key(k, x) not in new_keys]
-            out[k] = pasted
+            if k == "shows":     # a show kept by id keeps its own cue map unless the paste carries one
+                olds = {_key(k, x): x for x in old}
+                for p in pasted:
+                    o = olds.get(_key(k, p))
+                    if isinstance(o, dict) and isinstance(p, dict):
+                        for f in ("inventory", "positions", "module_positions"):
+                            if f in o and f not in p:
+                                p[f] = o[f]
+            items = pasted
         else:
             items = list(old)
             where = {}
@@ -399,15 +522,31 @@ def merge_import(lib, doc, mode):
                     else:
                         keep.append(x)
                 items = keep
+        if k in PER_SHOW:
+            scope[k] = items
+            out = apply_view(out, target, scope)
+        else:
             out[k] = items
-        r["after"] = len(out[k])
+        if placed:
+            view = show_view(out, target)
+            view["modules"] = [dict(m, position_id=placed[m.get("channel")]) if isinstance(m, dict) and
+                               m.get("channel") in placed else m for m in view.get("modules") or []]
+            out = apply_view(out, target, view)
+        r["after"] = len(items)
         report[k] = r
+    report = {k: report[k] for k in SECTIONS if k in report}
+    if target is not None:
+        report["_show"] = target
     return out, report
 
 
 def describe_report(report, mode):
     lines = []
+    if "_show" in report:
+        lines.append(f"cue map for show {report['_show']!r}")
     for k, r in report.items():
+        if k == "_show":
+            continue
         if mode == "replace":
             head = (f"{k}: replace all {r['before']} with {r['after']} ({len(r['updated'])} with an id already "
                     f"there, {len(r['added'])} new, {len(r['removed'])} dropped)")
@@ -442,12 +581,12 @@ def do_import(a, say):
     else:
         data, rev = fetch(a.host)
         lib, target = parse(data, "the bridge's library"), f"the bridge's library (rev {rev})"
-    for k in ("inventory", "scenes", "shows"):
+    for k in ("scenes", "shows"):
         if not isinstance(lib.get(k), list):
             raise LibraryError(f'{target} has no "{k}" array; fix it first')
-    merged, report = merge_import(lib, doc, mode)
+    merged, report = merge_import(lib, doc, mode, getattr(a, "show", None))
     src = f" from {doc['source']!r}" if isinstance(doc.get("source"), str) else ""
-    say(f"{a.import_file}{src}: " + ", ".join(f"{len(doc[k])} {k}" for k in report) +
+    say(f"{a.import_file}{src}: " + ", ".join(f"{len(doc[k])} {k}" for k in report if k != "_show") +
         f"; {'Add items' if a.add else 'Replace with'} into {target}")
     for line in describe_report(report, mode):
         say(f"  {line}")
@@ -476,29 +615,47 @@ def do_import(a, say):
     return merged
 
 
-def stock_lines(lib):
-    rows = stock_usage(lib)
-    if not rows:
+def stock_lines(lib, show=None):
+    """Stock with used / left: in SHOW's cue map, or (no show) the busiest show's use and who uses what.
+    Stock is one pile shared by the shows; a cue in one show does not use up stock for another."""
+    lib = migrate_cue_maps(lib)
+    rows_by = stock_usage_by_show(lib)
+    if not rows_by:
         return ["no stock"]
-    w = max(len(str(s.get("id"))) for s, _, _ in rows)
+    sh = find_show(lib, show) if show else None
+    single = stock_usage(show_view(lib, sh["id"])) if sh else None
+    w = max(len(str(s.get("id"))) for s, _, _ in rows_by)
     out = [f"{'id':<{w}}  {'qty':>4} {'used':>4} {'left':>4}  name"]
     tq = tu = 0
-    for s, used, left in rows:
-        q = stock_qty(s)
+    for i, (s, uses, most) in enumerate(rows_by):
+        q = stock_units(s)
+        used = single[i][1] if single else most
+        left = q - used
         tq, tu = tq + q, tu + used
-        extra = ", ".join(str(x) for x in (s.get("category"),
+        packs = f"{stock_qty(s)} packs of {stock_per_pack(s)}" if stock_per_pack(s) > 1 else None
+        extra = ", ".join(str(x) for x in (s.get("category"), packs,
                                            f"{s['shots']} shot{'' if s['shots'] == 1 else 's'}" if "shots" in s else None,
                                            f"{s['duration_s']} s" if "duration_s" in s else None,
                                            f"{s['calibre_mm']} mm" if "calibre_mm" in s else None) if x)
-        flag = "  (more used than owned)" if left < 0 else ""
+        over = [x.get("id") for x, n in uses if n > q]
+        flag = ("  (more used than owned in " + ", ".join(repr(o) for o in over) + ")") if over and not sh else \
+            ("  (more used than owned)" if left < 0 else "")
+        by = "" if sh or not uses else "  {" + ", ".join(f"{x.get('id')}: {n}" for x, n in uses) + "}"
         out.append(f"{str(s.get('id')):<{w}}  {q:>4} {used:>4} {left:>4}  {s.get('name')}"
-                   + (f"  [{extra}]" if extra else "") + flag)
-    out.append(f"{len(rows)} items, {tq} pieces, {tu} on cues, {tq - tu} left")
-    ids = {s.get("id") for s, _, _ in rows}
-    for e in lib.get("inventory") or []:
-        if isinstance(e, dict) and "stock_id" in e and e["stock_id"] not in ids:
-            out.append(f"inventory {e.get('id')} (channel {e.get('channel')} cue {e.get('cue')}): stock_id "
-                       f"{e['stock_id']!r} is not in the stock")
+                   + (f"  [{extra}]" if extra else "") + by + flag)
+    if sh:
+        out.append(f"{len(rows_by)} items, {tq} pieces, {tu} on cues in show {sh.get('id')!r}, {tq - tu} left")
+    else:
+        out.append(f"{len(rows_by)} items, {tq} pieces; used = the most any one show uses (stock is one pile: "
+                   "shows reuse it, nothing is consumed between them)")
+    ids = {s.get("id") for s, _, _ in rows_by}
+    for x in lib.get("shows") or []:
+        if not isinstance(x, dict) or (sh and x is not sh and x.get("id") != sh.get("id")):
+            continue
+        for e in x.get("inventory") or []:
+            if isinstance(e, dict) and "stock_id" in e and e["stock_id"] not in ids:
+                out.append(f"show {x.get('id')!r} inventory {e.get('id')} (channel {e.get('channel')} cue "
+                           f"{e.get('cue')}): stock_id {e['stock_id']!r} is not in the stock")
     return out
 
 
@@ -510,9 +667,9 @@ EDITS =("add-scene", "remove-scene", "set-inventory", "set-modules", "add-show",
 def load(a):
     """The library for csv/send: from --file, else from the bridge."""
     if getattr(a, "file", None):
-        return read_json_file(a.file)
+        return migrate_cue_maps(read_json_file(a.file))
     data, _ = fetch(a.host)
-    return parse(data, "the bridge's library")
+    return migrate_cue_maps(parse(data, "the bridge's library"))
 
 
 def run(a, say=print):
@@ -549,14 +706,16 @@ def run(a, say=print):
                 ", ".join(f"{len(lib[k])} {k}" for k in SECTIONS if k in lib))
         else:
             checked(lib, say, a.lib_file)
-            n = {k: len(lib[k]) for k in ("inventory", "scenes", "shows")}
+            m = migrate_cue_maps(lib)
+            n = {k: len(m[k]) for k in ("scenes", "shows")}
+            n["inventory"] = sum(len(sh.get("inventory") or []) for sh in m["shows"] if isinstance(sh, dict))
             say(f"{a.lib_file}: valid ({len(lib.get('stock', []))} stock items, {len(lib.get('modules', []))} "
-                f"modules, {n['inventory']} inventory entries, {n['scenes']} scenes, {n['shows']} shows; "
+                f"modules, {n['inventory']} cue entries across the shows, {n['scenes']} scenes, {n['shows']} shows; "
                 f"{len(encode(lib))} bytes compact)")
     elif a.cmd == "import":
         do_import(a, say)
     elif a.cmd == "stock":
-        for line in stock_lines(load(a)):
+        for line in stock_lines(load(a), getattr(a, "show", None)):
             say(line)
     elif a.cmd == "put":
         lib = checked(read_json_file(a.lib_file), say, a.lib_file)
@@ -597,7 +756,7 @@ def run(a, say=print):
         say("read back: identical. Drive mode was not started (tools/drive.py start does that).")
     elif a.cmd in EDITS:
         if a.file:
-            lib = read_json_file(a.file)
+            lib = migrate_cue_maps(read_json_file(a.file))
             msg = apply_edit(a, lib)
             checked(lib, say, a.file)
             with open(a.file, "w", encoding="utf-8") as f:
@@ -605,7 +764,7 @@ def run(a, say=print):
             say(f"{a.file}: {msg}")
         else:
             data, rev = fetch(host)
-            lib = parse(data, "the bridge's library")
+            lib = migrate_cue_maps(parse(data, "the bridge's library"))
             msg = apply_edit(a, lib)
             checked(lib, say)
             body = encode(lib)
@@ -648,10 +807,35 @@ def selftest():
     c = show_csv(lib, "bench").decode().split("\r\n")
     check(c[1:4] == ["00:00:01.00,0,2,Green peony 30mm", "00:00:01.00,0,1,x", "00:00:03.00,5,1,"], f"sort {c}")
     errs, warns = validate(lib)
-    check(not errs and any("channel 5 cue 1 is not in the inventory" in w for w in warns), "inventory warning")
+    check(not errs and any("channel 5 cue 1 is not in the cue map of show 'Bench test'" in w for w in warns),
+          f"inventory warning {warns}")
+    # ---- one cue map per show: an old library's global inventory is copied into every show
+    inv0 = lib0["shows"][1]["inventory"]  # examples/library.json: both shows hold the same cue map
+    check(lib0["inventory"] == [] and inv0 and lib0["shows"][0]["inventory"] == inv0, "example is per show")
+    legacy = json.loads(json.dumps(lib0))
+    legacy["inventory"] = json.loads(json.dumps(inv0))
+    for sh in legacy["shows"]:
+        sh.pop("inventory", None)
+    mg = migrate_cue_maps(legacy)
+    check(mg == lib0, "migration copies the old inventory into every show (gives examples/library.json)")
+    check(migrate_cue_maps(mg) == mg and not validate(mg)[0] and not validate(mg)[1], "migrated: stable and valid")
+    old = {"v": 1, "inventory": [inv0[0]], "positions": [{"id": "p", "name": "P", "x_m": 0}],
+           "modules": [{"channel": 0, "type": "18M", "position_id": "p"}], "scenes": [], "shows": []}
+    mg2 = migrate_cue_maps(old)
+    check(mg2["shows"] == [{"id": "main", "name": "Main show", "scene_ids": [], "inventory": [inv0[0]],
+                            "positions": [{"id": "p", "name": "P", "x_m": 0}],
+                            "module_positions": [{"channel": 0, "position_id": "p"}]}] and
+          mg2["modules"] == [{"channel": 0, "type": "18M"}] and "positions" not in mg2, f"default show {mg2}")
+    check(show_view(mg2, "main")["modules"][0]["position_id"] == "p" and
+          apply_view(mg2, "main", show_view(mg2, "main")) == mg2, "show view round trip")
+    two = json.loads(json.dumps(mg))
+    two["shows"][1]["inventory"][2]["name"] = "Only in evening"
+    two["shows"][0]["scene_ids"].append("finale")
+    check("0,3,Only in evening" in show_csv(two, "evening").decode() and
+          "0,3,Gold willow 50mm" in show_csv(two, "bench").decode(), "CSV descriptions come from the show's own cue map")
 
     def bad(mutate, needle):
-        lib = json.loads(json.dumps(lib0))
+        lib = json.loads(json.dumps(legacy))  # an old file (global inventory): still validated
         mutate(lib)
         errs, _ = validate(lib)
         check(any(needle in e for e in errs), f"expected error {needle!r}, got {errs}")
@@ -714,7 +898,7 @@ def selftest():
         lib["inventory"][7]["stock_id"] = "cake25"
         return lib
 
-    lib = with_stock(json.loads(json.dumps(lib0)))
+    lib = with_stock(json.loads(json.dumps(legacy)))
     errs, warns = validate(lib)
     check(not errs and not warns, f"stock valid: {errs} {warns}")
     check(show_csv(lib, "evening") == show_csv(lib0, "evening"), "stock does not change the CSV")
@@ -737,7 +921,7 @@ def selftest():
     bad_stock(lambda l: l["stock"][0].update(duration_s=-2), "duration_s: -2")
     bad_stock(lambda l: l.update(stock={}), '"stock": not an array')
     bad_stock(lambda l: l["inventory"][0].update(stock_id=5), "stock_id: 5")
-    lib = with_stock(json.loads(json.dumps(lib0)))
+    lib = with_stock(json.loads(json.dumps(legacy)))
     lib["stock"][0]["qty"] = 0
     lib["inventory"][0]["stock_id"] = "nope"
     errs, warns = validate(lib)
@@ -747,6 +931,28 @@ def selftest():
     check(lines[1].split()[:4] == ["cake25", "0", "1", "-1"] and "more used than owned" in lines[1] and
           "'nope' is not in the stock" in lines[-1], f"stock listing {lines}")
     check(stock_lines(lib0) == ["no stock"], "stock listing, none")
+    packs = with_stock(json.loads(json.dumps(legacy)))
+    packs["stock"][1].update(qty=2, per_pack=6)
+    lines = stock_lines(packs)
+    check(lines[2].split()[:4] == ["salute", "12", "0", "12"] and "2 packs of 6" in lines[2] and "one pile" in lines[-1],
+          f"stock listing counts pieces per pack {lines}")
+    errs, warns = validate(packs)
+    check(not errs and not warns, f"per_pack valid {errs} {warns}")
+    # per show: a cue in one show does not use up stock for another
+    per = migrate_cue_maps(with_stock(json.loads(json.dumps(legacy))))
+    per["stock"][0]["qty"] = 1
+    per["shows"][0]["inventory"][7]["stock_id"] = "cake25"   # bench now uses it too (evening already does)
+    rows = stock_usage_by_show(per)
+    check([(x["id"], n) for x, n in rows[0][1]] == [("bench", 1), ("evening", 1)] and rows[0][2] == 1,
+          f"stock per show {rows[0]}")
+    check(not any("cake25" in w for w in validate(per)[1]), "one cue in each of two shows: not over-used")
+    lines = stock_lines(per)
+    check(lines[1].split()[:4] == ["cake25", "1", "1", "0"] and "{bench: 1, evening: 1}" in lines[1], f"per show {lines}")
+    lines = stock_lines(per, "bench")
+    check("on cues in show 'bench'" in lines[-1], f"stock --show {lines}")
+    per["shows"][1]["inventory"][0]["stock_id"] = "cake25"
+    check(any("show 'evening': stock 'cake25': 2 inventory entries" in w for w in validate(per)[1]),
+          f"over-use named per show {validate(per)[1]}")
 
     # ---- import documents: finding one in pasted text, and partial validation
     doc = {"v": 1, "stock": [{"id": "a", "name": "A"}]}
@@ -773,19 +979,30 @@ def selftest():
           "extra top-level field noted")
 
     # ---- merge rules
-    base = json.loads(json.dumps(lib0))
+    base = json.loads(json.dumps(legacy))  # an old file: merge migrates it
     base["inventory"][0]["x_app"] = "kept"
     snap = json.dumps(base)
-    swap = {"v": 1, "kind": IMPORT_KIND, "source": "s",
+    swap = {"v": 1, "kind": IMPORT_KIND, "source": "s", "show": "evening",
             "inventory": [{"id": "c0-1", "channel": 0, "cue": 2, "name": "Red peony 30mm"},
                           {"id": "c0-2", "channel": 0, "cue": 1, "name": "Green peony 30mm"}]}
     m, r = merge_import(base, swap, "add")
     check(json.dumps(base) == snap, "merge does not change its input")
-    check([(e["id"], e["cue"]) for e in m["inventory"][:2]] == [("c0-1", 2), ("c0-2", 1)] and
-          len(m["inventory"]) == 9 and not r["inventory"]["removed"] and m["inventory"][0]["x_app"] == "kept",
+    ev_inv = show_view(m, "evening")["inventory"]
+    check([(e["id"], e["cue"]) for e in ev_inv[:2]] == [("c0-1", 2), ("c0-2", 1)] and
+          len(ev_inv) == 9 and not r["inventory"]["removed"] and ev_inv[0]["x_app"] == "kept",
           f"two pasted entries swapping cues keep both, fields kept: {r}")
-    check("kind" not in m and "source" not in m and set(r) == {"inventory"}, "kind/source not copied; one section")
-    m, r = merge_import(base, {"v": 1, "inventory": [dict(base["inventory"][0])]}, "add")
+    check(show_view(m, "bench")["inventory"] == show_view(migrate_cue_maps(base), "bench")["inventory"],
+          "the other show's cue map is untouched")
+    check("kind" not in m and "source" not in m and "show" not in m and set(r) == {"inventory", "_show"},
+          "kind/source/show not copied; one section")
+    try:
+        merge_import(base, {"v": 1, "inventory": swap["inventory"]}, "add")
+        check(False, "an inventory import with two shows and no show accepted")
+    except LibraryError as e:
+        check("say which" in str(e), f"no show: {e}")
+    m, r = merge_import(base, {"v": 1, "inventory": swap["inventory"]}, "add", show="Bench test")
+    check(r["_show"] == "bench", "--show by name")
+    m, r = merge_import(base, {"v": 1, "inventory": [dict(base["inventory"][0])]}, "add", show="evening")
     check(r["inventory"]["unchanged"] == ["c0-1 (channel 0 cue 1)"] and not r["inventory"]["updated"], "unchanged")
     m, r = merge_import(base, {"v": 1, "modules": [{"channel": 1, "type": "36M"}, {"channel": 3, "type": "18M"}]},
                         "add")
@@ -959,8 +1176,14 @@ def selftest():
                 json.dump([{"channel": 0, "type": "36M"}, {"channel": 2, "type": "18M"}, {"channel": 7, "type": "18M"}], f)
             run(ns(host=host, cmd="set-modules", list_file=mf, file=None), say)
             check(len(json.loads(state["lib"])["modules"]) == 3, "set-modules")
-            run(ns(host=host, cmd="set-inventory", list_file=example_lib, file=None), say)
-            check(json.loads(state["lib"])["inventory"] == lib0["inventory"], "set-inventory from a library file")
+            try:
+                run(ns(host=host, cmd="set-inventory", list_file=example_lib, file=None), say)
+                check(False, "set-inventory without --show on two shows accepted")
+            except LibraryError as e:
+                check("--show" in str(e), f"set-inventory needs --show: {e}")
+            run(ns(host=host, cmd="set-inventory", list_file=example_lib, file=None, show="evening"), say)
+            check(show_view(json.loads(state["lib"]), "evening")["inventory"] == inv0,
+                  "set-inventory from a library file")
             # a concurrent change between read and write: refused
             real_store = store
 
@@ -1007,7 +1230,7 @@ def selftest():
             puts = [r for r in state["requests"][n_req:] if r[0] == "PUT"]
             check(state["rev"] == rev0 + 1 and puts == [("PUT", "/api/library", f'"{rev0}"')], f"import --yes {puts}")
             got = json.loads(state["lib"])
-            check(len(got["stock"]) == 20 and got["inventory"] == json.loads(lib_before)["inventory"],
+            check(len(got["stock"]) == 20 and got["shows"] == json.loads(lib_before)["shows"],
                   "import --yes stored the stock, nothing else changed")
             # a result that would not validate is refused and nothing is sent
             mx = os.path.join(fx, "mixed.txt")
@@ -1027,7 +1250,7 @@ def selftest():
             # stock listing from the bridge
             n_said = len(said)
             run(ns(host=host, cmd="stock", file=None), say)
-            check(any(s.startswith("20 items, 275 pieces, 0 on cues") for s in said[n_said:]), f"stock {said[-1]}")
+            check(any(s.startswith("20 items, 275 pieces;") for s in said[n_said:]), f"stock {said[-1]}")
             # import into a local file: only with --yes
             with open(lf, "w") as f:
                 json.dump(lib0, f)
@@ -1071,9 +1294,11 @@ def main():
     g.add_argument("--add", action="store_true", help="merge: add new items, update those with the same id")
     g.add_argument("--replace", action="store_true", help="each section in FILE replaces that whole section")
     s.add_argument("--file", help="a local library file instead of the bridge's library")
+    s.add_argument("--show", help="the show the import's cue map goes into (id or name)")
     s.add_argument("--yes", action="store_true", help="write the result (without it: preview only)")
     s = sub.add_parser("stock")
     s.add_argument("--file", help="a library file instead of the bridge's library")
+    s.add_argument("--show", help="count the cues of this show only (id or name)")
     for name in ("csv", "send"):
         s = sub.add_parser(name)
         s.add_argument("show", metavar="SHOW")
@@ -1087,10 +1312,12 @@ def main():
     for name in ("set-inventory", "set-modules"):
         s = sub.add_parser(name)
         s.add_argument("list_file", metavar="FILE")
+        s.add_argument("--show", help="the show whose cue map this is (id or name; not needed with one show)")
     s = sub.add_parser("add-show")
     s.add_argument("id", metavar="ID")
     s.add_argument("name", metavar="NAME")
     s.add_argument("scene_ids", metavar="SCENE_ID", nargs="+")
+    s.add_argument("--copy-from", dest="copy_from", help="copy this show's cue map into the new show")
     s = sub.add_parser("remove-show")
     s.add_argument("id", metavar="ID")
     for name in EDITS:

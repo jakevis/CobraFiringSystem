@@ -261,7 +261,8 @@ export function SaveState({ style }: { style?: StyleProp<ViewStyle> }) {
 
 const count = (lib: Library) => {
   const n = lib.scenes.length;
-  const parts = [`${n} scene${n === 1 ? "" : "s"}`, `${lib.shows.length} show${lib.shows.length === 1 ? "" : "s"}`, `${lib.inventory.length} cue${lib.inventory.length === 1 ? "" : "s"}`];
+  const cues = lib.shows.reduce((k, s) => k + (s.inventory?.length ?? 0), lib.inventory.length); // cue maps are per show (top level: legacy)
+  const parts = [`${n} scene${n === 1 ? "" : "s"}`, `${lib.shows.length} show${lib.shows.length === 1 ? "" : "s"}`, `${cues} cue${cues === 1 ? "" : "s"}`];
   if (lib.stock?.length) parts.push(`${lib.stock.length} stock item${lib.stock.length === 1 ? "" : "s"}`);
   return parts.join(", ");
 };

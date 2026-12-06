@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "positions": [
+    {"id": "a", "name": "A", "x_m": "ten"},
+    {"id": "a", "name": "B", "x_m": 5}
+  ],
+  "stock": [
+    {"id": "x", "name": "Broken effect", "colours": "red", "height_m": 0, "breaks": [{}, {}, {}, {}], "per_pack": 0, "segments": []},
+    {"id": "y", "name": "Broken assortment", "variants": [{"name": "Red"}, {"name": "red"}]}
+  ]
+}

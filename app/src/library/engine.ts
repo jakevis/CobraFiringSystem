@@ -158,10 +158,14 @@ export class LibraryEngine {
     return this.state.touched.length > 0;
   }
 
-  /** Applies an edit to the local copy. `keys`: the items it changes. */
+  /**
+   * Applies an edit to the local copy. `keys`: the items it changes; any
+   * other item that differs afterwards (a cue inside a show, say) is added.
+   */
   mutate(keys: ItemKey[], fn: (lib: Library) => Library) {
-    const local = fn(this.state.local);
-    const touched = [...new Set([...this.state.touched, ...keys])];
+    const before = this.state.local;
+    const local = fn(before);
+    const touched = [...new Set([...this.state.touched, ...keys, ...differingKeys(before, local)])];
     this.editedAt = this.now();
     this.set({ local, touched, refused: null }, true);
   }

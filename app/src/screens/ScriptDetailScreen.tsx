@@ -24,12 +24,14 @@ import { ScrollHostContext, useScrollHost, useScrollHostContext } from "../compo
 import { FireBanner } from "../components/BridgeBits";
 import { HoldButton } from "../components/HoldButton";
 import { FiredIcon, RehearseIcon, ScriptIcon, StopIcon } from "../components/icons";
+import { RestartRemoteButton, RestartRemoteLine, useRemoteRestart } from "../components/RemoteRestart";
 import { Screen } from "../components/Screen";
-import { Button, Chip, EmptyState, Section } from "../components/ui";
+import { Button, Chip, EmptyState, Section, SectionBlock } from "../components/ui";
 import { useBridge } from "../hooks/useBridge";
 import { useCommand } from "../hooks/useCommand";
 import { useLayout } from "../hooks/useLayout";
 import { useLibrary } from "../hooks/useLibrary";
+import { showsWithScene, showView as libShowView } from "../library/model";
 import { useNow } from "../hooks/useNow";
 import { useScripts } from "../hooks/useScripts";
 import type { InventoryItem } from "../library/model";
@@ -306,7 +308,7 @@ function GroupRow({
  * the timeline scrolls below them.
  */
 export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?: boolean }) {
-  const { state } = useBridge();
+  const { state, settings } = useBridge();
   const { run } = useCommand();
   const { scripts, loading, error, load } = useScripts();
   const { lib } = useLibrary();
@@ -320,6 +322,7 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
   const found = scripts?.find((s) => s.id === id) ?? null;
   const [busy, setBusy] = useState(false);
   const rowRefs = useRef(new Map<number, View>());
+  const remoteRestart = useRemoteRestart(running ? "a script is playing. Stop it first." : null);
 
   const gate = remoteGate(status, now);
   const showGate = showControlsGate(status, now);
@@ -338,6 +341,16 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
     return timeline.length ? { script: { ...found, timeline }, source: "library" } : { script: found, source: "none" };
   }, [found, lib.scenes]);
   const groups = useMemo(() => (script ? groupEvents(script.timeline) : []), [script]);
+  // Firework names come from the cue map of the show this script belongs to:
+  // a show holding the library scene of the same name (the remembered cue
+  // show first), else the remembered cue show.
+  const inventory = useMemo(() => {
+    const scene = found ? sceneForScript(lib.scenes, found.name) : null;
+    const holding = scene ? showsWithScene(lib, scene.id) : [];
+    const show =
+      holding.find((s) => s.id === settings.cueShowId) ?? holding[0] ?? lib.shows.find((s) => s.id === settings.cueShowId) ?? lib.shows[0] ?? null;
+    return libShowView(lib, show?.id ?? null).inventory;
+  }, [found, lib, settings.cueShowId]);
 
   const view = script && status ? showView(script, status.show, status.receivedAt, now) : null;
   const elapsedKnown = status?.show?.elapsed_cs !== null && status?.show?.elapsed_cs !== undefined;
@@ -427,7 +440,7 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
             dueLabel={dueLabel}
             firedIcon={!test && view !== null}
             tablet={tablet}
-            inventory={lib.inventory}
+            inventory={inventory}
             rowRef={(v) => {
               if (v) rowRefs.current.set(g.key, v);
               else rowRefs.current.delete(g.key);
@@ -435,6 +448,16 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
           />
         );
       })}
+    </Section>
+  );
+
+  // Below the timeline, not in the pinned header: it is rarely needed and must not crowd the controls.
+  const restartSection = (
+    <Section title="Remote" footer="Resets the remote's lights and fired cues: the remote restarts and reloads its show from the bridge's copy (offered only when that copy matches the scripts on the remote). Tap, then tap again within 4 s.">
+      <SectionBlock>
+        <RestartRemoteButton r={remoteRestart} />
+        <RestartRemoteLine r={remoteRestart} />
+      </SectionBlock>
     </Section>
   );
 
@@ -450,7 +473,7 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
         groups={groups}
         prog={prog}
         source={source}
-        inventory={lib.inventory}
+        inventory={inventory}
         compact={pinned}
       />
 
@@ -500,7 +523,10 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
       <View style={styles.pinRoot}>
         <View style={styles.pinTop}>{header}</View>
         <ScrollView {...listScroll.props} style={styles.pinList} contentContainerStyle={styles.pinListContent}>
-          <ScrollHostContext.Provider value={listScroll.host}>{timeline}</ScrollHostContext.Provider>
+          <ScrollHostContext.Provider value={listScroll.host}>
+            {timeline}
+            {restartSection}
+          </ScrollHostContext.Provider>
         </ScrollView>
       </View>
     );
@@ -510,6 +536,7 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
     <>
       {header}
       {timeline}
+      {restartSection}
     </>
   );
 }
@@ -571,7 +598,7 @@ const styles = StyleSheet.create({
   pinRoot: { flex: 1, minHeight: 0, gap: SPACE.sm },
   pinTop: { gap: SPACE.sm },
   pinList: { flex: 1, minHeight: 0 },
-  pinListContent: { paddingBottom: SPACE.lg },
+  pinListContent: { paddingBottom: SPACE.lg, gap: SPACE.lg },
   nnCard: {
     flexGrow: 1,
     flexBasis: 220,

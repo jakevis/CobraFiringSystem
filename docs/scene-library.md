@@ -1,7 +1,7 @@
 # Scene library
 
-The scenes, shows, planned modules, cue inventory and stock live on the
-bridge as one JSON document, "the library". The phone app and `tools/scenes.py` (on
+The scenes, shows, planned modules, each show's cue map and the stock live
+on the bridge as one JSON document, "the library". The phone app and `tools/scenes.py` (on
 a Mac) both read and write it over WiFi. The bridge stores the document as
 it is sent: it checks only that it is valid JSON with `"v":1` at the top,
 and does not look inside. Everything else in this file is the agreement
@@ -55,12 +55,33 @@ Every response carries `Access-Control-Allow-Origin: *` and
  "stock":[{"id":"str","name":"str","qty":12,"category":"cake","duration_s":18,
            "shots":25,"calibre_mm":30,"supplier":"str","sku":"str","notes":"str"}],
  "modules":[{"channel":0,"type":"18M","name":"str"}],
- "inventory":[{"id":"str","channel":0,"cue":1,"name":"str","duration_s":3.5,"notes":"str","wired":true,
-               "stock_id":"str"}],
+ "inventory":[],
  "scenes":[{"id":"str","name":"str","trigger_channel":0,"trigger_button":1,"return_channel":0,
             "events":[{"t":100,"channel":0,"cue":1,"note":"str"}]}],
- "shows":[{"id":"str","name":"str","scene_ids":["..."]}]}
+ "shows":[{"id":"str","name":"str","scene_ids":["..."],
+           "positions":[{"id":"str","name":"str","x_m":15,"depth_m":3}],
+           "module_positions":[{"channel":0,"position_id":"str"}],
+           "inventory":[{"id":"str","channel":0,"cue":1,"name":"str","duration_s":3.5,"notes":"str","wired":true,
+                         "stock_id":"str","variant":"str","position_id":"str"}]}]}
 ```
+
+**Shared and per show.** `stock`, `modules`, `scenes` and the show list
+are shared. Each show has its own **cue map**: its `inventory` (which
+firework is on which cue), its `positions`, and `module_positions` (where
+each planned module stands in that show). So two shows can load different
+fireworks on the same cue, or set the same module up in different places.
+The top-level `inventory` is kept as an empty list (older readers expect
+it); the top-level `positions` and a module's `position_id` are no longer
+written.
+
+**Older files** (one global `inventory`, top-level `positions`, a module's
+`position_id`) still load: on reading, the app and the tool copy the global
+inventory and positions, and each module's `position_id`, into **every**
+existing show, or into a new show `{"id":"main","name":"Main show"}` when
+there are none, then empty the global ones. Doing it again changes
+nothing. An app from before this change that writes a global inventory
+again would have it copied into every show on the next read; update every
+device.
 
 - `stock` (optional): the fireworks owned, not tied to a cue. `id` and
   `name` are required, `id` unique within the stock; everything else is
@@ -71,6 +92,37 @@ Every response carries `Access-Control-Allow-Origin: *` and
   `calibre_mm` a number above 0; `supplier`, `sku` and `notes` free text.
   Other fields (for example `price`) are allowed and kept. Stock does not
   change the CSV.
+  - `per_pack` (whole number 1 or more, absent means 1): pieces in each
+    pack, for packs whose pieces go on separate cues (a box of assorted
+    shells). The item then owns `qty x per_pack` pieces.
+  - Effect fields, all optional, read only by the preview
+    (docs/simulation.md): `colours` (list of red, green, blue, gold,
+    silver, white, purple, orange, pink, yellow, aqua); `burst` (one word
+    or a list, alternated shot by shot: peony, chrysanthemum, willow,
+    palm, crossette, strobe, crackle, ring, salute, crown, nishiki, lace,
+    time rain, coconut; brocade and kamuro read as willow, report as
+    salute); `rising` (none, tail, crackling tail, whistle, coconut tail);
+    `pattern` (cakes: straight, fan, zipper, v); `breaks` (1-3 objects,
+    each with its own `burst` and `colours`, in burst order); `height_m`
+    (break height in metres, above 0).
+  - `segments`: the sections of a cake in firing order, all from one
+    cue: a non-empty list of `{"name":"str","shots":70, ...effect
+    fields}`. Either the effect sections of one cake (a cake that changes
+    effect partway), or the chained cakes of a compound. The item's
+    `shots` is the total.
+  - `compound` (true / false, optional): the item is a compound cake, 2
+    or 3 cakes chained and fired from one cue as one unit; `qty` counts
+    compounds. The word "compound" in the name counts as `true` too. Its
+    `segments` (when known) are its cakes. The app says "compound of N"
+    only for a compound, "N sections" otherwise.
+  - `variants` (shell assortments): a non-empty list of
+    `{"name":"str", ...effect fields, "calibre_mm":150, "height_m":120}`,
+    `name` required and unique (case ignored).
+  - Unknown words in the effect fields are warnings, wrong types errors.
+- A show's `positions` (optional): firing positions, left to right in list order.
+  `id` unique within the show, `name` text, `x_m` metres along the front (any zero point,
+  negative allowed), `depth_m` optional metres back. The app shows and
+  takes feet if the device is set to feet, but always stores metres.
 - `modules` (optional): the planned modules, so scenes can be built with
   the remote off. One entry is one physical module. `channel` 0-199;
   `type` is free text (known values `18M`, `36M`); `name` optional. A `36M`
@@ -78,14 +130,24 @@ Every response carries `Access-Control-Allow-Origin: *` and
   is how the real hardware presents it (docs/protocol/verified.md); an
   `18M` or any other type covers one channel. Modules must not overlap (no
   channel covered twice), so a `36M` cannot sit on channel 199.
-- `inventory`: what is loaded on which cue. `channel` 0-199, `cue` 1-18,
+- A show's `module_positions` (optional): `{"channel":N,"position_id":"str"}`,
+  at most one per channel: the position (in that show) of the planned
+  module on that channel.
+- A show's `inventory`: what is loaded on which cue in that show. `channel` 0-199, `cue` 1-18,
   at most one entry per channel and cue. `duration_s`, `notes` and `wired`
   (true / false) are optional. `stock_id` (optional) is the id of the
   stock item on that cue; the entry still carries its own `name` (copied
   from the stock item when it is assigned), so the CSV and older readers
-  keep working. Not stored but worked out: a stock item's `used` is the
-  number of inventory entries whose `stock_id` is its id, and its `left` is
-  `qty - used`.
+  keep working. `variant` (optional) names which of the stock item's
+  `variants` is on this cue. `position_id` (optional) moves just this cue
+  to another position (a cable or breakout); otherwise the cue fires from
+  its module's position. Not stored but worked out: a stock item's `used`
+  is the number of inventory entries whose `stock_id` is its id, and its
+  `left` is `qty x per_pack - used`, both **per show** (a show's cues
+  that carry it). Stock is one pile: a show cannot use more than is owned
+  (a warning), but two shows may reuse the same pieces, so the app shows
+  "used by Bench: 3, Evening: 2 · you own 10", `left` is what the busiest
+  show leaves, and "used across shows" is a total that is not consumed.
 - `scenes`: one scene is one script on the remote. `trigger_button` is
   1-18 or the strings `"STEP"` / `"AUTO-FIRE"`. `trigger_channel` and
   `return_channel` (0-199) are optional; in the CSV a missing trigger
@@ -102,13 +164,19 @@ Every response carries `Access-Control-Allow-Origin: *` and
   rewrites the document (the app and the tool both do).
 
 `tools/scenes.py validate` checks all of this, plus: ids unique (scenes,
-shows, inventory, stock), every scene id in a show exists, no show with more than
-100 scenes. Warnings (not errors): an event whose channel and cue are not
-in the inventory, a channel used by the inventory or an event that no
-planned module covers (only when `modules` lists any), a scene with no
+shows, stock; and within each show its inventory and positions), every
+scene id in a show exists, no show with more than 100 scenes. Each show's
+cue map is checked on its own; its messages start `Show "name":`.
+Warnings (not errors): an event whose channel and cue are not in the cue
+map of a show that holds the scene, a channel used by a cue map or an event
+that no planned module covers (only when `modules` lists any), a module
+position for a channel with no planned module, a scene with no
 events or more than 1000, a show with no scenes, names outside plain
 ASCII, an inventory `stock_id` that is not in the stock, a stock item with
-`used` above `qty`.
+`used` above `qty x per_pack`, a `position_id` that is not a position, an
+inventory `variant` that is not one of its stock item's variants, a
+compound whose segment shots do not add up to its `shots`, effect words
+outside the lists.
 
 The rules are written once, in `skills/cobra-library/validate_import.py`
 (the AI skill's own checker); `tools/scenes.py` imports them from there.
@@ -117,11 +185,21 @@ The rules are written once, in `skills/cobra-library/validate_import.py`
 
 An import document is what an AI assistant (see `skills/`) or a person
 produces to load into the library: the same JSON as the library, with
-`"v":1` and **any subset** of the sections `stock`, `modules`,
-`inventory`, `scenes`, `shows`. Two optional extra top-level fields,
-`"kind":"cobra-library-import"` and `"source":"str"` (free text, for
-example the order sheet's name), are not copied into the library, and
-neither is any other top-level field. Each item in a section is a whole
+`"v":1` and **any subset** of the sections `stock`, `positions`, `modules`,
+`inventory`, `scenes`, `shows`. Optional extra top-level fields:
+`"kind":"cobra-library-import"`, `"source":"str"` (free text, for
+example the order sheet's name) and `"show":"str"` (below). None of them,
+nor any other top-level field, is copied into the library.
+
+`positions` and `inventory`, and a module's `position_id`, are a cue map
+and go into **one show**: the show the person picks (the app's Import
+screen, `tools/scenes.py import --show`), else the import's `"show"` (an
+id, or a name with case ignored), else the library's only show, else (no
+shows) a new `Main show`. With several shows and none of these, or a
+`"show"` that is not in the library, the import is refused and says why.
+Positions, modules and inventory are applied after `shows`, so an import
+can create a show and fill its cue map. Replacing the `shows` section keeps
+a kept show's cue map unless the import carries one. Each item in a section is a whole
 item, valid on its own as in the library.
 
 Pasted text may have prose or a ```` ```json ```` fence around the JSON:
@@ -136,7 +214,8 @@ The person chooses one of two ways to apply it.
 
 **Add items** (merge). For each section in the import:
 
-- `stock`, `inventory`, `scenes`, `shows` are matched by `id`. An item
+- `stock`, `positions`, `inventory`, `scenes`, `shows` are matched by `id`
+  (positions and inventory within the target show). An item
   with a new id is added at the end, in import order. An item with an id
   already there updates it in place: each field in the import replaces the
   same field, and fields only the library's item has are kept. Arrays (a
@@ -154,7 +233,7 @@ The person chooses one of two ways to apply it.
   on channel 0 therefore frees channel 1 for an imported module there.
 
 **Replace with**: each section in the import replaces that whole section
-of the library. Sections not in the import stay as they are (so a stock
+of the library (`positions` and `inventory`: of the target show). Sections not in the import stay as they are (so a stock
 list imported with Replace swaps the stock and touches nothing else).
 
 Either way the result must pass the full check above; if it does not,
@@ -183,8 +262,8 @@ with the same `t` keep their order in the document):
 hh:mm:ss.ss,channel,cue,description
 ```
 
-The description is the event's `note`, or if it has none the inventory
-name for that channel and cue, or empty. Then one last line `end`. Every
+The description is the event's `note`, or if it has none the name on that
+channel and cue in **that show's** cue map, or empty. Then one last line `end`. Every
 line ends in CR LF, the last one too. The `bench` show in
 `examples/library.json` gives exactly `examples/cobra.csv`.
 
@@ -226,15 +305,15 @@ faster).
 python3 tools/scenes.py --host <ip> info                    # rev, size, limit
 python3 tools/scenes.py --host <ip> get -o lib.json         # prints the rev
 python3 tools/scenes.py validate lib.json                   # offline; also takes an import document
-python3 tools/scenes.py --host <ip> import order.json --add      # preview only (or --replace)
+python3 tools/scenes.py --host <ip> import order.json --add      # preview only (or --replace); --show S for a cue map
 python3 tools/scenes.py --host <ip> import order.json --add --yes   # apply: one write with the rev it read
-python3 tools/scenes.py --host <ip> stock                   # stock with qty, used and left
+python3 tools/scenes.py --host <ip> stock                   # stock with qty, used (per show) and left; --show S for one show
 python3 tools/scenes.py --host <ip> put lib.json --rev 7    # refused if the bridge is no longer at rev 7
 python3 tools/scenes.py --host <ip> add-scene scene.json    # add, or replace the scene with that id
 python3 tools/scenes.py --host <ip> remove-scene finale     # also drops it from every show
-python3 tools/scenes.py --host <ip> set-inventory inv.json  # a JSON array, or a library file
-python3 tools/scenes.py --host <ip> set-modules mods.json
-python3 tools/scenes.py --host <ip> add-show evening "Evening show" bridgetest finale
+python3 tools/scenes.py --host <ip> set-inventory inv.json --show evening  # a JSON array, or a library file
+python3 tools/scenes.py --host <ip> set-modules mods.json   # --show S when they carry position_id
+python3 tools/scenes.py --host <ip> add-show evening "Evening show" bridgetest finale  # --copy-from bench copies a cue map
 python3 tools/scenes.py --host <ip> remove-show evening
 python3 tools/scenes.py --host <ip> csv evening -o show.csv
 python3 tools/scenes.py --host <ip> send evening            # store as cobra.csv; does NOT start drive mode
@@ -249,6 +328,9 @@ python3 tools/scenes.py --selftest                          # offline, fake brid
   are fine), prints the preview, and refuses if the import or the result
   has errors. It writes only with `--yes`; without it, it is a dry run.
   With `--file LIB` it works on a local file.
+- `--show` takes a show id or name. Commands that change a cue map
+  (`set-inventory`, `set-modules` with positions, `import` with inventory or
+  positions) need it when the library has more than one show.
 - `put` without `--rev` uses the bridge's current rev, so it overwrites
   whatever is there; with the rev that `get` printed it is refused if
   anything changed since.

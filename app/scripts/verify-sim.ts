@@ -11,7 +11,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { EventMsg } from "../src/api/types";
-import { Library, parseLibrary } from "../src/library/model";
+import { Library, parseLibrary, showView } from "../src/library/model";
 import {
   burstFromText,
   calibreFromText,
@@ -23,8 +23,10 @@ import {
   shotsFromText,
 } from "../src/sim/classify";
 import {
+  BREAK_GAP_S,
   buildEffects,
   describeCue,
+  layoutGround,
   heightFraction,
   layoutSlots,
   liftSeconds,
@@ -49,7 +51,8 @@ function check(name: string, actual: unknown, expected: unknown): void {
 const ok = (name: string, cond: boolean, detail?: unknown) => check(name, cond ? true : { false: detail ?? null }, true);
 
 const examples = join(__dirname, "..", "..", "examples");
-const exampleLib = parseLibrary(JSON.parse(readFileSync(join(examples, "library.json"), "utf8")));
+// the example library seen through the evening show's cue map (cue maps are per show)
+const exampleLib = showView(parseLibrary(JSON.parse(readFileSync(join(examples, "library.json"), "utf8"))), "evening");
 const stockOrder = JSON.parse(readFileSync(join(examples, "import", "stock-order.json"), "utf8")) as { stock: Library["stock"] };
 
 // ---------------------------------------------------------------- words
@@ -338,6 +341,167 @@ function fakeCtx(): { ctx: CanvasRenderingContext2D; log: Call[] } {
   p.setClock(10, false);
   check("player: seek back while paused", p.timeAt(now), 10);
   p.destroy();
+}
+
+
+// ---------------------------------------------------------------- explicit effect fields, breaks, segments, variants
+
+{
+  const base: Library = { ...exampleLib, stock: [], inventory: [], modules: [] };
+  const withStock = (stock: Record<string, unknown>, inv: Record<string, unknown> = {}): Library => ({
+    ...base,
+    stock: [{ id: "s", name: "Red peony 50mm", ...stock } as Library["stock"] extends (infer T)[] | undefined ? T : never],
+    inventory: [{ id: "c", channel: 0, cue: 1, name: String(stock.name ?? "Red peony 50mm"), stock_id: "s", ...inv }],
+  });
+  // explicit fields beat words
+  const words = describeCue(withStock({}), 0, 1);
+  check("explicit: words alone", [words.burst, words.colours], ["peony", ["red"]]);
+  const ex = describeCue(withStock({ colours: ["green", "gold"], burst: "willow" }), 0, 1);
+  check("explicit: colours and burst beat the name's words", [ex.burst, ex.colours, ex.assumed.includes("colour")], ["willow", ["green", "gold"], false]);
+  check("explicit: salute = report, brocade/nishiki = willow, coconut = palm, time rain", ["salute", "brocade", "nishiki", "coconut", "time rain", "crown", "lace"].map((b) => describeCue(withStock({ burst: b }), 0, 1).burst), [
+    "report",
+    "willow",
+    "willow",
+    "palm",
+    "timerain",
+    "chrysanthemum",
+    "strobe",
+  ]);
+  check("explicit: unknown words are ignored (falls back to the name)", describeCue(withStock({ burst: "sparkly", colours: ["mauve"] }), 0, 1).colours, ["red"]);
+  check("words: nishiki, time rain, coconut", ["Nishiki kamuro", "Time rain 75mm", "Coconut tree"].map((t) => burstFromText(t)), ["willow", "timerain", "palm"]);
+
+  // height override
+  const tall = buildEffects([{ t: 0, channel: 0, cue: 1 }], withStock({ height_m: 100 }))[0];
+  const plain = buildEffects([{ t: 0, channel: 0, cue: 1 }], withStock({}))[0];
+  ok("height_m: higher than the 50 mm guess", tall.height > plain.height, [tall.height, plain.height]);
+  ok("height_m: lift time follows the height", tall.shots[0].burstCs > plain.shots[0].burstCs);
+
+  // rising effect
+  const rise = buildEffects([{ t: 0, channel: 0, cue: 1 }], withStock({ rising: "crackling tail" }))[0];
+  check("rising: on the shell's climb", [rise.shots[0].rising, rise.rising], ["crackle", "crackle"]);
+  check("rising: coconut tail", buildEffects([{ t: 0, channel: 0, cue: 1 }], withStock({ rising: "coconut tail" }))[0].shots[0].rising, "coconut");
+  check("rising: none drawn as the dim spark", plain.shots[0].rising, undefined);
+
+  // a double-break shell
+  const dbl = buildEffects([{ t: 0, channel: 0, cue: 1 }], withStock({ breaks: [{ burst: "peony", colours: ["red"] }, { burst: "willow", colours: ["gold"] }] }))[0];
+  check("breaks: two shots", [dbl.shots.length, dbl.breaks], [2, 2]);
+  const [b1, b2] = dbl.shots;
+  check("breaks: each with its own burst and colours", [b1.burst, b1.colours, b2.burst, b2.colours], ["peony", ["#ff3b2f"], "willow", ["#ffbf3f"]]);
+  check("breaks: the second climbs from the first break, a beat later", [b2.launchCs, b2.burstCs - b1.burstCs, b2.fromHeight, b2.bx], [b1.burstCs, Math.round(BREAK_GAP_S * 100), b1.height, b1.bx]);
+  ok("breaks: the second a little higher", b2.height > b1.height, [b1.height, b2.height]);
+  ok("breaks: the effect lasts until the second burst is gone", dbl.endCs >= b2.endCs);
+  const triple = describeCue(withStock({ breaks: [{ burst: "peony" }, { burst: "ring" }, {}] }), 0, 1);
+  check("breaks: missing fields fall back to the item's (name)", triple.segments[0].breaks.map((b) => [b.bursts, b.colours]), [
+    [["peony"], ["red"]],
+    [["ring"], ["red"]],
+    [["peony"], ["red"]],
+  ]);
+  check("breaks: a cake fires every shot double", buildEffects([{ t: 0, channel: 0, cue: 1 }], withStock({ category: "cake", shots: 5, breaks: [{}, {}] }))[0].shots.length, 10);
+
+  // a compound cake: chained pieces, in order, duration split by shot count
+  const compound = withStock({
+    name: "Compound Cake 10s",
+    category: "cake",
+    duration_s: 10,
+    segments: [
+      { name: "gold willow", shots: 2 },
+      { shots: 3, burst: ["peony", "salute"], colours: ["red", "white", "blue"], pattern: "v" },
+      { shots: 5, burst: "chrysanthemum", colours: ["green"] },
+    ],
+  });
+  const cd = describeCue(compound, 0, 1);
+  check("compound: shots = sum of the pieces", [cd.shots, cd.segments.length], [10, 3]);
+  const cfx = buildEffects([{ t: 0, channel: 0, cue: 1 }], compound)[0];
+  check("compound: shots in piece order", cfx.shots.map((x) => x.burst), ["willow", "willow", "peony", "report", "peony", "chrysanthemum", "chrysanthemum", "chrysanthemum", "chrysanthemum", "chrysanthemum"]);
+  check("compound: piece colours (words in a piece's name)", [cfx.shots[0].colours, cfx.shots[2].colours, cfx.shots[3].colours, cfx.shots[9].colours], [["#ffbf3f"], ["#ff3b2f"], ["#ffffff"], ["#3dff6e"]]);
+  ok("compound: V pattern alternates left and right", cfx.shots[2].bx < cfx.x && cfx.shots[3].bx > cfx.x, cfx.shots.slice(2, 5).map((x) => x.bx));
+  ok("compound: last piece ends within the duration", cfx.shots[9].launchCs <= 1000);
+  check("compound: shots given on the item win; pieces without a count share the rest", (() => {
+    const l = withStock({ category: "cake", shots: 20, segments: [{ shots: 4 }, {}, {}] });
+    return buildEffects([{ t: 0, channel: 0, cue: 1 }], l)[0].shots.length;
+  })(), 20);
+
+  // a shell assortment: the cue picks the variant
+  const assort = (inv: Record<string, unknown>) =>
+    withStock(
+      {
+        name: "Assorted 6 inch shells",
+        category: "shell",
+        per_pack: 6,
+        variants: [
+          { name: "Red peony to gold", burst: "peony", colours: ["red"] },
+          { name: "Double break green ring", breaks: [{ burst: "ring", colours: ["green"] }, { burst: "strobe", colours: ["white"] }] },
+          { name: "Big one", burst: "willow", height_m: 150 },
+        ],
+      },
+      { name: "Assorted 6 inch shells", ...inv },
+    );
+  const v0 = describeCue(assort({}), 0, 1);
+  check("variants: none picked: the first, marked assumed", [v0.variant, v0.burst, v0.assumed.includes("variant")], ["Red peony to gold", "peony", true]);
+  const v1 = describeCue(assort({ variant: "double break green ring" }), 0, 1);
+  check("variants: picked by name (any case)", [v1.variant, v1.segments[0].breaks.length, v1.label, v1.assumed.includes("variant")], ["Double break green ring", 2, "Assorted 6 inch shells (Double break green ring)", false]);
+  check("variants: named in the notes", describeCue(assort({ notes: "the big one at the end" }), 0, 1).variant, "Big one");
+  check("variants: the variant's height", describeCue(assort({ variant: "Big one" }), 0, 1).heightM, 150);
+}
+
+// ---------------------------------------------------------------- firing positions
+
+{
+  const events = [
+    { channel: 0, cue: 1 },
+    { channel: 0, cue: 2 },
+    { channel: 1, cue: 1 },
+    { channel: 1, cue: 2 },
+    { channel: 2, cue: 1 },
+  ];
+  const lib: Library = {
+    ...exampleLib,
+    positions: [
+      { id: "left", name: "Left", x_m: 0 },
+      { id: "right", name: "Right", x_m: 30 },
+      { id: "mid", name: "Middle", x_m: 10 },
+    ],
+    modules: [
+      { channel: 0, type: "18M", position_id: "left" },
+      { channel: 1, type: "18M", position_id: "right" },
+      { channel: 2, type: "18M" },
+    ],
+    inventory: [{ id: "x", channel: 1, cue: 2, name: "On a cable", position_id: "mid" }],
+  };
+  const g = layoutGround(events, lib);
+  const at = (k: string) => g.get(k)!;
+  ok("positions: module at Left sits left of module at Right", at("0/1") < at("1/1"), [...g]);
+  ok("positions: cues at one position are fanned, not stacked", at("0/1") !== at("0/2") && Math.abs(at("0/1") - at("0/2")) <= 0.0121, [at("0/1"), at("0/2")]);
+  ok("positions: a cue override moves just that cue (10 m of 30)", at("1/2") > at("0/2") && at("1/2") < at("1/1"), [at("0/2"), at("1/2"), at("1/1")]);
+  ok("positions: a cue with no position stands right of the span", at("2/1") > at("1/1"), at("2/1"));
+  ok("positions: metres map across the span", Math.abs((at("0/1") + at("0/2")) / 2 - 0.08) < 0.03, [at("0/1"), at("0/2")]);
+  check("positions: none defined = the plain layout", [...layoutGround(events, { ...lib, positions: [] })], [...layoutSlots(events)]);
+  check("positions: defined but none used = the plain layout", [...layoutGround(events, { ...lib, modules: [], inventory: [] })], [...layoutSlots(events)]);
+  const fx = buildEffects([{ t: 0, channel: 1, cue: 1 }, { t: 0, channel: 0, cue: 1 }], lib);
+  ok("positions: effects launch from their position", fx.find((e) => e.channel === 0)!.x < fx.find((e) => e.channel === 1)!.x);
+  check("positions: one position used = the middle", [...layoutGround([{ channel: 0, cue: 1 }], lib)], [["0/1", 0.5]]);
+}
+
+// ---------------------------------------------------------------- renderer: new kinds draw
+
+{
+  const lib: Library = {
+    ...exampleLib,
+    stock: [
+      { id: "d", name: "Double", breaks: [{ burst: "peony", colours: ["red"] }, { burst: "time rain", colours: ["gold"] }], rising: "whistle" },
+      { id: "t", name: "Tail", rising: "coconut tail" },
+    ],
+    inventory: [
+      { id: "1", channel: 0, cue: 1, name: "Double", stock_id: "d" },
+      { id: "2", channel: 0, cue: 2, name: "Tail", stock_id: "t" },
+    ],
+  };
+  const effects = buildEffects([{ t: 0, channel: 0, cue: 1 }, { t: 0, channel: 0, cue: 2 }], lib);
+  for (const t of [50, 150, 250, 300, 400, 600]) {
+    const { ctx, log } = fakeCtx();
+    drawFrame(ctx, effects, t, 375, 600, { labels: true });
+    ok(`renderer: double break, time rain, whistle and coconut tail draw at ${t}`, log.length > 50, log.length);
+  }
 }
 
 // ---------------------------------------------------------------- native bundle

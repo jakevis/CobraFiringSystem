@@ -1,8 +1,8 @@
 /**
  * Import by paste: an assistant (or a person) turns an order sheet, a
  * wiring plan or scene ideas into an import document, the same JSON as the
- * library with "v":1 and any subset of the sections stock, modules,
- * inventory, scenes, shows. The pasted text may wrap it in prose or a
+ * library with "v":1 and any subset of the sections stock, positions,
+ * modules, inventory, scenes, shows. The pasted text may wrap it in prose or a
  * ```json fence. Pure functions; the screen is ImportScreen.tsx.
  *
  * Two ways to apply it (docs/scene-library.md, "Import"):
@@ -13,12 +13,18 @@
  *   pasted module replaces the modules it overlaps.
  * - "replace": each section in the paste replaces that whole section.
  * Either way the result must pass full validation, and it is one write.
+ *
+ * Cue maps belong to shows: the `inventory` and `positions` sections, and
+ * the modules' `position_id`, go into one show. The import names it with a
+ * top-level "show" (id or name, a show in the library or in the import's
+ * own `shows`), or the person picks it; a library with one show needs
+ * neither.
  */
-import { Library, moduleChannels, parseLibrary } from "./model";
-import { invKey, ItemKey, modKey, sameItem, sceneKey, showKey, stockKey } from "./sync";
+import { applyView, DEFAULT_SHOW_ID, DEFAULT_SHOW_NAME, Library, moduleChannels, parseLibrary, Show, showById, showView } from "./model";
+import { differingKeys, ItemKey, sameItem } from "./sync";
 import { validateLibrary } from "./validate";
 
-export const IMPORT_SECTIONS = ["stock", "modules", "inventory", "scenes", "shows"] as const;
+export const IMPORT_SECTIONS = ["stock", "positions", "modules", "inventory", "scenes", "shows"] as const;
 export type ImportSection = (typeof IMPORT_SECTIONS)[number];
 export type ImportMode = "add" | "replace";
 
@@ -36,6 +42,7 @@ export const MODE_TEXT: Record<ImportMode, { title: string; line: string }> = {
 
 export const SECTION_TITLE: Record<ImportSection, string> = {
   stock: "Stock",
+  positions: "Positions",
   modules: "Modules",
   inventory: "Cues",
   scenes: "Scenes",
@@ -46,6 +53,13 @@ export interface ImportDoc {
   /** The sections present in the paste (each a list of objects). */
   sections: Partial<Record<ImportSection, Record<string, unknown>[]>>;
   source?: string;
+  /** The show the cue map is for (id or name), when the import says. */
+  show?: string;
+}
+
+/** Whether the import carries a cue map (inventory, positions or module positions), so it needs a show. */
+export function needsShow(doc: ImportDoc): boolean {
+  return !!(doc.sections.inventory || doc.sections.positions || doc.sections.modules?.some((m) => "position_id" in m));
 }
 
 export type FindResult = { ok: true; doc: ImportDoc } | { ok: false; error: string };
@@ -135,8 +149,9 @@ function checkShape(o: Obj): FindResult {
   }
   if (problems.length) return { ok: false, error: `The import is not in the right shape: ${problems.join(" ")}` };
   if (!Object.keys(sections).length)
-    return { ok: false, error: "The import has none of the sections stock, modules, inventory, scenes or shows, so there is nothing to apply." };
-  return { ok: true, doc: { sections, source: typeof o.source === "string" ? o.source : undefined } };
+    return { ok: false, error: "The import has none of the sections stock, positions, modules, inventory, scenes or shows, so there is nothing to apply." };
+  if ("show" in o && (typeof o.show !== "string" || !o.show.trim())) return { ok: false, error: 'The import\'s "show" is not a show id or name.' };
+  return { ok: true, doc: { sections, source: typeof o.source === "string" ? o.source : undefined, show: typeof o.show === "string" ? o.show.trim() : undefined } };
 }
 
 // ---------------------------------------------------------------- merge
@@ -153,6 +168,8 @@ export interface SectionChange {
 
 export interface ImportResult {
   lib: Library;
+  /** The show the cue map went into (null when the import has none). */
+  show: { id: string; name: string } | null;
   changes: SectionChange[];
   /** Item keys the import changes (for the sync engine). */
   keys: ItemKey[];
@@ -174,16 +191,26 @@ function describe(section: ImportSection, x: Obj): string {
   return nameOf(x);
 }
 
-function keyOf(section: ImportSection, x: Obj): ItemKey {
-  if (section === "modules") return modKey(x.channel as number);
-  const id = idOf(x);
-  return section === "stock" ? stockKey(id) : section === "inventory" ? invKey(id) : section === "scenes" ? sceneKey(id) : showKey(id);
-}
-
 const matchKey = (section: ImportSection, x: Obj) => (section === "modules" ? `ch:${String(x.channel)}` : `id:${idOf(x)}`);
 
 function current(lib: Library, section: ImportSection): Obj[] {
   return ((lib[section] as Obj[] | undefined) ?? []) as Obj[];
+}
+
+/**
+ * The show a cue map import goes into: `choice` (the person's pick) or the
+ * import's "show", matched by id then by name (any case); with neither, the
+ * only show. A library with no shows gets a new "Main show".
+ */
+export function importShow(lib: Library, doc: ImportDoc, choice?: string | null): { show: Show; created: boolean } | { error: string } {
+  const want = choice ?? doc.show;
+  if (want) {
+    const s = showById(lib, want) ?? lib.shows.find((x) => typeof x.name === "string" && x.name.trim().toLowerCase() === want.toLowerCase());
+    return s ? { show: s, created: false } : { error: `The import is for show "${want}", which is not in the library or the import's shows.` };
+  }
+  if (lib.shows.length === 1) return { show: lib.shows[0], created: false };
+  if (!lib.shows.length) return { show: { id: DEFAULT_SHOW_ID, name: DEFAULT_SHOW_NAME, scene_ids: [] }, created: true };
+  return { error: `Cue maps belong to a show and the library has ${lib.shows.length}: say which (add "show": "<id or name>" to the import, or pick one).` };
 }
 
 /** Add mode for one section: match, update (fields replaced, others kept), append. */
@@ -217,19 +244,66 @@ function addSection(section: ImportSection, before: Obj[], pasted: Obj[]): Obj[]
   return list.filter((x) => !gone.has(x));
 }
 
-/** What applying `doc` to `lib` in `mode` gives, with a per-section summary, errors and warnings. */
-export function applyImport(lib: Library, doc: ImportDoc, mode: ImportMode): ImportResult {
+/** The order sections are applied in: shows before the cue map that may name one of them. */
+const APPLY_ORDER: ImportSection[] = ["stock", "scenes", "shows", "modules", "positions", "inventory"];
+
+/**
+ * What applying `doc` to `lib` in `mode` gives, with a per-section summary,
+ * errors and warnings. `showChoice`: the show the person picked for the
+ * cue map (else the import's "show", else the only show).
+ */
+export function applyImport(lib: Library, doc: ImportDoc, mode: ImportMode, showChoice?: string | null): ImportResult {
   let next: Library = { ...lib };
   const changes: SectionChange[] = [];
-  const keys = new Set<ItemKey>();
-  for (const section of IMPORT_SECTIONS) {
-    const pasted = doc.sections[section];
-    if (!pasted) continue;
-    const before = current(lib, section);
-    let after: Obj[];
-    if (mode === "replace") after = pasted.map((x) => ({ ...x }));
-    else after = addSection(section, before, pasted);
-    next = { ...next, [section]: after };
+  const errors: string[] = [];
+  let target: Show | null = null;
+  for (const section of APPLY_ORDER) {
+    const pasted0 = doc.sections[section];
+    if (!pasted0) continue;
+    let pasted = pasted0;
+    const perShow = section === "positions" || section === "inventory";
+    if (perShow || (section === "modules" && needsShow(doc))) {
+      if (!target) {
+        const r = importShow(next, doc, showChoice);
+        if ("error" in r) {
+          errors.push(r.error);
+          break;
+        }
+        target = r.show;
+        if (r.created) next = { ...next, shows: [...next.shows, r.show] };
+      }
+    }
+    // Planned modules are shared; their positions go into the target show.
+    let placed: Obj[] = [];
+    if (section === "modules") {
+      placed = pasted.filter((m) => "position_id" in m);
+      pasted = pasted.map((m) => {
+        const c = { ...m };
+        delete c.position_id;
+        return c;
+      });
+    }
+    const scope: Library = perShow && target ? showView(next, target.id) : next;
+    const before = current(scope, section);
+    let after = mode === "replace" ? pasted.map((x) => ({ ...x })) : addSection(section, before, pasted);
+    if (section === "shows" && mode === "replace") {
+      // A show's cue map is not part of the shows list as pasted: a show kept by id keeps its own.
+      const old = new Map(before.map((x) => [idOf(x), x]));
+      after = after.map((x) => {
+        const o = old.get(idOf(x));
+        if (!o) return x;
+        const keep: Obj = {};
+        for (const k of ["inventory", "positions", "module_positions"]) if (k in o && !(k in x)) keep[k] = o[k];
+        return { ...keep, ...x };
+      });
+    }
+    if (perShow && target) next = applyView(next, target.id, { ...scope, [section]: after });
+    else next = { ...next, [section]: after };
+    if (placed.length && target) {
+      const view = showView(next, target.id);
+      const where = new Map(placed.map((m) => [m.channel, m.position_id]));
+      next = applyView(next, target.id, { ...view, modules: (view.modules ?? []).map((m) => (where.has(m.channel) ? { ...m, position_id: where.get(m.channel) as string } : m)) });
+    }
 
     const beforeBy = new Map(before.map((x) => [matchKey(section, x), x]));
     const afterBy = new Map(after.map((x) => [matchKey(section, x), x]));
@@ -240,22 +314,20 @@ export function applyImport(lib: Library, doc: ImportDoc, mode: ImportMode): Imp
       if (!old) change.added.push(describe(section, x));
       else if (!sameItem(old, x)) change.updated.push(describe(section, x));
       else if (pastedKeys.has(matchKey(section, x))) change.unchanged++;
-      if (!old || !sameItem(old, x)) keys.add(keyOf(section, x));
     }
-    for (const x of before) {
-      if (afterBy.has(matchKey(section, x))) continue;
-      change.removed.push(describe(section, x));
-      keys.add(keyOf(section, x));
-    }
+    for (const x of before) if (!afterBy.has(matchKey(section, x))) change.removed.push(describe(section, x));
     changes.push(change);
   }
+  changes.sort((a, b) => IMPORT_SECTIONS.indexOf(a.section) - IMPORT_SECTIONS.indexOf(b.section));
   const v = validateLibrary(next);
   const had = new Set(validateLibrary(lib).warnings);
+  const out = parseLibrary(next);
   return {
-    lib: parseLibrary(next),
+    lib: out,
+    show: target ? { id: target.id, name: target.name } : null,
     changes,
-    keys: [...keys],
-    errors: v.errors,
+    keys: differingKeys(lib, out),
+    errors: [...errors, ...v.errors],
     warnings: v.warnings.filter((w) => !had.has(w)),
     oldWarnings: v.warnings.filter((w) => had.has(w)).length,
   };

@@ -5,7 +5,7 @@
  * import is applied. Messages name items by name or id, not by index, so
  * the same problem reads the same before and after an edit.
  */
-import { moduleChannels } from "./model";
+import { BURST_ALIASES, BURST_TYPES, EFFECT_COLOURS, MAX_BREAKS, moduleChannels, PATTERNS, RISING_EFFECTS } from "./model";
 
 export interface Validation {
   errors: string[];
@@ -67,6 +67,32 @@ export function validateLibrary(lib: unknown): Validation {
   if ("stock" in lib && !Array.isArray(lib.stock)) errors.push('"stock": not a list.');
   const list = (k: string): unknown[] => (Array.isArray(lib[k]) ? (lib[k] as unknown[]) : []);
 
+  // firing positions: a show's own (or the legacy global list); `scope` prefixes messages
+  const positionsOf = (scope: string, raw: unknown): Set<string> => {
+    const posIds = new Set<string>();
+    if (raw !== undefined && !Array.isArray(raw)) {
+      errors.push(`${scope}positions: not a list.`);
+      return posIds;
+    }
+    ((raw as unknown[] | undefined) ?? []).forEach((p, i) => {
+      if (!isObj(p)) return errors.push(`${scope}Position ${i + 1}: not an object.`);
+      const w = scope + label("Position", i, p);
+      if (ident(w, p.id)) {
+        if (posIds.has(p.id)) errors.push(`${w}: position id "${p.id}" is used twice.`);
+        posIds.add(p.id);
+      }
+      text(`${w} name`, p.name, true);
+      if (!isNum(p.x_m)) errors.push(`${w} x_m: ${show(p.x_m)} is not a number (metres along the front).`);
+      if ("depth_m" in p && !isNum(p.depth_m)) errors.push(`${w} depth_m: ${show(p.depth_m)} is not a number (metres back).`);
+    });
+    return posIds;
+  };
+  const posRef = (posIds: Set<string>, where: string, v: unknown) => {
+    if (typeof v !== "string" || !v) errors.push(`${where} position_id: ${show(v)} is not a position id.`);
+    else if (!posIds.has(v)) warnings.push(`${where}: position "${v}" is not in the positions list.`);
+  };
+  const legacyPos = "positions" in lib ? positionsOf("", lib.positions) : new Set<string>();
+
   // modules
   const modCh = new Map<number, Obj>();
   const modules = list("modules");
@@ -76,6 +102,7 @@ export function validateLibrary(lib: unknown): Validation {
     if (typeof m.type !== "string" || !m.type) errors.push(`${w}: type missing or empty.`);
     else text(`${w} type`, m.type, true);
     text(`${w} name`, m.name, false);
+    if ("position_id" in m) posRef(legacyPos, w, m.position_id);
     if (!range(`${w} channel`, m.channel, 0, 199, true)) return;
     const chans = moduleChannels({ channel: m.channel as number, type: String(m.type) });
     const last = chans[chans.length - 1];
@@ -91,9 +118,88 @@ export function validateLibrary(lib: unknown): Validation {
     if (modules.length && !modCh.has(ch) && !unplanned.has(ch)) unplanned.set(ch, where);
   };
 
+  // a stock item's effect details: wrong types are errors, words the simulation does not know are warnings
+  const colourList = (where: string, v: unknown) => {
+    if (!Array.isArray(v) || v.some((c) => typeof c !== "string")) return errors.push(`${where}: ${show(v)} is not a list of colour names.`);
+    const odd = (v as string[]).filter((c) => !(EFFECT_COLOURS as readonly string[]).includes(c.trim().toLowerCase()));
+    if (odd.length) warnings.push(`${where}: ${odd.map((c) => `"${c}"`).join(", ")} not known (known: ${EFFECT_COLOURS.join(", ")}); ignored by the preview.`);
+  };
+  const burstWord = (where: string, v: unknown) => {
+    const words = Array.isArray(v) && v.length ? v : [v];
+    if (words.some((x) => typeof x !== "string")) return errors.push(`${where}: ${show(v)} is not a burst word or a list of them.`);
+    const odd = (words as string[]).filter((x) => !(BURST_TYPES as readonly string[]).includes(x.trim().toLowerCase()) && !(x.trim().toLowerCase() in BURST_ALIASES));
+    if (odd.length) warnings.push(`${where}: ${odd.map((x) => `"${x}"`).join(", ")} not a known burst (known: ${BURST_TYPES.join(", ")}); ignored by the preview.`);
+  };
+  const word = (where: string, v: unknown, known: readonly string[]) => {
+    if (typeof v !== "string") errors.push(`${where}: ${show(v)} is not text.`);
+    else if (!known.includes(v.trim().toLowerCase())) warnings.push(`${where}: "${v}" is not known (known: ${known.join(", ")}); ignored by the preview.`);
+  };
+  const posNum = (where: string, v: unknown) => {
+    if (!(isNum(v) && v > 0)) errors.push(`${where}: ${show(v)} is not a number above 0.`);
+  };
+  /** The fields a stock item, a segment and a variant share. */
+  const effect = (w: string, s: Obj) => {
+    if ("colours" in s) colourList(`${w} colours`, s.colours);
+    if ("burst" in s) burstWord(`${w} burst`, s.burst);
+    if ("rising" in s) word(`${w} rising`, s.rising, RISING_EFFECTS);
+    if ("pattern" in s) word(`${w} pattern`, s.pattern, PATTERNS);
+    if ("height_m" in s) posNum(`${w} height_m`, s.height_m);
+    if ("breaks" in s) {
+      const b = s.breaks;
+      if (!Array.isArray(b) || b.length < 1 || b.length > MAX_BREAKS) return errors.push(`${w} breaks: not a list of 1 to ${MAX_BREAKS} breaks.`);
+      b.forEach((x: unknown, k: number) => {
+        if (!isObj(x)) return errors.push(`${w} break ${k + 1}: not an object.`);
+        if ("burst" in x) burstWord(`${w} break ${k + 1} burst`, x.burst);
+        if ("colours" in x) colourList(`${w} break ${k + 1} colours`, x.colours);
+      });
+    }
+  };
+  const stockVariantNames = new Map<string, Set<string>>();
+  const effectParts = (w: string, s: Obj) => {
+    effect(w, s);
+    if ("per_pack" in s && !(isInt(s.per_pack) && s.per_pack >= 1)) errors.push(`${w} per_pack: ${show(s.per_pack)} is not a whole number 1 or more.`);
+    if ("compound" in s && typeof s.compound !== "boolean") errors.push(`${w} compound: ${show(s.compound)} is not true or false.`);
+    if ("segments" in s) {
+      const segs = s.segments;
+      if (!Array.isArray(segs) || !segs.length) errors.push(`${w} segments: not a list with at least one segment.`);
+      else {
+        let sum = 0;
+        let all = true;
+        segs.forEach((g: unknown, k: number) => {
+          const wg = `${w} segment ${k + 1}`;
+          if (!isObj(g)) return errors.push(`${wg}: not an object.`);
+          text(`${wg} name`, g.name, false);
+          if ("shots" in g && !(isInt(g.shots) && g.shots >= 1)) errors.push(`${wg} shots: ${show(g.shots)} is not a whole number 1 or more.`);
+          if (isInt(g.shots)) sum += g.shots;
+          else all = false;
+          effect(wg, g);
+        });
+        if (all && isInt(s.shots) && sum !== s.shots) warnings.push(`${w}: the segments add up to ${sum} shots but the item says ${s.shots}.`);
+      }
+    }
+    if ("variants" in s) {
+      const vs = s.variants;
+      if (!Array.isArray(vs) || !vs.length) return errors.push(`${w} variants: not a list with at least one variant.`);
+      const names = new Set<string>();
+      vs.forEach((v: unknown, k: number) => {
+        const wv = `${w} variant ${k + 1}`;
+        if (!isObj(v)) return errors.push(`${wv}: not an object.`);
+        text(`${wv} name`, v.name, true);
+        if (typeof v.name === "string") {
+          const n = v.name.trim().toLowerCase();
+          if (names.has(n)) errors.push(`${wv}: the name "${v.name}" is used twice.`);
+          names.add(n);
+        }
+        if ("calibre_mm" in v) posNum(`${wv} calibre_mm`, v.calibre_mm);
+        effect(wv, v);
+      });
+      if (typeof s.id === "string") stockVariantNames.set(s.id, names);
+    }
+  };
+
   // stock
   const stockIds = new Map<string, number>();
-  const stockQty = new Map<string, { name: string; qty: number }>();
+  const stockQty = new Map<string, { name: string; qty: number; perPack: number }>();
   list("stock").forEach((s, i) => {
     if (!isObj(s)) return errors.push(`Stock item ${i + 1}: not an object.`);
     const w = label("Stock", i, s);
@@ -111,46 +217,65 @@ export function validateLibrary(lib: unknown): Validation {
     if ("duration_s" in s && !(isNum(s.duration_s) && s.duration_s >= 0)) errors.push(`${w} duration_s: ${show(s.duration_s)} is not a number 0 or more.`);
     if ("shots" in s && !(isInt(s.shots) && s.shots >= 1)) errors.push(`${w} shots: ${show(s.shots)} is not a whole number 1 or more.`);
     if ("calibre_mm" in s && !(isNum(s.calibre_mm) && s.calibre_mm > 0)) errors.push(`${w} calibre_mm: ${show(s.calibre_mm)} is not a number above 0.`);
-    if (typeof s.id === "string" && !stockQty.has(s.id)) stockQty.set(s.id, { name: typeof s.name === "string" ? s.name : s.id, qty });
+    effectParts(w, s);
+    const perPack = isInt(s.per_pack) && s.per_pack >= 1 ? s.per_pack : 1;
+    if (typeof s.id === "string" && !stockQty.has(s.id)) stockQty.set(s.id, { name: typeof s.name === "string" ? s.name : s.id, qty, perPack });
   });
 
-  // inventory
-  const inv = new Map<string, string>();
-  const invIds = new Set<string>();
-  const used = new Map<string, number>();
-  list("inventory").forEach((e, i) => {
-    if (!isObj(e)) return errors.push(`Cue entry ${i + 1}: not an object.`);
-    const where = isInt(e.channel) && isInt(e.cue) ? `Cue ${e.channel}/${e.cue}` : label("Cue entry", i, e);
-    if (ident(where, e.id)) {
-      if (invIds.has(e.id)) errors.push(`${where}: inventory id "${e.id}" is used twice.`);
-      invIds.add(e.id);
+  // a cue map: a show's (or the legacy global one); returns the channel/cue keys it holds
+  const cueMap = (scope: string, raw: unknown, posIds: Set<string>): Set<string> => {
+    const inv = new Map<string, string>();
+    const invIds = new Set<string>();
+    const used = new Map<string, number>();
+    if (raw !== undefined && !Array.isArray(raw)) {
+      errors.push(`${scope}inventory: not a list.`);
+      return new Set();
     }
-    const a = range(`${where} channel`, e.channel, 0, 199, true);
-    const b = range(`${where} cue`, e.cue, 1, 18, true);
-    if (a) planned(where, e.channel as number);
-    if (a && b) {
-      const key = `${e.channel}/${e.cue}`;
-      const other = inv.get(key);
-      if (other !== undefined) errors.push(`Channel ${e.channel} cue ${e.cue} has two entries ("${other}" and "${String(e.name)}").`);
-      else inv.set(key, String(e.name));
+    ((raw as unknown[] | undefined) ?? []).forEach((e, i) => {
+      if (!isObj(e)) return errors.push(`${scope}Cue entry ${i + 1}: not an object.`);
+      const where = scope + (isInt(e.channel) && isInt(e.cue) ? `Cue ${e.channel}/${e.cue}` : label("Cue entry", i, e));
+      if (ident(where, e.id)) {
+        if (invIds.has(e.id)) errors.push(`${where}: inventory id "${e.id}" is used twice.`);
+        invIds.add(e.id);
+      }
+      const a = range(`${where} channel`, e.channel, 0, 199, true);
+      const b = range(`${where} cue`, e.cue, 1, 18, true);
+      if (a) planned(where, e.channel as number);
+      if (a && b) {
+        const key = `${e.channel}/${e.cue}`;
+        const other = inv.get(key);
+        if (other !== undefined) errors.push(`${scope}Channel ${e.channel} cue ${e.cue} has two entries ("${other}" and "${String(e.name)}").`);
+        else inv.set(key, String(e.name));
+      }
+      text(`${where} name`, e.name, true, true);
+      if ("duration_s" in e && !(isNum(e.duration_s) && e.duration_s >= 0)) errors.push(`${where} duration_s: ${show(e.duration_s)} is not a number 0 or more.`);
+      text(`${where} notes`, e.notes, false);
+      if ("wired" in e && typeof e.wired !== "boolean") errors.push(`${where} wired: ${show(e.wired)} is not true or false.`);
+      if ("position_id" in e) posRef(posIds, where, e.position_id);
+      if ("variant" in e) {
+        text(`${where} variant`, e.variant, true);
+        const names = typeof e.stock_id === "string" ? stockVariantNames.get(e.stock_id) : undefined;
+        if (typeof e.variant === "string" && (!names || !names.has(e.variant.trim().toLowerCase())))
+          warnings.push(`${where} ("${String(e.name)}"): variant "${e.variant}" is not one of its stock item's variants.`);
+      }
+      if ("stock_id" in e) {
+        if (typeof e.stock_id !== "string" || !e.stock_id) errors.push(`${where} stock_id: ${show(e.stock_id)} is not a stock id.`);
+        else if (!stockQty.has(e.stock_id)) warnings.push(`${where} ("${String(e.name)}"): stock item "${e.stock_id}" is not in the stock list.`);
+        else used.set(e.stock_id, (used.get(e.stock_id) ?? 0) + 1);
+      }
+    });
+    for (const [id, n] of used) {
+      const s = stockQty.get(id)!;
+      const owned = s.qty * s.perPack;
+      if (n > owned) warnings.push(`${scope}Stock "${s.name}": ${n} cues use it but only ${owned} ${owned === 1 ? "is" : "are"} owned.`);
     }
-    text(`${where} name`, e.name, true, true);
-    if ("duration_s" in e && !(isNum(e.duration_s) && e.duration_s >= 0)) errors.push(`${where} duration_s: ${show(e.duration_s)} is not a number 0 or more.`);
-    text(`${where} notes`, e.notes, false);
-    if ("wired" in e && typeof e.wired !== "boolean") errors.push(`${where} wired: ${show(e.wired)} is not true or false.`);
-    if ("stock_id" in e) {
-      if (typeof e.stock_id !== "string" || !e.stock_id) errors.push(`${where} stock_id: ${show(e.stock_id)} is not a stock id.`);
-      else if (!stockQty.has(e.stock_id)) warnings.push(`${where} ("${String(e.name)}"): stock item "${e.stock_id}" is not in the stock list.`);
-      else used.set(e.stock_id, (used.get(e.stock_id) ?? 0) + 1);
-    }
-  });
-  for (const [id, n] of used) {
-    const s = stockQty.get(id)!;
-    if (n > s.qty) warnings.push(`Stock "${s.name}": ${n} cues use it but only ${s.qty} ${s.qty === 1 ? "is" : "are"} owned.`);
-  }
+    return new Set(inv.keys());
+  };
+  const legacyInv = cueMap("", lib.inventory, legacyPos);
 
   // scenes
   const sceneIds = new Set<string>();
+  const sceneCues = new Map<string, { where: string; key: string; channel: number; cue: number }[]>();
   list("scenes").forEach((s, i) => {
     if (!isObj(s)) return errors.push(`Scene ${i + 1}: not an object.`);
     const w = label("Scene", i, s);
@@ -175,7 +300,7 @@ export function validateLibrary(lib: unknown): Validation {
       const b = range(`${we} cue`, e.cue, 1, 18, true);
       text(`${we} note`, e.note, false, true);
       if (a) planned(we, e.channel as number);
-      if (a && b && !inv.has(`${e.channel}/${e.cue}`)) warnings.push(`${we}: channel ${e.channel} cue ${e.cue} is not in the inventory.`);
+      if (a && b && typeof s.id === "string") sceneCues.set(s.id, [...(sceneCues.get(s.id) ?? []), { where: we, key: `${e.channel}/${e.cue}`, channel: e.channel as number, cue: e.cue as number }]);
     });
   });
   for (const [ch, where] of [...unplanned].sort((x, y) => x[0] - y[0]))
@@ -183,6 +308,7 @@ export function validateLibrary(lib: unknown): Validation {
 
   // shows
   const showIds = new Set<string>();
+  const missing = new Set<string>();
   list("shows").forEach((sh, i) => {
     if (!isObj(sh)) return errors.push(`Show ${i + 1}: not an object.`);
     const w = label("Show", i, sh);
@@ -195,7 +321,31 @@ export function validateLibrary(lib: unknown): Validation {
     for (const sid of sh.scene_ids) if (typeof sid !== "string" || !sceneIds.has(sid)) errors.push(`${w}: scene ${show(sid)} does not exist.`);
     if (sh.scene_ids.length > SCRIPTS_MAX) errors.push(`${w}: ${sh.scene_ids.length} scenes; the remote holds at most ${SCRIPTS_MAX} scripts.`);
     if (!sh.scene_ids.length) warnings.push(`${w}: no scenes.`);
+    // the show's own cue map; events resolve against it (or the legacy global one if the show has none)
+    const scope = `${w}: `;
+    const posIds = "positions" in sh ? positionsOf(scope, sh.positions) : legacyPos;
+    if ("module_positions" in sh) {
+      if (!Array.isArray(sh.module_positions)) errors.push(`${scope}module_positions: not a list.`);
+      else {
+        const seen = new Set<number>();
+        sh.module_positions.forEach((m: unknown, k: number) => {
+          if (!isObj(m)) return errors.push(`${scope}module position ${k + 1}: not an object.`);
+          const wm = `${scope}Module position on channel ${String(m.channel)}`;
+          if (!range(`${wm} channel`, m.channel, 0, 199, true)) return;
+          if (seen.has(m.channel as number)) errors.push(`${wm}: channel ${String(m.channel)} is placed twice.`);
+          seen.add(m.channel as number);
+          if (modules.length && !modules.some((x) => isObj(x) && x.channel === m.channel)) warnings.push(`${wm}: no planned module on channel ${String(m.channel)}.`);
+          posRef(posIds, wm, m.position_id);
+        });
+      }
+    }
+    const cues = "inventory" in sh ? cueMap(scope, sh.inventory, posIds) : legacyInv;
+    for (const sid of sh.scene_ids) {
+      if (typeof sid !== "string") continue;
+      for (const e of sceneCues.get(sid) ?? []) if (!cues.has(e.key)) missing.add(`${e.where}: channel ${e.channel} cue ${e.cue} is not in the cue map of show ${JSON.stringify(sh.name ?? sh.id)}.`);
+    }
   });
+  warnings.push(...missing);
 
   return { errors, warnings };
 }

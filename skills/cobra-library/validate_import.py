@@ -14,13 +14,20 @@ import json
 import re
 import sys
 
-SECTIONS = ("stock", "modules", "inventory", "scenes", "shows")
+SECTIONS = ("stock", "positions", "modules", "inventory", "scenes", "shows")
 REQUIRED = ("inventory", "scenes", "shows")      # in a whole library; an import may hold any subset
 IMPORT_KIND = "cobra-library-import"
 BUTTON_WORDS = ("STEP", "AUTO-FIRE")
 T_MAX = 99 * 360000 + 59 * 6000 + 5999   # 99:59:59.99 in hundredths
 SCRIPTS_MAX = 100                        # the remote holds at most 100 scripts
 EVENTS_MAX = 1000                        # per script
+COLOURS = ("red", "green", "blue", "gold", "silver", "white", "purple", "orange", "pink", "yellow", "aqua")
+BURSTS = ("peony", "chrysanthemum", "willow", "palm", "crossette", "strobe", "crackle", "ring", "salute", "crown",
+          "nishiki", "lace", "time rain", "coconut")
+BURST_ALIASES = {"brocade": "willow", "kamuro": "willow", "report": "salute"}
+RISING = ("none", "tail", "crackling tail", "whistle", "coconut tail")
+PATTERNS = ("straight", "fan", "zipper", "v")
+MAX_BREAKS = 3
 SLUG = re.compile(r"^[a-z0-9]+(?:[-_.][a-z0-9]+)*$")
 
 
@@ -45,8 +52,144 @@ def stock_qty(item):
     return q if is_int(q) else 1
 
 
+def stock_per_pack(item):
+    """per_pack (pieces per pack), absent or invalid meaning 1."""
+    p = item.get("per_pack", 1)
+    return p if is_int(p) and p >= 1 else 1
+
+
+def stock_units(item):
+    """Pieces owned: qty (packs) x per_pack."""
+    return stock_qty(item) * stock_per_pack(item)
+
+
+DEFAULT_SHOW_ID = "main"
+DEFAULT_SHOW_NAME = "Main show"
+CUE_MAP_KEYS = ("inventory", "positions", "module_positions")
+
+
+def migrate_cue_maps(lib):
+    """One cue map per show (as the app's migrateCueMaps). An older library's global inventory, positions and
+    module position_id are copied into every show without its own (into a new "Main show" when there are no
+    shows); the global ones are emptied. A library already in this shape comes back unchanged. Returns a new
+    dict; the input is not changed."""
+    if not isinstance(lib, dict):
+        return lib
+    inv = [e for e in lib.get("inventory") or [] if isinstance(e, dict)] if isinstance(lib.get("inventory"), list) else []
+    pos = [p for p in lib.get("positions") or [] if isinstance(p, dict)] if isinstance(lib.get("positions"), list) else []
+    mods = lib.get("modules") if isinstance(lib.get("modules"), list) else []
+    placed = [m for m in mods if isinstance(m, dict) and isinstance(m.get("position_id"), str) and is_int(m.get("channel"))]
+    legacy = bool(inv or pos or placed)
+    if not legacy and "positions" not in lib:
+        return lib
+    out = dict(lib)
+    out["inventory"] = []
+    out.pop("positions", None)
+    if not legacy:
+        return out
+    mp = [{"channel": m["channel"], "position_id": m["position_id"]} for m in placed]
+    shows = lib.get("shows") if isinstance(lib.get("shows"), list) and lib.get("shows") else \
+        [{"id": DEFAULT_SHOW_ID, "name": DEFAULT_SHOW_NAME, "scene_ids": []}]
+    new_shows = []
+    for sh in shows:
+        if not isinstance(sh, dict):
+            new_shows.append(sh)
+            continue
+        n = dict(sh)
+        if not isinstance(sh.get("inventory"), list) and inv:
+            n["inventory"] = json.loads(json.dumps(inv))
+        if not isinstance(sh.get("positions"), list) and pos:
+            n["positions"] = json.loads(json.dumps(pos))
+        if not isinstance(sh.get("module_positions"), list) and mp:
+            n["module_positions"] = json.loads(json.dumps(mp))
+        new_shows.append(n)
+    out["shows"] = new_shows
+    if "modules" in lib and isinstance(lib["modules"], list):
+        out["modules"] = [{k: v for k, v in m.items() if k != "position_id"} if isinstance(m, dict) else m
+                          for m in lib["modules"]]
+    return out
+
+
+def find_show(lib, want):
+    """The show with id want, else the one named want (any case); None if neither."""
+    shows = [s for s in lib.get("shows") or [] if isinstance(s, dict)]
+    for s in shows:
+        if s.get("id") == want:
+            return s
+    for s in shows:
+        if isinstance(s.get("name"), str) and s["name"].strip().lower() == str(want).strip().lower():
+            return s
+    return None
+
+
+def show_view(lib, show_id):
+    """The library as seen from one show (as the app's showView): that show's inventory and positions, and
+    each planned module with its position_id in that show."""
+    sh = find_show(lib, show_id) if show_id is not None else None
+    view = dict(lib)
+    view["inventory"] = list((sh or {}).get("inventory") or [])
+    view["positions"] = list((sh or {}).get("positions") or [])
+    mp = {m.get("channel"): m.get("position_id") for m in (sh or {}).get("module_positions") or [] if isinstance(m, dict)}
+    if isinstance(lib.get("modules"), list):
+        mods = []
+        for m in lib["modules"]:
+            if not isinstance(m, dict):
+                mods.append(m)
+                continue
+            c = {k: v for k, v in m.items() if k != "position_id"}
+            if m.get("channel") in mp:
+                c["position_id"] = mp[m.get("channel")]
+            mods.append(c)
+        view["modules"] = mods
+    return view
+
+
+def apply_view(lib, show_id, view):
+    """Writes a show view back (as the app's applyView): inventory, positions and module positions into the
+    show; everything else (modules without positions, stock, scenes) from the view."""
+    out = dict(view)
+    out["inventory"] = lib.get("inventory", [])
+    if "positions" in lib:
+        out["positions"] = lib["positions"]
+    else:
+        out.pop("positions", None)
+    mods = view.get("modules") if isinstance(view.get("modules"), list) else None
+    shows = []
+    for sh in view.get("shows") or []:
+        if isinstance(sh, dict) and sh.get("id") == show_id:
+            n = dict(sh)
+            mp = [{"channel": m["channel"], "position_id": m["position_id"]} for m in mods or []
+                  if isinstance(m, dict) and isinstance(m.get("position_id"), str)]
+            for k, v in (("inventory", view.get("inventory") or []), ("positions", view.get("positions") or []),
+                         ("module_positions", mp)):
+                if v or isinstance(sh.get(k), list):
+                    n[k] = v
+                else:
+                    n.pop(k, None)
+            sh = n
+        shows.append(sh)
+    out["shows"] = shows
+    if mods is not None:
+        out["modules"] = [{k: v for k, v in m.items() if k != "position_id"} if isinstance(m, dict) else m for m in mods]
+    return out
+
+
+def stock_usage_by_show(lib):
+    """[(stock item, [(show, used)], most used by one show)] in stock order, for every show that uses it. Stock
+    is one pile shared by the shows: nothing is consumed between them."""
+    per = [(sh, {s.get("id"): u for s, u, _ in stock_usage(show_view(lib, sh.get("id")))})
+           for sh in lib.get("shows") or [] if isinstance(sh, dict)]
+    out = []
+    for s in lib.get("stock") or []:
+        if isinstance(s, dict):
+            uses = [(sh, u.get(s.get("id"), 0)) for sh, u in per if u.get(s.get("id"), 0)]
+            out.append((s, uses, max([n for _, n in uses], default=0)))
+    return out
+
+
 def stock_usage(lib):
-    """[(stock item, used, left)] in stock order: used = inventory entries whose stock_id is the item's id."""
+    """[(stock item, used, left)] in stock order: used = inventory entries whose stock_id is the item's id, over
+    one cue map (pass a show view, see show_view); left = qty x per_pack - used."""
     used = {}
     for e in lib.get("inventory") or []:
         if isinstance(e, dict) and isinstance(e.get("stock_id"), str):
@@ -55,7 +198,7 @@ def stock_usage(lib):
     for s in lib.get("stock") or []:
         if isinstance(s, dict):
             u = used.get(s.get("id"), 0)
-            out.append((s, u, stock_qty(s) - u))
+            out.append((s, u, stock_units(s) - u))
     return out
 
 
@@ -120,19 +263,157 @@ def validate(lib, partial=False):
             warns.append(f'"kind" is {lib["kind"]!r}; expected "{IMPORT_KIND}"')
         if "source" in lib and not isinstance(lib["source"], str):
             warns.append('"source" is not a string')
-        extra = [k for k in lib if k not in SECTIONS + ("v", "kind", "source")]
+        if "show" in lib and (not isinstance(lib["show"], str) or not lib["show"].strip()):
+            errs.append('"show": not a show id or name')
+        if "show" in lib and not any(k in lib for k in ("inventory", "positions", "modules")):
+            warns.append('"show" is set but the import has no inventory, positions or modules for it')
+        extra = [k for k in lib if k not in SECTIONS + ("v", "kind", "source", "show")]
         if extra:
             warns.append("top-level field(s) " + ", ".join(repr(k) for k in extra) + " are not imported")
     else:
         for k in REQUIRED:
             if not isinstance(lib.get(k), list):
                 errs.append(f'"{k}": missing or not an array')
-        for k in ("modules", "stock"):
+        for k in ("modules", "stock", "positions"):
             if k in lib and not isinstance(lib[k], list):
                 errs.append(f'"{k}": not an array')
 
     def section(k):
         return lib.get(k) if isinstance(lib.get(k), list) else []
+
+    def positions_of(scope, items, label="positions"):
+        """{id: index} of one positions list (a show's, an import's or the legacy global one)."""
+        ids = {}
+        for i, p in enumerate(items):
+            w = f"{scope}{label}[{i}]"
+            if not isinstance(p, dict):
+                errs.append(f"{w}: not an object")
+                continue
+            if ident(f"{w}.id", p.get("id")):
+                if p["id"] in ids:
+                    errs.append(f"{w}: position id {p['id']!r} is used twice ({label}[{ids[p['id']]}])")
+                ids.setdefault(p["id"], i)
+                w = f"{scope}position {p['id']!r}"
+            text(f"{w}.name", p.get("name"))
+            if not is_num(p.get("x_m")):
+                errs.append(f"{w}.x_m: {p.get('x_m')!r} is not a number (metres along the front)")
+            if "depth_m" in p and not is_num(p["depth_m"]):
+                errs.append(f"{w}.depth_m: {p['depth_m']!r} is not a number (metres back)")
+        return ids
+
+    pos_ids = positions_of("", section("positions"))
+    check_pos_refs = not partial or "positions" in lib
+
+    def pos_ref(where, v, ids=None, check=None):
+        ids = pos_ids if ids is None else ids
+        check = check_pos_refs if check is None else check
+        if not isinstance(v, str) or not v:
+            errs.append(f"{where}.position_id: {v!r} is not a non-empty string")
+        elif check and v not in ids:
+            warns.append(f"{where}.position_id: {v!r} is not in the positions")
+
+    def colour_list(where, v):
+        if not isinstance(v, list) or not all(isinstance(c, str) for c in v):
+            errs.append(f"{where}: {v!r} is not an array of colour names")
+            return
+        odd = [c for c in v if c.strip().lower() not in COLOURS]
+        if odd:
+            warns.append(f"{where}: {', '.join(repr(c) for c in odd)} not known (known: {', '.join(COLOURS)}); "
+                         "ignored by the preview")
+
+    def burst_word(where, v):
+        words = v if isinstance(v, list) and v else [v]
+        if not all(isinstance(x, str) for x in words):
+            errs.append(f"{where}: {v!r} is not a burst word or an array of them")
+            return
+        odd = [x for x in words if x.strip().lower() not in BURSTS and x.strip().lower() not in BURST_ALIASES]
+        if odd:
+            warns.append(f"{where}: {', '.join(repr(x) for x in odd)} not a known burst (known: {', '.join(BURSTS)}); "
+                         "ignored by the preview")
+
+    def word(where, v, known):
+        if not isinstance(v, str):
+            errs.append(f"{where}: {v!r} is not a string")
+        elif v.strip().lower() not in known:
+            warns.append(f"{where}: {v!r} is not known (known: {', '.join(known)}); ignored by the preview")
+
+    def effect(w, s):
+        """The fields a stock item, a segment and a variant share."""
+        if "colours" in s:
+            colour_list(f"{w}.colours", s["colours"])
+        if "burst" in s:
+            burst_word(f"{w}.burst", s["burst"])
+        if "rising" in s:
+            word(f"{w}.rising", s["rising"], RISING)
+        if "pattern" in s:
+            word(f"{w}.pattern", s["pattern"], PATTERNS)
+        if "height_m" in s and not (is_num(s["height_m"]) and s["height_m"] > 0):
+            errs.append(f"{w}.height_m: {s['height_m']!r} is not a number > 0")
+        if "breaks" in s:
+            b = s["breaks"]
+            if not isinstance(b, list) or not 1 <= len(b) <= MAX_BREAKS:
+                errs.append(f"{w}.breaks: not an array of 1 to {MAX_BREAKS} breaks")
+                return
+            for k, x in enumerate(b):
+                if not isinstance(x, dict):
+                    errs.append(f"{w}.breaks[{k}]: not an object")
+                    continue
+                if "burst" in x:
+                    burst_word(f"{w}.breaks[{k}].burst", x["burst"])
+                if "colours" in x:
+                    colour_list(f"{w}.breaks[{k}].colours", x["colours"])
+
+    variant_names = {}   # stock id -> set of lower-case variant names
+
+    def effect_parts(w, s):
+        effect(w, s)
+        if "per_pack" in s and not (is_int(s["per_pack"]) and s["per_pack"] >= 1):
+            errs.append(f"{w}.per_pack: {s['per_pack']!r} is not a whole number >= 1")
+        if "compound" in s and not isinstance(s["compound"], bool):
+            errs.append(f"{w}.compound: {s['compound']!r} is not true or false")
+        if "segments" in s:
+            segs = s["segments"]
+            if not isinstance(segs, list) or not segs:
+                errs.append(f"{w}.segments: not an array with at least one segment")
+            else:
+                total, every = 0, True
+                for k, g in enumerate(segs):
+                    wg = f"{w}.segments[{k}]"
+                    if not isinstance(g, dict):
+                        errs.append(f"{wg}: not an object")
+                        continue
+                    text(f"{wg}.name", g.get("name"), required=False)
+                    if "shots" in g and not (is_int(g["shots"]) and g["shots"] >= 1):
+                        errs.append(f"{wg}.shots: {g['shots']!r} is not a whole number >= 1")
+                    if is_int(g.get("shots")):
+                        total += g["shots"]
+                    else:
+                        every = False
+                    effect(wg, g)
+                if every and is_int(s.get("shots")) and total != s["shots"]:
+                    warns.append(f"{w}: the segments add up to {total} shots but shots is {s['shots']}")
+        if "variants" in s:
+            vs = s["variants"]
+            if not isinstance(vs, list) or not vs:
+                errs.append(f"{w}.variants: not an array with at least one variant")
+                return
+            names = set()
+            for k, v in enumerate(vs):
+                wv = f"{w}.variants[{k}]"
+                if not isinstance(v, dict):
+                    errs.append(f"{wv}: not an object")
+                    continue
+                text(f"{wv}.name", v.get("name"))
+                if isinstance(v.get("name"), str):
+                    n = v["name"].strip().lower()
+                    if n in names:
+                        errs.append(f"{wv}: the name {v['name']!r} is used twice")
+                    names.add(n)
+                if "calibre_mm" in v and not (is_num(v["calibre_mm"]) and v["calibre_mm"] > 0):
+                    errs.append(f"{wv}.calibre_mm: {v['calibre_mm']!r} is not a number > 0")
+                effect(wv, v)
+            if isinstance(s.get("id"), str):
+                variant_names[s["id"]] = names
 
     mod_ch = {}   # channel -> index of the planned module covering it
     modules = section("modules")
@@ -146,6 +427,8 @@ def validate(lib, partial=False):
         else:
             text(f"{w}.type", m["type"])
         text(f"{w}.name", m.get("name"), required=False)
+        if "position_id" in m:
+            pos_ref(w, m["position_id"])
         if not rng(f"{w}.channel", m.get("channel"), 0, 199):
             continue
         chans = module_channels(m)
@@ -187,47 +470,63 @@ def validate(lib, partial=False):
             errs.append(f"{w}.shots: {s['shots']!r} is not a whole number >= 1")
         if "calibre_mm" in s and not (is_num(s["calibre_mm"]) and s["calibre_mm"] > 0):
             errs.append(f"{w}.calibre_mm: {s['calibre_mm']!r} is not a number > 0")
+        effect_parts(w, s)
     check_stock_refs = not partial or "stock" in lib
 
-    inv = {}
-    inv_ids = {}
-    for i, e in enumerate(section("inventory")):
-        w = f"inventory[{i}]"
-        if not isinstance(e, dict):
-            errs.append(f"{w}: not an object")
-            continue
-        if ident(f"{w}.id", e.get("id")):
-            if e["id"] in inv_ids:
-                errs.append(f"{w}: id {e['id']!r} is used twice (inventory[{inv_ids[e['id']]}])")
-            inv_ids.setdefault(e["id"], i)
-        a = rng(f"{w}.channel", e.get("channel"), 0, 199)
-        b = rng(f"{w}.cue", e.get("cue"), 1, 18)
-        if a:
-            planned(w, e["channel"])
-        if a and b:
-            key = (e["channel"], e["cue"])
-            if key in inv:
-                errs.append(f"{w}: channel {key[0]} cue {key[1]} is already in inventory[{inv[key]}]")
-            else:
-                inv[key] = i
-        text(f"{w}.name", e.get("name"), csv=True)
-        if "duration_s" in e and not (is_num(e["duration_s"]) and e["duration_s"] >= 0):
-            errs.append(f"{w}.duration_s: {e['duration_s']!r} is not a number >= 0")
-        text(f"{w}.notes", e.get("notes"), required=False)
-        if "wired" in e and not isinstance(e["wired"], bool):
-            errs.append(f"{w}.wired: {e['wired']!r} is not true or false")
-        if "stock_id" in e:
-            if not isinstance(e["stock_id"], str) or not e["stock_id"]:
-                errs.append(f"{w}.stock_id: {e['stock_id']!r} is not a non-empty string")
-            elif check_stock_refs and e["stock_id"] not in stock_ids:
-                warns.append(f"{w}.stock_id: {e['stock_id']!r} is not in the stock")
-    if check_stock_refs:
-        for s, used, left in stock_usage({"stock": section("stock"), "inventory": section("inventory")}):
-            if left < 0 and stock_qty(s) >= 0 and isinstance(s.get("id"), str):
-                warns.append(f"stock {s['id']!r}: {used} inventory entries use it but qty is {stock_qty(s)}")
+    def cue_map(scope, items, ids, check_pos):
+        """{(channel, cue): index} of one cue map (a show's, an import's or the legacy global one)."""
+        inv = {}
+        inv_ids = {}
+        for i, e in enumerate(items):
+            w = f"{scope}inventory[{i}]"
+            if not isinstance(e, dict):
+                errs.append(f"{w}: not an object")
+                continue
+            if ident(f"{w}.id", e.get("id")):
+                if e["id"] in inv_ids:
+                    errs.append(f"{w}: id {e['id']!r} is used twice (inventory[{inv_ids[e['id']]}])")
+                inv_ids.setdefault(e["id"], i)
+            a = rng(f"{w}.channel", e.get("channel"), 0, 199)
+            b = rng(f"{w}.cue", e.get("cue"), 1, 18)
+            if a:
+                planned(w, e["channel"])
+            if a and b:
+                key = (e["channel"], e["cue"])
+                if key in inv:
+                    errs.append(f"{w}: channel {key[0]} cue {key[1]} is already in inventory[{inv[key]}]")
+                else:
+                    inv[key] = i
+            text(f"{w}.name", e.get("name"), csv=True)
+            if "duration_s" in e and not (is_num(e["duration_s"]) and e["duration_s"] >= 0):
+                errs.append(f"{w}.duration_s: {e['duration_s']!r} is not a number >= 0")
+            text(f"{w}.notes", e.get("notes"), required=False)
+            if "wired" in e and not isinstance(e["wired"], bool):
+                errs.append(f"{w}.wired: {e['wired']!r} is not true or false")
+            if "position_id" in e:
+                pos_ref(w, e["position_id"], ids, check_pos)
+            if "variant" in e:
+                text(f"{w}.variant", e["variant"])
+                if isinstance(e["variant"], str) and check_stock_refs and \
+                        e["variant"].strip().lower() not in variant_names.get(e.get("stock_id"), set()):
+                    warns.append(f"{w}.variant: {e['variant']!r} is not one of its stock item's variants")
+            if "stock_id" in e:
+                if not isinstance(e["stock_id"], str) or not e["stock_id"]:
+                    errs.append(f"{w}.stock_id: {e['stock_id']!r} is not a non-empty string")
+                elif check_stock_refs and e["stock_id"] not in stock_ids:
+                    warns.append(f"{w}.stock_id: {e['stock_id']!r} is not in the stock")
+        if check_stock_refs:
+            for s, used, left in stock_usage({"stock": section("stock"), "inventory": items}):
+                if left < 0 and stock_qty(s) >= 0 and isinstance(s.get("id"), str):
+                    owned = f"qty is {stock_qty(s)}" if stock_per_pack(s) == 1 else \
+                        f"qty x per_pack is {stock_qty(s)} x {stock_per_pack(s)} = {stock_units(s)}"
+                    warns.append(f"{scope}stock {s['id']!r}: {used} inventory entries use it but {owned}")
+        return inv
+
+    inv = cue_map("", section("inventory"), pos_ids, check_pos_refs)
     check_inv_refs = not partial or "inventory" in lib
 
     scene_ids = {}
+    scene_cues = {}     # scene id -> [(where, channel, cue)]
     for i, s in enumerate(section("scenes")):
         w = f"scenes[{i}]"
         if not isinstance(s, dict):
@@ -263,13 +562,16 @@ def validate(lib, partial=False):
             text(f"{we}.note", e.get("note"), required=False, csv=True)
             if a:
                 planned(we, e["channel"])
-            if a and b and check_inv_refs and (e["channel"], e["cue"]) not in inv:
-                warns.append(f"{we}: channel {e['channel']} cue {e['cue']} is not in the inventory")
+            if a and b:
+                scene_cues.setdefault(s.get("id"), []).append((we, e["channel"], e["cue"]))
+                if partial and check_inv_refs and (e["channel"], e["cue"]) not in inv:
+                    warns.append(f"{we}: channel {e['channel']} cue {e['cue']} is not in the inventory")
 
     for ch, where in sorted(unplanned.items()):
         warns.append(f"channel {ch} is used ({where}, maybe more) but no planned module covers it")
 
     show_ids = {}
+    missing = []
     for i, sh in enumerate(section("shows")):
         w = f"shows[{i}]"
         if not isinstance(sh, dict):
@@ -299,6 +601,37 @@ def validate(lib, partial=False):
             errs.append(f"{w}: {len(ids)} scenes; the remote holds at most {SCRIPTS_MAX} scripts")
         if not ids:
             warns.append(f"{w}: no scenes")
+        # the show's own cue map; its scenes' events resolve against it
+        scope = f"{w}: "
+        for k in CUE_MAP_KEYS:
+            if k in sh and not isinstance(sh[k], list):
+                errs.append(f"{scope}{k}: not an array")
+        if isinstance(sh.get("positions"), list):
+            sh_pos, sh_check = positions_of(scope, sh["positions"]), True
+        else:
+            sh_pos, sh_check = pos_ids, check_pos_refs
+        seen = set()
+        for k, m in enumerate(sh.get("module_positions") if isinstance(sh.get("module_positions"), list) else []):
+            wm = f"{scope}module_positions[{k}]"
+            if not isinstance(m, dict):
+                errs.append(f"{wm}: not an object")
+                continue
+            if not rng(f"{wm}.channel", m.get("channel"), 0, 199):
+                continue
+            if m["channel"] in seen:
+                errs.append(f"{wm}: channel {m['channel']} is placed twice")
+            seen.add(m["channel"])
+            if modules and not any(isinstance(x, dict) and x.get("channel") == m["channel"] for x in modules):
+                warns.append(f"{wm}: no planned module on channel {m['channel']}")
+            pos_ref(wm, m.get("position_id"), sh_pos, sh_check)
+        cues = cue_map(scope, sh["inventory"], sh_pos, sh_check) if isinstance(sh.get("inventory"), list) else inv
+        if not partial:
+            for sid in ids:
+                for we, ch, cue in scene_cues.get(sid, []):
+                    msg = f"{we}: channel {ch} cue {cue} is not in the cue map of show {sh.get('name', sh.get('id'))!r}"
+                    if (ch, cue) not in cues and msg not in missing:
+                        missing.append(msg)
+    warns.extend(missing)
     return errs, warns
 
 

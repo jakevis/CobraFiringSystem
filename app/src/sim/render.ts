@@ -108,6 +108,7 @@ const STYLE: Record<Exclude<Burst, "none" | "report">, Style> = {
   strobe: { n: 55, k: 2.2, g: 0.45, trail: 0, dt: 0, head: 2.2 },
   crackle: { n: 50, k: 2.4, g: 0.6, trail: 2, dt: 0.035, head: 1.3 },
   ring: { n: 48, k: 2.6, g: 0.45, trail: 3, dt: 0.035, head: 1.8 },
+  timerain: { n: 55, k: 3.0, g: 1.1, trail: 12, dt: 0.07, head: 1.3 },
 };
 
 /** Distance travelled after `a` s with drag k: (1 - e^-ka) / k. */
@@ -166,7 +167,7 @@ function drawBurst(ctx: CanvasRenderingContext2D, g: Geo, s: Shot, a: number, cx
     return;
   }
   const st = STYLE[s.burst];
-  if (a < 0.1) glow(ctx, cx, cy, R * 0.6, s.burst === "willow" || s.burst === "crackle" ? "#ffcf70" : "#ffffff", (1 - a / 0.1) * 0.55);
+  if (a < 0.1) glow(ctx, cx, cy, R * 0.6, s.burst === "willow" || s.burst === "crackle" || s.burst === "timerain" ? "#ffcf70" : "#ffffff", (1 - a / 0.1) * 0.55);
   const list = stars(s.seed, s.burst, st.n);
   const G = st.g * R;
   const fadeEnd = life;
@@ -179,7 +180,8 @@ function drawBurst(ctx: CanvasRenderingContext2D, g: Geo, s: Shot, a: number, cx
     const colour = s.colours[star.c % s.colours.length] ?? first;
     const ownLife = fadeEnd * (0.85 + star.ph * 0.25);
     if (a > ownLife) continue;
-    const fade = Math.pow(1 - a / ownLife, s.burst === "willow" ? 0.7 : 1.2);
+    const hanging = s.burst === "willow" || s.burst === "timerain";
+    const fade = Math.pow(1 - a / ownLife, hanging ? 0.7 : 1.2);
     const head = st.head * g.dot;
 
     if (s.burst === "crossette" && a > 0.55) {
@@ -209,7 +211,8 @@ function drawBurst(ctx: CanvasRenderingContext2D, g: Geo, s: Shot, a: number, cx
       continue;
     }
 
-    if (s.burst === "crackle" && a > ownLife * 0.45) {
+    // crackle: stars turn to flashes; time rain: hanging willow stars that start crackling late
+    if ((s.burst === "crackle" && a > ownLife * 0.45) || (s.burst === "timerain" && a > ownLife * 0.55)) {
       const [x, y] = pos(star, a);
       const fr = Math.floor(a * 22);
       for (let q = 0; q < 3; q++) {
@@ -226,7 +229,7 @@ function drawBurst(ctx: CanvasRenderingContext2D, g: Geo, s: Shot, a: number, cx
       if (t < 0) continue;
       const [x, y] = pos(star, t);
       const tf = 1 - j / (st.trail + 1);
-      dot(ctx, x, y, j === 0 ? head : head * (0.4 + 0.5 * tf), colour, fade * (j === 0 ? 1 : tf * (s.burst === "willow" ? 0.55 : 0.7)));
+      dot(ctx, x, y, j === 0 ? head : head * (0.4 + 0.5 * tf), colour, fade * (j === 0 ? 1 : tf * (hanging ? 0.55 : 0.7)));
     }
   }
 }
@@ -238,18 +241,46 @@ function drawShell(ctx: CanvasRenderingContext2D, g: Geo, e: EffectSpec, s: Shot
   const x0 = px(g, s.x);
   const x1 = burstX(g, s);
   const y1 = py(g, s.height);
-  if (t < s.launchCs + 6) glow(ctx, x0, g.groundY, 14 * g.dot, "#ffd38a", 0.5 * (1 - (t - s.launchCs) / 6));
-  const rocket = e.delivery === "rocket";
+  const later = s.fromHeight !== undefined;
+  // a later break of a multi-break shell climbs from the previous break point (nudged in like it)
+  const xs = later ? x1 : x0;
+  const y0 = later ? py(g, s.fromHeight!) : g.groundY;
+  if (!later && t < s.launchCs + 6) glow(ctx, x0, g.groundY, 14 * g.dot, "#ffd38a", 0.5 * (1 - (t - s.launchCs) / 6));
+  const rocket = e.delivery === "rocket" && !later;
+  const rising = later ? "none" : (s.rising ?? "none");
   if (t < s.burstCs) {
     const span = s.burstCs - s.launchCs;
-    for (let j = rocket ? 10 : 5; j >= 0; j--) {
-      const p = (t - s.launchCs - j * 2.5) / span;
-      if (p < 0) continue;
+    const coconut = rising === "coconut";
+    const tail = rising === "tail" || rising === "crackle" || coconut;
+    const bright = rocket || rising === "whistle" || tail;
+    const n = rocket || rising === "whistle" ? 10 : coconut ? 16 : tail ? 12 : later ? 3 : 5;
+    const colour = rising === "whistle" ? "#fff3d6" : tail ? "#ffc864" : rocket ? "#ffd58a" : "#ffcf88";
+    const at = (tt: number): [number, number] | null => {
+      const p = (tt - s.launchCs) / span;
+      if (p < 0) return null;
       const e2 = 1 - (1 - p) * (1 - p);
-      const wob = rocket ? Math.sin(p * 18 + s.seed) * 3 * g.dot : 0;
-      const x = x0 + (x1 - x0) * p + wob;
-      const y = g.groundY + (y1 - g.groundY) * e2;
-      dot(ctx, x, y, (j === 0 ? 1.6 : 1) * g.dot, rocket ? "#ffd58a" : "#ffcf88", (rocket ? 0.95 : 0.55) * (1 - j / 11));
+      const wob = rocket || rising === "whistle" ? Math.sin(p * 18 + s.seed) * 3 * g.dot : 0;
+      return [xs + (x1 - xs) * p + wob, y0 + (y1 - y0) * e2];
+    };
+    for (let j = n; j >= 0; j--) {
+      const pt = at(t - j * 2.5);
+      if (!pt) continue;
+      // a coconut tail is thick, like a palm's arm
+      const size = (coconut ? (j === 0 ? 3 : 2.2 - j * 0.06) : j === 0 ? (bright ? 2 : 1.6) : bright ? 1.3 : 1) * g.dot;
+      dot(ctx, pt[0], pt[1], size, colour, (bright ? 0.95 : 0.55) * (1 - j / (n + 1)));
+    }
+    if (rising === "crackle") {
+      // crackling flashes along the tail
+      const fr = Math.floor(t / 3);
+      for (let q = 0; q < 6; q++) {
+        if (h01(q + s.seed, fr) < 0.45) continue;
+        const pt = at(t - h01(q, fr + 3) * 30);
+        if (pt) dot(ctx, pt[0] + (h01(q + 9, fr) - 0.5) * 10 * g.dot, pt[1] + (h01(q + 4, fr) - 0.5) * 10 * g.dot, 1.4 * g.dot, "#fff4d0", 1);
+      }
+    }
+    if (rising === "whistle") {
+      const pt = at(t);
+      if (pt) glow(ctx, pt[0], pt[1], 9 * g.dot, "#fff3d6", 0.35);
     }
     return;
   }

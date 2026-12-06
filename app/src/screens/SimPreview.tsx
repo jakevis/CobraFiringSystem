@@ -17,11 +17,17 @@ import { formatScriptTime } from "../api/scripts";
 import ShowSimulation from "../components/ShowSimulation";
 import { Tap } from "../components/ui";
 import { useLibrary } from "../hooks/useLibrary";
+import { showsWithScene, showView } from "../library/model";
 import { sceneTimeline, showTimeline } from "../sim/effects";
 import type { SimTimeline } from "../sim/types";
 import { COLORS, RADIUS, SPACE, TYPE } from "../theme";
 
-export type PreviewTarget = { kind: "scene" | "show"; id: string };
+/**
+ * What to preview. A scene is seen through one show's cue map (`showId`;
+ * null: no show, the fireworks are guessed from their names). Left out, the
+ * first show holding the scene is used, else the only show.
+ */
+export type PreviewTarget = { kind: "scene" | "show"; id: string; showId?: string | null };
 
 const TICK_MS = 100;
 
@@ -107,9 +113,15 @@ function PreviewBody({ target, onClose }: { target: PreviewTarget; onClose: () =
   const insets = useSafeAreaInsets();
   const scene = target.kind === "scene" ? lib.scenes.find((s) => s.id === target.id) : undefined;
   const show = target.kind === "show" ? lib.shows.find((s) => s.id === target.id) : undefined;
+  const ctxId = scene
+    ? target.showId !== undefined
+      ? target.showId
+      : (showsWithScene(lib, scene.id)[0]?.id ?? (lib.shows.length === 1 ? lib.shows[0].id : null))
+    : null;
+  const ctx = ctxId ? lib.shows.find((s) => s.id === ctxId) : undefined;
   const timeline = useMemo<SimTimeline>(
-    () => (scene ? sceneTimeline(lib, scene) : show ? showTimeline(lib, show) : { effects: [], scenes: [], lengthCs: 0 }),
-    [lib, scene, show],
+    () => (scene ? sceneTimeline(showView(lib, ctxId), scene) : show ? showTimeline(lib, show) : { effects: [], scenes: [], lengthCs: 0 }),
+    [lib, scene, show, ctxId],
   );
   const clock = useClock(timeline.lengthCs);
   const [labels, setLabels] = useState(true);
@@ -144,7 +156,8 @@ function PreviewBody({ target, onClose }: { target: PreviewTarget; onClose: () =
             {name || "Preview"}
           </Text>
           <Text style={styles.sub} numberOfLines={1}>
-            {timeline.scenes.length > 1 && current ? `${current.name} · ` : ""}Rough picture from the library, not exact
+            {timeline.scenes.length > 1 && current ? `${current.name} · ` : ""}
+            {scene ? (ctx ? `Cue map of ${ctx.name} · ` : "No show: fireworks guessed · ") : ""}Rough picture from the library, not exact
           </Text>
         </View>
         <Tap

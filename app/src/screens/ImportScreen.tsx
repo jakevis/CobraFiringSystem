@@ -11,12 +11,12 @@ import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { useMemo, useState } from "react";
 import { Platform, StyleSheet, Text, TextInput, View } from "react-native";
 
-import { ConflictBanner, SaveState } from "../components/LibraryBits";
+import { ChipGrid, ConflictBanner, SaveState } from "../components/LibraryBits";
 import { Screen } from "../components/Screen";
 import { Button, Chip, Section, Tap } from "../components/ui";
 import { useLayout } from "../hooks/useLayout";
 import { useLibrary } from "../hooks/useLibrary";
-import { applyImport, changeTotals, findImport, ImportDoc, ImportMode, MODE_TEXT, SECTION_TITLE, SectionChange } from "../library/importDoc";
+import { applyImport, changeTotals, findImport, ImportDoc, ImportMode, MODE_TEXT, needsShow, SECTION_TITLE, SectionChange } from "../library/importDoc";
 import type { LibraryStackParamList } from "../navigation/LibraryStack";
 import { COLORS, RADIUS, SPACE, TYPE } from "../theme";
 
@@ -95,7 +95,11 @@ export function ImportPanel({ onDone }: { onDone: (openStock: boolean) => void }
   const [done, setDone] = useState<{ summary: string; hasStock: boolean } | null>(null);
   const found = useMemo(() => (text.trim() ? findImport(text) : null), [text]);
   const doc: ImportDoc | null = found?.ok ? found.doc : null;
-  const result = useMemo(() => (doc ? applyImport(lib, doc, mode) : null), [lib, doc, mode]);
+  // Cue maps (inventory, positions, module positions) go into one show: the import's, or picked here.
+  const [showChoice, setShowChoice] = useState<string | null>(null);
+  const pick = showChoice && lib.shows.some((s) => s.id === showChoice) ? showChoice : null;
+  const result = useMemo(() => (doc ? applyImport(lib, doc, mode, pick) : null), [lib, doc, mode, pick]);
+  const perShow = doc ? needsShow(doc) : false;
 
   const paste = async () => {
     setClipError(null);
@@ -111,9 +115,9 @@ export function ImportPanel({ onDone }: { onDone: (openStock: boolean) => void }
   const apply = () => {
     if (!doc || !result || result.errors.length || !result.keys.length) return;
     const t = changeTotals(result.changes);
-    mutate(result.keys, (l) => applyImport(l, doc, mode).lib);
+    mutate(result.keys, (l) => applyImport(l, doc, mode, pick).lib);
     setDone({
-      summary: `${MODE_TEXT[mode].title}: ${t.added} added, ${t.updated} updated, ${t.removed} ${mode === "replace" ? "removed" : "replaced"}.`,
+      summary: `${MODE_TEXT[mode].title}: ${t.added} added, ${t.updated} updated, ${t.removed} ${mode === "replace" ? "removed" : "replaced"}${result.show ? `; cue map in ${result.show.name}` : ""}.`,
       hasStock: !!doc.sections.stock,
     });
   };
@@ -128,6 +132,7 @@ export function ImportPanel({ onDone }: { onDone: (openStock: boolean) => void }
           setDone(null);
           setText("");
           setMode("add");
+          setShowChoice(null);
         }}
       />
     );
@@ -196,6 +201,30 @@ export function ImportPanel({ onDone }: { onDone: (openStock: boolean) => void }
                 </View>
               </Tap>
             ))}
+            {perShow ? (
+              <View style={styles.block}>
+                {lib.shows.length > 1 ? (
+                  <>
+                    <Text style={styles.modeTitle}>Into the cue map of</Text>
+                    <ChipGrid
+                      options={lib.shows.map((s) => s.id)}
+                      value={pick ?? result.show?.id ?? null}
+                      onChange={setShowChoice}
+                      label={(id) => lib.shows.find((s) => s.id === id)?.name ?? id}
+                      accessibilityLabel="Show the cue map goes into"
+                    />
+                    <Text style={styles.hint}>
+                      {doc.show && !pick ? `The import names "${doc.show}". ` : ""}Each show has its own cue map; stock, scenes and modules are shared.
+                    </Text>
+                  </>
+                ) : result.show ? (
+                  <Text style={styles.hint}>
+                    Cue map goes into {result.show.name}
+                    {lib.shows.length === 0 ? " (a new show)" : ""}.
+                  </Text>
+                ) : null}
+              </View>
+            ) : null}
           </Section>
 
           <Section title="3 · What will change">

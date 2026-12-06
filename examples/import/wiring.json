@@ -1,5 +1,6 @@
 {
   "v": 1,
+  "show": "evening",
   "kind": "cobra-library-import",
   "source": "Wiring plan front and back rails",
   "inventory": [

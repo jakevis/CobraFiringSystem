@@ -4,11 +4,13 @@
  * same input always gives the same picture. Rules: docs/simulation.md.
  */
 import type { EventMsg } from "../api/types";
-import { inventoryAt, Library, sceneLengthCs, Scene, Show, stockById } from "../library/model";
+import { cuePosition, inventoryAt, Library, pickVariant, sceneLengthCs, Scene, Show, showView, stockById } from "../library/model";
 import {
+  burstsFromField,
   burstFromText,
   calibreFromText,
   COLOUR_HEX,
+  coloursFromField,
   coloursFromText,
   defaultBurst,
   defaultColours,
@@ -16,11 +18,13 @@ import {
   deliveryFromText,
   durationFromText,
   isCometShots,
-  isFan,
+  patternFromField,
+  patternFromText,
+  risingFromField,
   shotsFromText,
 } from "./classify";
 import { hash32, rng, SPARK_LIFE_S } from "./shared";
-import type { Assumed, Burst, ColourName, Delivery, EffectSpec, Shot, SimEvent, SimSceneMark, SimTimeline } from "./types";
+import type { Assumed, Burst, ColourName, Delivery, EffectSpec, Pattern, Rising, Shot, SimEvent, SimSceneMark, SimTimeline } from "./types";
 
 export { hash32, rng } from "./shared";
 
@@ -36,6 +40,12 @@ export const LIFT_SPEED_MPS = 30;
 export const LIFT_BASE_S = 0.4;
 /** Burst radius as a share of break height (on screen). */
 export const BURST_RADIUS_PER_HEIGHT = 0.38;
+/** A later break of a multi-break shell: this much higher than the one before (share of its height)... */
+export const BREAK_RISE = 0.12;
+/** ...and this long after it, s. */
+export const BREAK_GAP_S = 0.45;
+/** Cues at the same firing position are fanned this far apart (share of the width), at most. */
+export const FAN_STEP = 0.012;
 /** Gap between scenes in a show preview, cs. */
 export const SCENE_GAP_CS = 200;
 
@@ -52,6 +62,7 @@ const BURST_LIFE_S: Record<Burst, number> = {
   crackle: 2.4,
   ring: 1.6,
   report: 0.9,
+  timerain: 4.2,
   none: 0,
 };
 /** Seconds a cake shot apart when there is no duration. */
@@ -107,11 +118,75 @@ export function layoutSlots(events: { channel: number; cue: number }[]): Map<str
   return out;
 }
 
+/**
+ * Ground positions from the library's firing positions: a cue fires from
+ * its own position (override), else its module's. Metres map to 8%-92%
+ * across the span of the positions used; cues at one position are fanned
+ * slightly (FAN_STEP apart, less when positions are close). Cues with no
+ * position stand together just right of the span. With no positions
+ * defined, or none used, this is layoutSlots (the plain layout).
+ */
+export function layoutGround(events: { channel: number; cue: number }[], lib: Library | null): Map<string, number> {
+  if (!lib || !(lib.positions ?? []).length) return layoutSlots(events);
+  const keys = [...new Set(events.map((e) => `${e.channel}/${e.cue}`))]
+    .map((k) => k.split("/").map(Number) as [number, number])
+    .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const groups = new Map<string, { m: number; keys: string[] }>();
+  const unplaced: string[] = [];
+  for (const [ch, cue] of keys) {
+    const p = cuePosition(lib, ch, cue);
+    const key = `${ch}/${cue}`;
+    if (!p) {
+      unplaced.push(key);
+      continue;
+    }
+    const g = groups.get(p.position.id) ?? { m: p.position.x_m, keys: [] };
+    g.keys.push(key);
+    groups.set(p.position.id, g);
+  }
+  if (!groups.size) return layoutSlots(events);
+  const ms = [...groups.values()].map((g) => g.m);
+  let lo = Math.min(...ms);
+  let hi = Math.max(...ms);
+  if (unplaced.length) {
+    const m = hi + Math.max((hi - lo) * 0.15, 1);
+    groups.set("", { m, keys: unplaced });
+    hi = m;
+  }
+  const frac = (m: number) => (hi === lo ? 0.5 : 0.08 + (0.84 * (m - lo)) / (hi - lo));
+  const centres = [...new Set([...groups.values()].map((g) => frac(g.m)))].sort((a, b) => a - b);
+  let gap = 1;
+  for (let i = 1; i < centres.length; i++) gap = Math.min(gap, centres[i] - centres[i - 1]);
+  const out = new Map<string, number>();
+  for (const g of groups.values()) {
+    const n = g.keys.length;
+    const step = n > 1 ? Math.min(FAN_STEP, (gap * 0.7) / n) : 0;
+    g.keys.forEach((k, j) => out.set(k, clamp(frac(g.m) + (j - (n - 1) / 2) * step, 0.03, 0.97)));
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------- description of one cue
+
+/** One break: its burst(s) (alternated shot by shot when several) and colours. */
+export interface BreakDesc {
+  bursts: Burst[];
+  colours: ColourName[];
+}
+
+/** One section of a cake (effect section, or a compound's chained cake); a plain firework has one. */
+export interface SegmentDesc {
+  /** Shots in this segment, when the library says. */
+  shots: number | null;
+  breaks: BreakDesc[];
+  rising: Rising;
+  pattern: Pattern;
+}
 
 export interface CueDescription {
   label: string;
   delivery: Delivery;
+  /** The first segment's first burst and colours (for labels and plain effects). */
   burst: Burst;
   colours: ColourName[];
   calibreMm: number | null;
@@ -119,6 +194,11 @@ export interface CueDescription {
   shots: number | null;
   fan: boolean;
   cometShots: boolean;
+  segments: SegmentDesc[];
+  /** The assortment variant on the cue, if the stock item has variants. */
+  variant: string | null;
+  /** Height override in metres (stock or variant `height_m`), else null (from calibre). */
+  heightM: number | null;
   assumed: Assumed[];
 }
 
@@ -127,48 +207,114 @@ export interface CueDescription {
  * (and its stock item) win; the event's note or the remote's description is
  * only read when the cue has nothing in the inventory, so a note like
  * "strobe with the comet" does not turn a strobe into a comet.
+ *
+ * Explicit effect fields win over words: the variant's (an assortment
+ * shell picked by the cue), then the stock item's; a cake's sections (or a compound's cakes)
+ * each take their own fields, then words in the segment's name,
+ * then the item's.
  */
 export function describeCue(lib: Library | null, channel: number, cue: number, note?: string): CueDescription {
   const inv = lib ? inventoryAt(lib, channel, cue) : null;
   const stock = lib && inv ? stockById(lib, inv.stock_id) : null;
+  const pick = stock ? pickVariant(stock, inv) : null;
+  const variant = pick?.variant ?? null;
   const str = (v: unknown) => (typeof v === "string" ? v : "");
   const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null);
-  const texts = inv ? [str(inv.name), str(inv.notes), str(stock?.name), str(stock?.notes)] : [str(note)];
+  const texts = inv ? [str(variant?.name), str(inv.name), str(inv.notes), str(stock?.name), str(stock?.notes)] : [str(note)];
   const text = texts.filter(Boolean).join(" · ");
-  const label = (inv && str(inv.name).trim()) || str(note).trim() || `Ch ${channel} cue ${cue}`;
+  const baseLabel = (inv && str(inv.name).trim()) || str(note).trim() || `Ch ${channel} cue ${cue}`;
+  const label = variant && !baseLabel.toLowerCase().includes(variant.name.toLowerCase()) ? `${baseLabel} (${variant.name})` : baseLabel;
   const assumed: Assumed[] = [];
+  if (pick?.assumed) assumed.push("variant");
+  /** A field of the variant when it has it, else of the stock item. */
+  const field = (k: string): unknown => (variant && k in variant ? variant[k] : stock?.[k]);
 
   let delivery = deliveryFromCategory(str(stock?.category) || undefined) ?? deliveryFromText(text);
   if (delivery === null) {
     delivery = "shell";
     assumed.push("type");
   }
-  let burst = burstFromText(text);
-  if (delivery === "comet" || delivery === "candle" || delivery === "wheel") burst = burst === "crackle" || burst === "strobe" ? burst : burst === "crossette" && delivery === "comet" ? "crossette" : "none";
-  if (delivery === "fountain" || delivery === "mine") burst = burst === "crackle" || burst === "strobe" ? burst : "none";
-  if (burst === null) {
-    burst = defaultBurst(delivery);
-    if (delivery === "shell" || delivery === "cake" || delivery === "rocket") assumed.push("type");
+  const dl = delivery;
+  /** Comets, candles, wheels, fountains and mines only take some bursts (as a texture). */
+  const restrict = (b: Burst): Burst => {
+    if (dl === "comet" || dl === "candle" || dl === "wheel") return b === "crackle" || b === "strobe" || (b === "crossette" && dl === "comet") ? b : "none";
+    if (dl === "fountain" || dl === "mine") return b === "crackle" || b === "strobe" ? b : "none";
+    return b;
+  };
+  const restrictAll = (bs: Burst[]) => [...new Set(bs.map(restrict))];
+  const breaksOK = dl === "shell" || dl === "cake" || dl === "rocket";
+  const fromWords = (t: string) => {
+    const b = burstFromText(t);
+    return b ? [b] : null;
+  };
+  const breaksFrom = (raw: unknown, bursts: Burst[], colours: ColourName[]): BreakDesc[] => {
+    if (!breaksOK || !Array.isArray(raw) || raw.length < 2) return [{ bursts, colours }];
+    const f = (b: unknown, k: string) => (typeof b === "object" && b !== null ? (b as Record<string, unknown>)[k] : undefined);
+    return raw.slice(0, 3).map((b) => ({ bursts: restrictAll(burstsFromField(f(b, "burst")) ?? bursts), colours: coloursFromField(f(b, "colours")) ?? colours }));
+  };
+
+  let explicitColours = false;
+  let bursts0 = burstsFromField(field("burst")) ?? fromWords(text);
+  if (bursts0 === null) {
+    bursts0 = [defaultBurst(delivery)];
+    if (breaksOK) assumed.push("type");
   }
-  let colours = coloursFromText(text);
+  const bursts = restrictAll(bursts0);
+  let colours = coloursFromField(field("colours"));
+  if (colours) explicitColours = true;
+  else colours = coloursFromText(text);
+  let coloursDefaulted = false;
   if (colours.length === 0) {
-    colours = defaultColours(delivery, burst);
-    assumed.push("colour");
+    colours = defaultColours(delivery, bursts[0]);
+    coloursDefaulted = true;
   }
-  const calibreMm = num(stock?.calibre_mm) ?? calibreFromText(text);
-  if (calibreMm === null && delivery !== "fountain" && delivery !== "wheel") assumed.push("size");
+  const rising = risingFromField(field("rising")) ?? "none";
+  const pattern = patternFromField(field("pattern")) ?? patternFromText(text) ?? "straight";
+
+  let segments: SegmentDesc[] = [{ shots: null, breaks: breaksFrom(field("breaks"), bursts, colours), rising, pattern }];
+  const rawSegs = !variant && Array.isArray(stock?.segments) ? (stock.segments as unknown[]).filter((g): g is Record<string, unknown> => typeof g === "object" && g !== null) : [];
+  if (rawSegs.length) {
+    segments = rawSegs.map((g) => {
+      const words = str(g.name);
+      const gb = restrictAll(burstsFromField(g.burst) ?? fromWords(words) ?? bursts);
+      let gc = coloursFromField(g.colours);
+      if (gc) explicitColours = true;
+      else {
+        const wc = coloursFromText(words);
+        gc = wc.length ? wc : colours;
+        if (wc.length) explicitColours = true;
+      }
+      return {
+        shots: typeof g.shots === "number" && Number.isInteger(g.shots) && g.shots >= 1 ? g.shots : null,
+        breaks: breaksFrom(g.breaks, gb, gc),
+        rising: risingFromField(g.rising) ?? rising,
+        pattern: patternFromField(g.pattern) ?? patternFromText(words) ?? pattern,
+      };
+    });
+  }
+  if (segments.some((g) => g.breaks.length > 1 && g.breaks.every((b) => b.colours !== colours))) explicitColours = true;
+  if (coloursDefaulted && !explicitColours) assumed.push("colour");
+
+  const calibreMm = num(variant?.calibre_mm) ?? num(stock?.calibre_mm) ?? calibreFromText(text);
+  const heightM = num(variant?.height_m) ?? num(stock?.height_m);
+  if (calibreMm === null && heightM === null && delivery !== "fountain" && delivery !== "wheel") assumed.push("size");
   const durationS = num(inv?.duration_s) ?? num(stock?.duration_s) ?? durationFromText(text);
-  const shots = num(stock?.shots) ?? shotsFromText(text);
+  const segShots = segments.map((g) => g.shots);
+  const shots = num(stock?.shots) ?? (rawSegs.length && segShots.every((n) => n !== null) ? segShots.reduce<number>((a, n) => a + (n ?? 0), 0) : null) ?? shotsFromText(text);
+  const first = segments[0].breaks[0];
   return {
     label,
     delivery,
-    burst,
-    colours,
+    burst: first.bursts[0],
+    colours: first.colours,
     calibreMm,
     durationS,
     shots,
-    fan: isFan(text),
+    fan: pattern === "fan" || pattern === "zipper",
     cometShots: delivery === "cake" && isCometShots(text),
+    segments,
+    variant: variant?.name ?? null,
+    heightM,
     assumed: [...new Set(assumed)],
   };
 }
@@ -206,74 +352,136 @@ export function effectFor(ev: SimEvent, index: number, x: number, d: CueDescript
     };
   };
 
+  /**
+   * One shell (or cake shot) with all its breaks: the first climbs from the
+   * ground (with the rising effect), each later one from the previous break
+   * point, BREAK_RISE higher and BREAK_GAP_S later, with its own burst and
+   * colours. Shot `j` of a segment takes burst j and (cakes) colour j of each
+   * break, cycling.
+   */
+  function breakShots(launchS: number, heightM: number, bx: number, i: number, j: number, seg: SegmentDesc, sizeScale: number, lifeScale: number, cycleColours: boolean, lastLife?: number): Shot[] {
+    const out: Shot[] = [];
+    seg.breaks.forEach((b, k) => {
+      const hexes = b.colours.map((c) => COLOUR_HEX[c]);
+      const colours = cycleColours && hexes.length > 1 ? [hexes[j % hexes.length]] : hexes;
+      const burst = b.bursts[j % b.bursts.length];
+      const life = k === seg.breaks.length - 1 && lastLife !== undefined ? lastLife : BURST_LIFE_S[burst] * lifeScale;
+      if (k === 0) {
+        const s = shellShot(launchS, heightM, colours, burst, life, bx, i, sizeScale);
+        if (seg.rising !== "none") s.rising = seg.rising;
+        out.push(s);
+        return;
+      }
+      const prev = out[k - 1];
+      const h = heightFraction(heightM * (1 + BREAK_RISE * k));
+      const burstCs = prev.burstCs + cs(BREAK_GAP_S);
+      out.push({
+        launchCs: prev.burstCs,
+        burstCs,
+        endCs: burstCs + cs(life + 0.3),
+        x: prev.bx,
+        bx: prev.bx,
+        height: h,
+        size: h * BURST_RADIUS_PER_HEIGHT * sizeScale * (burst === "report" ? 0.5 : 1),
+        colours,
+        burst,
+        lifeS: life,
+        seed: hash32(`${seed}/${i}/${k}`),
+        fromHeight: prev.height,
+      });
+    });
+    return out;
+  }
+
   switch (d.delivery) {
     case "shell":
     case "rocket": {
-      const heightM = calibre * HEIGHT_M_PER_MM * (d.delivery === "rocket" ? 1.1 : 1);
+      const heightM = d.heightM ?? calibre * HEIGHT_M_PER_MM * (d.delivery === "rocket" ? 1.1 : 1);
       const lift = liftSeconds(heightM);
-      let life = BURST_LIFE_S[d.burst];
-      // a long cue time on a single shell lengthens the burst (hanging willow, long strobe), never shortens it
-      if (d.durationS !== null && d.burst !== "report") life = clamp(Math.max(life, d.durationS - lift), life, 7);
-      const s = shellShot(0, heightM, hex, d.burst, life, x, 0);
-      shots.push(s);
-      height = s.height;
-      size = s.size;
+      const seg = d.segments[0];
+      const last = seg.breaks[seg.breaks.length - 1].bursts[0];
+      let life = BURST_LIFE_S[last];
+      // a long cue time on a single shell lengthens the (last) burst (hanging willow, long strobe), never shortens it
+      const before = lift + (seg.breaks.length - 1) * BREAK_GAP_S;
+      if (d.durationS !== null && last !== "report") life = clamp(Math.max(life, d.durationS - before), life, 7);
+      const chain = breakShots(0, heightM, x, 0, 0, seg, 1, 1, false, life);
+      shots.push(...chain);
+      height = chain[0].height;
+      size = chain[0].size;
       if (d.durationS === null) assumed.push("duration");
-      durationS = lift + life;
-      endS = (s.endCs - ev.t) / 100;
+      durationS = before + life;
+      endS = Math.max(...chain.map((c) => c.endCs - ev.t)) / 100;
       break;
     }
     case "cake":
     case "candle": {
       const candle = d.delivery === "candle";
-      let n = d.shots ?? (candle ? CANDLE_DEFAULT_SHOTS : CAKE_DEFAULT_SHOTS);
+      // shots per segment: the given counts; the rest of the item's shots shared by the segments that give none
+      const segs = d.segments;
+      const given = segs.reduce((a, g) => a + (g.shots ?? 0), 0);
+      const open = segs.filter((g) => g.shots === null).length;
+      let total = d.shots ?? (open === 0 ? given : given + open * Math.max(1, Math.round((candle ? CANDLE_DEFAULT_SHOTS : CAKE_DEFAULT_SHOTS) / segs.length)));
       if (d.shots === null) assumed.push("shots");
-      n = clamp(Math.round(n), 1, 300);
+      total = clamp(Math.round(total), 1, 300);
+      const share = open ? Math.max(1, Math.floor((total - given) / open)) : 0;
+      let spare = open ? Math.max(0, total - given - share * open) : 0;
+      const counts = segs.map((g) => {
+        if (g.shots !== null) return g.shots;
+        const extra = spare > 0 ? 1 : 0;
+        spare -= extra;
+        return share + extra;
+      });
+      const n = clamp(counts.reduce((a, c) => a + c, 0), 1, 300);
       if (d.durationS === null) {
         durationS = n * (candle ? CANDLE_INTERVAL_S : CAKE_INTERVAL_S);
         assumed.push("duration");
       }
       const interval = durationS / n;
-      const heightM = calibre * (candle ? 1 : HEIGHT_M_PER_MM);
+      const heightM = d.heightM ?? calibre * (candle ? 1 : HEIGHT_M_PER_MM);
       const asComet = candle || d.cometShots;
-      for (let i = 0; i < n; i++) {
-        const launchS = i === 0 ? 0 : i * interval + (r() - 0.5) * interval * 0.3;
-        const colour = hex.length > 1 ? [hex[i % hex.length]] : hex;
-        let bx = x + (r() - 0.5) * 0.03;
-        if (d.fan) {
-          const phase = (i % 8) / 8; // 0..1 sweep, back and forth
-          bx = x + (phase < 0.5 ? phase * 4 - 1 : 3 - phase * 4) * 0.1;
+      let i = 0;
+      segs.forEach((seg, gi) => {
+        for (let j = 0; j < counts[gi] && i < n; j++, i++) {
+          const launchS = i === 0 ? 0 : i * interval + (r() - 0.5) * interval * 0.3;
+          let bx = x + (r() - 0.5) * 0.03;
+          if (seg.pattern === "fan") {
+            const phase = (j % 8) / 8; // 0..1 sweep, back and forth
+            bx = x + (phase < 0.5 ? phase * 4 - 1 : 3 - phase * 4) * 0.1;
+          } else if (seg.pattern === "zipper") bx = x + (-1 + (2 * (j % 8)) / 7) * 0.1;
+          else if (seg.pattern === "v") bx = x + (j % 2 ? 1 : -1) * 0.09;
+          const hM = heightM * (0.92 + r() * 0.16);
+          if (asComet) {
+            const top = 0.2 + hM / 32;
+            const b0 = seg.breaks[0];
+            const burst: Burst = b0.bursts[j % b0.bursts.length];
+            const hexes = b0.colours.map((c) => COLOUR_HEX[c]);
+            const s: Shot = {
+              launchCs: ev.t + cs(launchS),
+              burstCs: ev.t + cs(launchS + top),
+              endCs: ev.t + cs(launchS + top + STAR_FADE_S + (burst !== "none" ? BURST_LIFE_S[burst] * 0.7 : 0)),
+              x,
+              bx,
+              height: heightFraction(hM),
+              size: heightFraction(hM) * BURST_RADIUS_PER_HEIGHT * 0.6,
+              colours: hexes.length > 1 ? [hexes[j % hexes.length]] : hexes,
+              burst,
+              lifeS: burst !== "none" ? BURST_LIFE_S[burst] * 0.7 : STAR_FADE_S,
+              seed: hash32(`${seed}/${i}`),
+              star: true,
+            };
+            shots.push(s);
+          } else {
+            shots.push(...breakShots(launchS, hM, bx, i, j, seg, 0.8, 0.8, true));
+          }
         }
-        const hM = heightM * (0.92 + r() * 0.16);
-        if (asComet) {
-          const top = 0.2 + hM / 32;
-          const burst: Burst = d.burst === "none" ? "none" : d.burst;
-          const s: Shot = {
-            launchCs: ev.t + cs(launchS),
-            burstCs: ev.t + cs(launchS + top),
-            endCs: ev.t + cs(launchS + top + STAR_FADE_S + (burst !== "none" ? BURST_LIFE_S[burst] * 0.7 : 0)),
-            x,
-            bx,
-            height: heightFraction(hM),
-            size: heightFraction(hM) * BURST_RADIUS_PER_HEIGHT * 0.6,
-            colours: colour,
-            burst,
-            lifeS: burst !== "none" ? BURST_LIFE_S[burst] * 0.7 : STAR_FADE_S,
-            seed: hash32(`${seed}/${i}`),
-            star: true,
-          };
-          shots.push(s);
-        } else {
-          shots.push(shellShot(launchS, hM, colour, d.burst, BURST_LIFE_S[d.burst] * 0.8, bx, i, 0.8));
-        }
-      }
+      });
       height = heightFraction(heightM);
       size = shots[0].size;
       endS = Math.max(...shots.map((s) => s.endCs - ev.t)) / 100;
       break;
     }
     case "comet": {
-      const heightM = calibre;
+      const heightM = d.heightM ?? calibre;
       const top = 0.3 + heightM / 35;
       const life = d.burst !== "none" ? BURST_LIFE_S[d.burst] : STAR_FADE_S;
       const h = heightFraction(heightM);
@@ -299,7 +507,7 @@ export function effectFor(ev: SimEvent, index: number, x: number, d: CueDescript
       break;
     }
     case "mine": {
-      const heightM = calibre * 0.5;
+      const heightM = d.heightM ?? calibre * 0.5;
       const h = heightFraction(heightM);
       shots.push({ launchCs: ev.t, burstCs: ev.t, endCs: ev.t + cs(MINE_LIFE_S + 0.3), x, bx: x, height: h, size: h * 0.5, colours: hex, burst: d.burst, lifeS: MINE_LIFE_S, seed: hash32(`${seed}/0`) });
       height = h;
@@ -312,7 +520,7 @@ export function effectFor(ev: SimEvent, index: number, x: number, d: CueDescript
     case "fountain":
     case "wheel": {
       if (d.durationS === null) assumed.push("duration");
-      height = heightFraction(d.delivery === "fountain" ? 4 : 2);
+      height = heightFraction(d.heightM ?? (d.delivery === "fountain" ? 4 : 2));
       size = height;
       endS = durationS + SPARK_LIFE_S;
       break;
@@ -339,6 +547,9 @@ export function effectFor(ev: SimEvent, index: number, x: number, d: CueDescript
     endCs: ev.t + cs(endS),
     shots,
     seed,
+    breaks: Math.max(...d.segments.map((g) => g.breaks.length)),
+    rising: d.segments[0].rising,
+    segments: d.segments.length,
     assumed: [...new Set(assumed)],
   };
 }
@@ -346,7 +557,7 @@ export function effectFor(ev: SimEvent, index: number, x: number, d: CueDescript
 /** Effects for a list of events (any order), laid out together. Sorted by start time. */
 export function buildEffects(events: SimEvent[], lib: Library | null): EffectSpec[] {
   const valid = events.filter((e) => Number.isFinite(e.t) && Number.isFinite(e.channel) && Number.isFinite(e.cue));
-  const slots = layoutSlots(valid);
+  const slots = layoutGround(valid, lib);
   return valid
     .map((e, i) => effectFor(e, i, slots.get(`${e.channel}/${e.cue}`) ?? 0.5, describeCue(lib, e.channel, e.cue, e.note)))
     .sort((a, b) => a.startCs - b.startCs || a.eventIndex - b.eventIndex);
@@ -354,7 +565,7 @@ export function buildEffects(events: SimEvent[], lib: Library | null): EffectSpe
 
 const lengthOf = (effects: EffectSpec[], min = 0) => effects.reduce((m, e) => Math.max(m, e.endCs), min) + 100;
 
-/** One scene from 0. */
+/** One scene from 0. `lib`: the show view it is seen in (showView), or the plain library to guess from words. */
 export function sceneTimeline(lib: Library, scene: Scene): SimTimeline {
   const effects = buildEffects(scene.events.map((e) => ({ t: e.t, channel: e.channel, cue: e.cue, note: e.note })), lib);
   const lengthCs = lengthOf(effects, sceneLengthCs(scene));
@@ -366,7 +577,8 @@ export function sceneTimeline(lib: Library, scene: Scene): SimTimeline {
  * its trigger; here the next starts SCENE_GAP_CS after everything of the
  * previous one has died away). The whole show is laid out together.
  */
-export function showTimeline(lib: Library, show: Show): SimTimeline {
+export function showTimeline(full: Library, show: Show): SimTimeline {
+  const lib = showView(full, show.id);
   const scenes = show.scene_ids.map((id) => lib.scenes.find((s) => s.id === id)).filter((s): s is Scene => !!s);
   const events: SimEvent[] = [];
   const marks: SimSceneMark[] = [];

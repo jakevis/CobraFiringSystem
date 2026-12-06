@@ -1,0 +1,30 @@
+The person pasted this order page (all made up) and asked: "Load this as stock."
+
+    Order 48213 - Example Fireworks Outlet
+    Item                                                     Option                                Qty  Price
+    Thunder Valley 500g Cake 36 Shots                        Buy Cases and Save: 1 Case (2 Units)    3  $89.98
+    Compound Cake - 200s Gold Willow to Salute (Case of 3)   Each                                    1  $149.99
+    Bulk Shells - 6 Pack 1.75 in Canister 6 inch Break       Buy Cases and Save: 1 Case (16 Units)   1  $299.99
+    Visco Fuse 3mm - 20 ft Roll                              Each                                    2  $6.99
+    Shipping                                                                                            $39.00
+
+The answer:
+
+```json
+{
+  "v": 1,
+  "kind": "cobra-library-import",
+  "source": "Example Fireworks Outlet order 48213",
+  "stock": [
+    {"id": "thunder-valley-500g-cake-36-shots", "name": "Thunder Valley 500g Cake 36 Shots", "qty": 6, "category": "cake", "shots": 36, "supplier": "Example Fireworks Outlet", "notes": "3 cases of 2", "price": 44.99},
+    {"id": "compound-cake-200s-gold-willow-to-salute", "name": "Compound Cake 200s Gold Willow to Salute", "qty": 1, "category": "cake", "shots": 200, "compound": true, "supplier": "Example Fireworks Outlet", "notes": "one compound of 3 chained cakes; pieces not listed", "price": 149.99},
+    {"id": "bulk-shells-6-pack-1-75-in-canister", "name": "Bulk Shells 6 Pack 1.75 in Canister", "qty": 16, "per_pack": 6, "category": "shell", "calibre_mm": 44, "supplier": "Example Fireworks Outlet", "notes": "1 case of 16 packs; advertised 6 inch break", "price": 3.12}
+  ]
+}
+```
+
+3 stock items: 6 cakes (3 cases of 2), 1 compound (the "Case of 3" is its
+three chained pieces, so qty 1, 200 shots in all), and 16 packs of 6 shells
+(96 shells; 1.75 inch canisters, so calibre 44 mm; the 6 inch is the
+advertised break). Prices are per piece. Left out: Visco fuse (a supply, not
+stock) and shipping.

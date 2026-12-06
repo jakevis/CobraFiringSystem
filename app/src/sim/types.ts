@@ -13,7 +13,13 @@
 export type Delivery = "shell" | "cake" | "candle" | "comet" | "rocket" | "mine" | "fountain" | "wheel";
 
 /** What a shot looks like when it breaks. "none": no break (comets, candle stars, ground effects). */
-export type Burst = "peony" | "chrysanthemum" | "willow" | "palm" | "crossette" | "strobe" | "crackle" | "ring" | "report" | "none";
+export type Burst = "peony" | "chrysanthemum" | "willow" | "palm" | "crossette" | "strobe" | "crackle" | "ring" | "report" | "timerain" | "none";
+
+/** What a shell or cake star shows on its way up. "none" (or absent): a dim spark. */
+export type Rising = "none" | "tail" | "crackle" | "whistle" | "coconut";
+
+/** How a cake's shots are spread: straight up, sweeping back and forth, left to right, or alternating left and right. */
+export type Pattern = "straight" | "fan" | "zipper" | "v";
 
 export type ColourName = "red" | "green" | "blue" | "gold" | "silver" | "white" | "purple" | "orange" | "pink" | "yellow" | "aqua";
 
@@ -40,10 +46,18 @@ export interface Shot {
   seed: number;
   /** Rises as a bright star with a tail (comets, candle stars, comet cakes) rather than a dim shell. */
   star?: boolean;
+  /** The climb: a dim spark (absent / "none"), a bright tail, a crackling tail or a whistle. */
+  rising?: Rising;
+  /**
+   * A later break of a multi-break shell: it climbs from the previous
+   * break's point (this height, 0-1) rather than from the ground, starting
+   * at launchCs (the previous break's moment).
+   */
+  fromHeight?: number;
 }
 
 /** What was guessed rather than read from the library (shown in the doc; may be shown in the UI). */
-export type Assumed = "type" | "colour" | "size" | "duration" | "shots";
+export type Assumed = "type" | "colour" | "size" | "duration" | "shots" | "variant";
 
 export interface EffectSpec {
   /** Stable within one build: "<event index>". */
@@ -59,7 +73,7 @@ export interface EffectSpec {
   burst: Burst;
   colourNames: ColourName[];
   colours: string[];
-  /** Ground position, 0-1 across (stable per channel/cue within one build). */
+  /** Ground position, 0-1 across (stable per channel/cue within one build; from the firing position when the library has them). */
   x: number;
   /** Break height (aerials) or effect height (ground effects), 0-1. */
   height: number;
@@ -73,6 +87,11 @@ export interface EffectSpec {
   /** Projectiles. Fountains and wheels have none: they emit continuously from startCs to tCs + durationCs. */
   shots: Shot[];
   seed: number;
+  /** Breaks per shell or cake shot (the most of any segment; 1 for a plain one). */
+  breaks: number;
+  rising: Rising;
+  /** Sections of a cake (effect sections or a compound's cakes; 1 for anything else). */
+  segments: number;
   assumed: Assumed[];
 }
 

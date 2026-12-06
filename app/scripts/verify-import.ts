@@ -9,7 +9,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { applyImport, changeTotals, findImport, ImportDoc } from "../src/library/importDoc";
+import { applyImport, changeTotals, findImport, ImportDoc, needsShow } from "../src/library/importDoc";
 import { assignStock, emptyLibrary, Library, parseLibrary, removeStockItem, stockUsage } from "../src/library/model";
 import { findItem, putItem, rebase, stableStringify, stockKey } from "../src/library/sync";
 import { validateLibrary } from "../src/library/validate";
@@ -147,6 +147,12 @@ check("validate: base is clean", validateLibrary(base), { errors: [], warnings: 
   check("find: first top-level object, not a nested one", r11.ok && Object.keys(r11.doc.sections), ["scenes"]);
 }
 
+// The library as the app holds it: parsed, so the old global inventory sits
+// in the one show's cue map (cue maps are per show).
+const lib = parseLibrary(JSON.parse(JSON.stringify(base)));
+const inv = (l: Library) => l.shows[0]?.inventory ?? [];
+check("migrated base: the cue map is the show's", [inv(lib).map((x) => x.id), lib.inventory], [["i1", "i2", "i3"], []]);
+
 // ---------------------------------------------------------------- add
 
 {
@@ -158,13 +164,13 @@ check("validate: base is clean", validateLibrary(base), { errors: [], warnings: 
       { id: "fount", name: "Gold fountain", qty: 6, category: "fountain" }, // new
     ],
   });
-  const r = applyImport(base, d, "add");
+  const r = applyImport(lib, d, "add");
   check("add: stock updated + appended, other fields kept", r.lib.stock, [
     { id: "cake25", name: "Red cake 25", qty: 4, category: "cake", duration_s: 18, price: 30, sku: "RC25" },
     { id: "comet", name: "Blue comet", category: "comet" },
     { id: "fount", name: "Gold fountain", qty: 6, category: "fountain" },
   ]);
-  check("add: sections not in the paste untouched", [r.lib.inventory, r.lib.scenes, r.lib.shows, r.lib.modules], [base.inventory, base.scenes, base.shows, base.modules]);
+  check("add: sections not in the paste untouched", [inv(r.lib), r.lib.scenes, r.lib.shows, r.lib.modules], [inv(lib), lib.scenes, lib.shows, lib.modules]);
   check("add: kind and source not copied", ["kind" in r.lib, "source" in r.lib], [false, false]);
   check("add: preview", r.changes, [{ section: "stock", added: ["Gold fountain"], updated: ["Red cake 25"], unchanged: 0, removed: [] }]);
   check("add: keys", r.keys.sort(), ["stock:cake25", "stock:fount"]);
@@ -184,23 +190,23 @@ check("validate: base is clean", validateLibrary(base), { errors: [], warnings: 
       { id: "i3", wired: true },
     ],
   });
-  const r = applyImport(base, d, "add");
-  check("add: cue taken over", r.lib.inventory.map((i) => i.id), ["i2", "i3", "n1"]);
-  check("add: cue update merges", r.lib.inventory.find((i) => i.id === "i3"), { id: "i3", channel: 2, cue: 1, name: "Loose mine", wired: true });
+  const r = applyImport(lib, d, "add");
+  check("add: cue taken over", inv(r.lib).map((i) => i.id), ["i2", "i3", "n1"]);
+  check("add: cue update merges", inv(r.lib).find((i) => i.id === "i3"), { id: "i3", channel: 2, cue: 1, name: "Loose mine", wired: true });
   check("add: taken-over cue listed as removed", r.changes[0].removed, ["0/1 Red cake 25"]);
-  check("add: keys include the removed cue", r.keys.sort(), ["inv:i1", "inv:i3", "inv:n1"]);
+  check("add: keys include the removed cue", r.keys.sort(), ["inv:sh/i1", "inv:sh/i3", "inv:sh/n1"]);
   check("add: an event still points at 0/1, so no warning", r.warnings, []);
 }
 {
   // inventory: a pasted entry moving onto another cue's place
   const d = doc({ inventory: [{ id: "i3", channel: 0, cue: 2 }] });
-  const r = applyImport(base, d, "add");
-  check("add: moved entry displaces the other", r.lib.inventory.map((i) => `${i.id}@${i.channel}/${i.cue}`), ["i1@0/1", "i3@0/2"]);
+  const r = applyImport(lib, d, "add");
+  check("add: moved entry displaces the other", inv(r.lib).map((i) => `${i.id}@${i.channel}/${i.cue}`), ["i1@0/1", "i3@0/2"]);
 }
 {
   // two pasted entries on one cue: a validation error, nothing applied
   const d = doc({ inventory: [{ id: "a", channel: 5, cue: 1, name: "A" }, { id: "b", channel: 5, cue: 1, name: "B" }] });
-  const r = applyImport(base, d, "add");
+  const r = applyImport(lib, d, "add");
   check("add: two pasted on one cue is an error", r.errors.length, 1);
 }
 {
@@ -212,10 +218,10 @@ check("validate: base is clean", validateLibrary(base), { errors: [], warnings: 
       { channel: 3, type: "18M" }, // overlaps the 36M pasted on 2: both pasted, a validation error
     ],
   });
-  const r = applyImport(base, d, "add");
+  const r = applyImport(lib, d, "add");
   check("add: pasted modules overlapping each other fail validation", r.errors.length, 1);
   const d2 = doc({ modules: [{ channel: 1, type: "18M", name: "Side" }, { channel: 2, name: "Back" }] });
-  const r2 = applyImport(base, d2, "add");
+  const r2 = applyImport(lib, d2, "add");
   check("add: module overlapping a 36M replaces it", r2.lib.modules, [
     { channel: 2, type: "18M", name: "Back" },
     { channel: 1, type: "18M", name: "Side" },
@@ -225,7 +231,7 @@ check("validate: base is clean", validateLibrary(base), { errors: [], warnings: 
   // channel 0 now has inventory but no module: a new warning
   check("add: new warning for the uncovered channel", r2.warnings.length, 1);
   const d3 = doc({ modules: [{ channel: 6, type: "36M" }] });
-  const lib3 = { ...base, modules: [...base.modules!, { channel: 5, type: "18M" }, { channel: 7, type: "18M" }] };
+  const lib3 = { ...lib, modules: [...lib.modules!, { channel: 5, type: "18M" }, { channel: 7, type: "18M" }] };
   check("add: a 36M replaces the module on its bank B channel only", applyImport(lib3, d3, "add").lib.modules?.map((m) => m.channel), [0, 2, 5, 6]);
 }
 {
@@ -237,15 +243,15 @@ check("validate: base is clean", validateLibrary(base), { errors: [], warnings: 
     ],
     shows: [{ id: "sh", scene_ids: ["s1", "s2"] }],
   });
-  const r = applyImport(base, d, "add");
-  check("add: scene update keeps events", r.lib.scenes[0], { ...base.scenes[0], name: "Opener 2" });
+  const r = applyImport(lib, d, "add");
+  check("add: scene update keeps events", r.lib.scenes[0], { ...lib.scenes[0], name: "Opener 2" });
   check("add: show updated", r.lib.shows[0].scene_ids, ["s1", "s2"]);
   check("add: preview order follows sections", r.changes.map((c) => c.section), ["scenes", "shows"]);
   check("add: valid", r.errors, []);
 }
 {
   // unchanged items are not keys
-  const r = applyImport(base, doc({ stock: [{ id: "comet", name: "Blue comet" }] }), "add");
+  const r = applyImport(lib, doc({ stock: [{ id: "comet", name: "Blue comet" }] }), "add");
   check("add: unchanged item", [r.keys, r.changes[0].unchanged], [[], 1]);
 }
 
@@ -253,27 +259,52 @@ check("validate: base is clean", validateLibrary(base), { errors: [], warnings: 
 
 {
   const d = doc({ stock: [{ id: "x", name: "Only this", qty: 3 }, { id: "comet", name: "Blue comet", qty: 2 }] });
-  const r = applyImport(base, d, "replace");
-  check("replace: stock swapped, rest untouched", [r.lib.stock, r.lib.inventory, r.lib.modules], [d.sections.stock, base.inventory, base.modules]);
+  const r = applyImport(lib, d, "replace");
+  check("replace: stock swapped, rest untouched", [r.lib.stock, inv(r.lib), r.lib.modules], [d.sections.stock, inv(lib), lib.modules]);
   check("replace: preview", r.changes, [{ section: "stock", added: ["Only this"], updated: ["Blue comet"], unchanged: 0, removed: ["Red cake 25"] }]);
   check("replace: keys", r.keys.sort(), ["stock:cake25", "stock:comet", "stock:x"]);
   check("replace: cues now point at stock that is gone: warnings, not errors", [r.errors, r.warnings.length], [[], 2]);
 }
 {
   const d = doc({ inventory: [] });
-  const r = applyImport(base, d, "replace");
-  check("replace: empty inventory empties it", r.lib.inventory, []);
+  const r = applyImport(lib, d, "replace");
+  check("replace: empty inventory empties it", inv(r.lib), []);
   check("replace: events on missing cues are new warnings", [r.errors, r.warnings.length], [[], 1]);
 }
 {
-  const r = applyImport(base, doc({ scenes: [] }), "replace");
+  const r = applyImport(lib, doc({ scenes: [] }), "replace");
   check("replace: removing a scene a show uses is an error", r.errors.length, 1);
 }
 {
-  const before = JSON.stringify(base);
-  applyImport(base, doc({ stock: [], inventory: [], modules: [] }), "replace");
-  applyImport(base, doc({ stock: [{ id: "cake25", qty: 9 }] }), "add");
-  check("apply does not change the library it was given", JSON.stringify(base), before);
+  const before = JSON.stringify(lib);
+  applyImport(lib, doc({ stock: [], inventory: [], modules: [] }), "replace");
+  applyImport(lib, doc({ stock: [{ id: "cake25", qty: 9 }] }), "add");
+  check("apply does not change the library it was given", JSON.stringify(lib), before);
+}
+
+// ---------------------------------------------------------------- cue maps go into one show
+
+{
+  const two: Library = { ...lib, shows: [...lib.shows, { id: "late", name: "Late show", scene_ids: [] }] };
+  const d = doc({ inventory: [{ id: "n", channel: 2, cue: 5, name: "Gold mine" }] });
+  const r = applyImport(two, d, "add");
+  check("show: several shows and none named is an error", [r.errors.length, r.errors[0]?.includes("say which"), r.show, r.keys], [1, true, null, []]);
+  check("show: needsShow", [needsShow(d), needsShow(doc({ stock: [] })), needsShow(doc({ modules: [{ channel: 0, position_id: "p" }] }))], [true, false, true]);
+  const byName = applyImport(two, doc({ show: "late show", inventory: [{ id: "n", channel: 2, cue: 5, name: "Gold mine" }] }), "add");
+  check("show: named by name, case ignored", [byName.errors, byName.show, byName.lib.shows[1].inventory?.map((x) => x.id), inv(byName.lib).length], [[], { id: "late", name: "Late show" }, ["n"], 3]);
+  check("show: keys are the show's", byName.keys, ["inv:late/n"]);
+  const picked = applyImport(two, d, "add", "late");
+  check("show: the person's pick", [picked.errors, picked.show?.id], [[], "late"]);
+  const wrong = applyImport(two, doc({ show: "nope", inventory: [] }), "add");
+  check("show: unknown show is an error", wrong.errors.some((e) => e.includes('"nope"')), true);
+  const none = applyImport(emptyLibrary(), d, "add");
+  check("show: no shows makes the Main show", [none.errors, none.show, none.lib.shows.map((x) => [x.id, x.inventory?.length])], [[], { id: "main", name: "Main show" }, [["main", 1]]]);
+  const stockOnly = applyImport(two, doc({ stock: [{ id: "z", name: "Z" }] }), "add");
+  check("show: stock alone needs no show", [stockOnly.errors, stockOnly.show], [[], null]);
+  const shows = applyImport(lib, doc({ shows: [{ id: "sh", name: "Evening 2", scene_ids: ["s1"] }] }), "replace");
+  check("show: replacing shows keeps a kept show's cue map", [shows.errors, shows.lib.shows[0].name, inv(shows.lib).length], [[], "Evening 2", 3]);
+  const mods = applyImport(lib, doc({ positions: [{ id: "p", name: "Left", x_m: 0 }], modules: [{ channel: 0, position_id: "p" }] }), "add");
+  check("show: module position goes into the show", [mods.errors, mods.lib.modules?.[0].position_id, mods.lib.shows[0].module_positions, mods.lib.shows[0].positions?.[0].id], [[], undefined, [{ channel: 0, position_id: "p" }], "p"]);
 }
 
 // ---------------------------------------------------------------- shared fixtures

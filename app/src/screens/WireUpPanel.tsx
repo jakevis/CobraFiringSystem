@@ -10,35 +10,52 @@ import { StyleSheet, Text, View } from "react-native";
 
 import { Chip, EmptyState, Section, Tap } from "../components/ui";
 import { useBridge } from "../hooks/useBridge";
+import { ShowPicker } from "../components/ShowPicker";
+import { useCueShow } from "../hooks/useCueShow";
 import { useLibrary } from "../hooks/useLibrary";
 import { channelInfos, liveContinuity } from "../library/channels";
 import { eventsOnEmptyCues, unusedInventory } from "../library/checks";
 import { CUES_PER_CHANNEL, InventoryItem, inventoryAt, setInventoryItem } from "../library/model";
-import { invKey } from "../library/sync";
+import { showScenes } from "../library/csv";
 import { COLORS, SPACE, TOUCH, TYPE } from "../theme";
 
 export default function WireUpPanel({ onOpenScene }: { onOpenScene: (id: string) => void }) {
-  const { lib, mutate } = useLibrary();
+  const cs = useCueShow();
+  const { view: lib, mutateView: mutate } = cs;
+  const { lib: full } = useLibrary();
   const { state } = useBridge();
+  const scenes = cs.show ? showScenes(full, cs.show) : [];
   const infos = channelInfos(lib, state.status).filter((i) => i.planned || lib.inventory.some((x) => x.channel === i.channel) || i.live.length);
   const total = lib.inventory.length;
   const wired = lib.inventory.filter((i) => i.wired === true).length;
-  const unused = unusedInventory(lib);
-  const empties = eventsOnEmptyCues(lib);
+  const unused = unusedInventory(lib, scenes);
+  const empties = eventsOnEmptyCues(lib, scenes);
 
   const toggle = (item: InventoryItem) => {
     const next: InventoryItem = { ...item };
     if (item.wired) delete next.wired;
     else next.wired = true;
-    mutate([invKey(item.id)], (l) => setInventoryItem(l, next));
+    mutate([], (l) => setInventoryItem(l, next));
   };
 
+  const picker = (
+    <View style={styles.summary}>
+      <ShowPicker cs={cs} what="wiring list" />
+    </View>
+  );
+  if (!cs.show) return picker;
   if (!infos.length) {
-    return <EmptyState icon="git-network-outline" title="Nothing to wire yet" message="Add fireworks to cues under Cues; they are listed here per module." />;
+    return (
+      <>
+        {picker}
+        <EmptyState icon="git-network-outline" title="Nothing to wire yet" message={`Add fireworks to cues under Cues for ${cs.show.name}; they are listed here per module.`} />
+      </>
+    );
   }
 
   return (
     <>
+      {picker}
       <View style={styles.summary}>
         <Text style={styles.big}>
           {wired} of {total} wired
@@ -138,8 +155,8 @@ export default function WireUpPanel({ onOpenScene }: { onOpenScene: (id: string)
         );
       })}
 
-      <Section title={`Not used by any scene · ${unused.length}`}>
-        {unused.length === 0 ? <Text style={styles.okLine}>Every firework in the inventory is in a scene.</Text> : null}
+      <Section title={`Not used by this show's scenes · ${unused.length}`}>
+        {unused.length === 0 ? <Text style={styles.okLine}>Every firework in this show&apos;s cue map is in one of its scenes.</Text> : null}
         {unused.map((i) => (
           <View key={i.id} style={styles.listRow}>
             <Text style={styles.chcue}>
@@ -153,7 +170,7 @@ export default function WireUpPanel({ onOpenScene }: { onOpenScene: (id: string)
       </Section>
 
       <Section title={`Scene events on an empty cue · ${empties.length}`}>
-        {empties.length === 0 ? <Text style={styles.okLine}>Every scene event has a firework in the inventory.</Text> : null}
+        {empties.length === 0 ? <Text style={styles.okLine}>Every event of this show&apos;s scenes has a firework in its cue map.</Text> : null}
         {empties.map((e) => (
           <Tap
             key={`${e.scene.id}-${e.index}`}

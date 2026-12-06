@@ -17,6 +17,14 @@ Input: events `{t, channel, cue, note?}` (scene events, or a remote script's
 events with `time_cs`, `channel`, `cues`, `desc`; STEP events have no time
 and are left out) and the library (inventory per channel/cue, stock items).
 
+Cue maps are per show (docs/scene-library.md), so the library is always
+seen through one show's cue map: a show's preview uses that show's. A
+scene previewed on its own (the scene editor) uses the show it is in; when
+it is in several, the one picked in the editor (the show last picked on
+the Cues tab first); when it is in none, the only show if there is just
+one, else no show: then nothing is known about the fireworks and every cue
+is guessed from the event's note, and the preview says so.
+
 1. **What is on the cue.** The inventory entry at (channel, cue) and its
    stock item (`stock_id`). Text read for keywords: inventory name and notes,
    stock name and notes. The event's note (or the remote's description) is
@@ -83,8 +91,37 @@ and are left out) and the library (inventory per channel/cue, stock items).
      3.8 s, strobe 2.8 s, ...); a longer cue time lengthens it (up to 7 s),
      never shortens it.
 
-What was guessed rather than read (type, colour, size, duration, shots) is
-recorded per effect (`assumed`), so the UI could mark guesses later.
+**Explicit fields come first.** A stock item's effect fields
+(docs/scene-library.md) override the word guessing above, field by field:
+`colours`, `burst` (a list alternates shot by shot), `rising`, `pattern`,
+`breaks`, `height_m` (replaces the calibre's break height). Whatever is
+left out is still guessed from the words. Burst words added for these
+fields and the text alike: crown (drawn as a chrysanthemum), nishiki
+(willow), lace (strobe), time rain (a willow whose stars turn into
+crackle flashes late in their life), coconut (palm).
+
+- **Variants** (shell assortments): the cue's inventory `variant` picks
+  one by name; else a variant whose name is in the cue's name or notes
+  (longest first); else the first, marked assumed (`variant`). The
+  variant's fields override the item's, and its name is added to the
+  label in brackets.
+- **Breaks**: a shell (or each cake shot, or a rocket) with 2 or 3
+  `breaks` bursts once per break; each later break climbs from the
+  previous break point, 12% higher (`BREAK_RISE`) and 0.45 s later
+  (`BREAK_GAP_S`), with its own burst and colours.
+- **Segments** (a cake's sections, or a compound's cakes): they fire in order. The duration is
+  split between them by shot count (segments without `shots` share what
+  is left of the item's `shots`); each section uses its own fields, then
+  words in its name, then the item's.
+- **Rising**: tail (a brighter, longer trail), crackling tail (flashes
+  along the trail), whistle (a wobbling glowing trail), coconut tail (a
+  thick dotted trail). No rising effect is guessed from words.
+- **Pattern**: fan and V sweep shots across; zipper sweeps back and forth
+  quickly; straight goes up.
+
+What was guessed rather than read (type, colour, size, duration, shots,
+variant) is recorded per effect (`assumed`), so the UI could mark guesses
+later.
 
 ## What each kind looks like
 
@@ -112,11 +149,18 @@ Bursts in their first half second tint the sky slightly.
 
 ## Where on the ground
 
-Every channel/cue in what is being previewed gets its own spot: sorted by
-channel then cue, spread evenly from 6% to 94% across, with an extra half
-gap between channels. A whole show is laid out together, so the same cue is
-in the same spot in every scene. Different cues never share a spot. (If
-the library ever records real positions, they would replace this.)
+**With firing positions** (the show's `positions`): each cue fires from its
+own `position_id` if it has one, else from its module's. The span of
+positions actually used (their `x_m`) is mapped to 8%-92% across; a single
+position sits in the middle. Cues at the same position are fanned a little
+apart (at most 1.2% each, less if positions are close) so they stay
+distinguishable. Cues with no position go in a group just right of the
+span. `depth_m` is stored but not drawn.
+
+**Without positions** (or none used by these cues): every channel/cue
+gets its own spot, sorted by channel then cue, spread evenly from 6% to
+94% across, with an extra half gap between channels. A whole show is laid
+out together, so the same cue is in the same spot in every scene.
 
 ## Timing
 
@@ -197,12 +241,12 @@ about 4,400 canvas calls. Not yet measured on an iPad.
   shell variation, duds, the lift charge's own sound and flash.
 - Sound (reports are a flash, not a bang), and the delay between seeing
   and hearing.
-- Exact cake patterns beyond "straight" and "fan"; multi-break shells,
-  pistil/core shells, colour changes during a burst, falling leaves,
+- Exact cake patterns beyond straight, fan, zipper and V; more than 3
+  breaks, pistil/core shells, colour changes during a burst, falling leaves,
   fish, hummers, smoke pots (a smoke pot categorised as novelty is drawn as
   a small fountain), set pieces.
-- Real positions on the field and angled racks (positions are a stable
-  layout by channel/cue, not where things stand).
+- Depth on the field and angled racks (positions give only left to
+  right).
 - Exact heights: compressed to fit the screen; only the order (higher,
   lower) is meant.
 - Scene trigger times in a show (scenes are played back to back).

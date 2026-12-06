@@ -4,7 +4,7 @@
  * line at the end. CRLF line endings, as in examples/cobra.csv (the file
  * verified on the remote).
  */
-import { inventoryAt, Library, Scene, Show, sortedEvents } from "./model";
+import { inventoryAt, Library, Scene, Show, showView, sortedEvents } from "./model";
 
 const CRLF = "\r\n";
 const p2 = (n: number) => String(n).padStart(2, "0");
@@ -55,6 +55,7 @@ export function showScenes(lib: Library, show: Show): Scene[] {
   return show.scene_ids.map((id) => lib.scenes.find((s) => s.id === id)).filter((s): s is Scene => !!s);
 }
 
+/** A show's file; descriptions come from that show's cue map. */
 export function showCsv(lib: Library, show: Show): string {
-  return scenesCsv(showScenes(lib, show), lib);
+  return scenesCsv(showScenes(lib, show), showView(lib, show.id));
 }

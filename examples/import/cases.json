@@ -10,6 +10,11 @@
   {"import": "stock-recount.json", "base": "stock-order.add.expected.json", "mode": "add", "expected": "stock-recount.add.expected.json"},
   {"import": "stock-recount.json", "base": "stock-order.add.expected.json", "mode": "replace", "expected": "stock-recount.replace.expected.json"},
   {"import": "wiring.json", "base": "stock-order.add.expected.json", "mode": "add", "expected": "wiring-on-stock.add.expected.json"},
+  {"import": "positions-effects.json", "base": "../library.json", "mode": "add", "expected": "positions-effects.add.expected.json"},
+  {"import": "positions-effects.json", "base": "../library.json", "mode": "replace", "expected": "positions-effects.replace.expected.json"},
+  {"import": "retailer-order.txt", "base": "../library.json", "mode": "add", "expected": "retailer-order.add.expected.json"},
+  {"import": "retailer-order.txt", "base": "../library.json", "mode": "replace", "expected": "retailer-order.replace.expected.json"},
+  {"import": "bad-effects.json", "base": "../library.json", "mode": "add", "expected": "error"},
   {"import": "bad.json", "base": "../library.json", "mode": "add", "expected": "error"},
   {"import": "bad.json", "base": "../library.json", "mode": "replace", "expected": "error"}
 ]

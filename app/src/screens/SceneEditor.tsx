@@ -17,11 +17,14 @@ import { Button, Chip, ConfirmButton, EmptyState, Section, SectionBlock, Tap } f
 import { useBridge } from "../hooks/useBridge";
 import { useLayout } from "../hooks/useLayout";
 import { useLibrary } from "../hooks/useLibrary";
+import { useSceneShow } from "../hooks/useCueShow";
+import { SceneShowPicker } from "../components/ShowPicker";
 import { parseTimeInput, sceneIssues, textProblem, validChannel, validCue } from "../library/checks";
 import {
   duplicateScene,
   inventoryAt,
   removeScene,
+  Library,
   Scene,
   SceneEvent,
   sceneLengthCs,
@@ -45,8 +48,8 @@ interface Draft {
   note: string;
 }
 
-function EventSheet({ scene, draft, setDraft, onClose }: { scene: Scene; draft: Draft | null; setDraft: (d: Draft) => void; onClose: () => void }) {
-  const { lib, mutate } = useLibrary();
+function EventSheet({ scene, cueLib: lib, draft, setDraft, onClose }: { scene: Scene; cueLib: Library; draft: Draft | null; setDraft: (d: Draft) => void; onClose: () => void }) {
+  const { mutate } = useLibrary();
   const { state } = useBridge();
   if (!draft) return null;
   const noteProblem = textProblem(draft.note);
@@ -111,7 +114,7 @@ function EventSheet({ scene, draft, setDraft, onClose }: { scene: Scene; draft: 
           error={noteProblem}
           onCommit={(note) => setDraft({ ...draft, note })}
           placeholder={item?.name ?? "Description on the remote"}
-          hint={item ? `Empty: uses "${item.name}" from the inventory` : undefined}
+          hint={item ? `Empty: uses "${item.name}" from the cue map` : undefined}
           style={styles.flex1}
         />
       </View>
@@ -140,6 +143,8 @@ export function SceneEditorPanel({
   embedded?: boolean;
 }) {
   const { lib, mutate } = useLibrary();
+  const ss = useSceneShow(id);
+  const cueLib = ss.view;
   const { tablet } = useLayout();
   const [draft, setDraft] = useState<Draft | null>(null);
   const [preview, setPreview] = useState(false);
@@ -159,7 +164,9 @@ export function SceneEditorPanel({
     for (const k of Object.keys(patch) as (keyof Scene)[]) if (patch[k] === undefined) delete next[k];
     mutate([sceneKey(scene.id)], (l) => setScene(l, next));
   };
-  const issues = sceneIssues(scene, lib);
+  const issues = sceneIssues(scene, cueLib);
+  // with no show nothing is known about the fireworks, so nothing is "missing"
+  if (!ss.show) issues.notInInventory.clear();
   const inShows = lib.shows.filter((s) => s.scene_ids.includes(scene.id));
 
   const addEvent = () => {
@@ -250,6 +257,9 @@ export function SceneEditorPanel({
         right={<Button label="Add event" icon="add" size="sm" variant="plain" onPress={addEvent} />}
         footer={`Length ${formatScriptTime(sceneLengthCs(scene))}. ${inShows.length ? `In ${inShows.map((s) => `"${s.name}"`).join(", ")}.` : "Not in any show yet."}`}
       >
+        <SectionBlock>
+          <SceneShowPicker ss={ss} />
+        </SectionBlock>
         {issues.outOfOrder.size ? (
           <SectionBlock style={styles.flagBlock}>
             <Text style={styles.warn}>Events are out of time order. The remote gets them sorted by time.</Text>
@@ -260,14 +270,14 @@ export function SceneEditorPanel({
           <EmptyState compact icon="time-outline" title="No events" message="Add an event: a time and the cue to fire." action={{ label: "Add event", icon: "add", onPress: addEvent }} />
         ) : null}
         {scene.events.map((e, i) => {
-          const item = inventoryAt(lib, e.channel, e.cue);
+          const item = inventoryAt(cueLib, e.channel, e.cue);
           const desc = e.note || item?.name;
           const hasFlag = issues.invalid.has(i) || issues.duplicate.has(i) || issues.notInInventory.has(i) || issues.outOfOrder.has(i);
           const flags = hasFlag ? (
             <View style={tablet ? styles.flags : styles.flagsBelow}>
               {issues.invalid.has(i) ? <Chip text="Not valid" tone="danger" size="sm" /> : null}
               {issues.duplicate.has(i) ? <Chip text="Used twice" tone="warning" size="sm" /> : null}
-              {issues.notInInventory.has(i) ? <Chip text="Not in inventory" tone="warning" size="sm" /> : null}
+              {issues.notInInventory.has(i) ? <Chip text="Not in cue map" tone="warning" size="sm" /> : null}
               {issues.outOfOrder.has(i) ? <Chip text="Out of order" tone="warning" size="sm" /> : null}
             </View>
           ) : null;
@@ -288,7 +298,7 @@ export function SceneEditorPanel({
                 </View>
                 {desc || !issues.notInInventory.has(i) ? (
                   <Text style={[styles.desc, !e.note && styles.descInv]} numberOfLines={1}>
-                    {desc ?? "Nothing in the inventory"}
+                    {desc ?? "Nothing on this cue in the cue map"}
                   </Text>
                 ) : null}
                 {!tablet ? flags : null}
@@ -299,8 +309,8 @@ export function SceneEditorPanel({
           );
         })}
       </Section>
-      <EventSheet scene={scene} draft={draft} setDraft={setDraft} onClose={() => setDraft(null)} />
-      <SimPreviewModal target={preview ? { kind: "scene", id: scene.id } : null} onClose={() => setPreview(false)} />
+      <EventSheet scene={scene} cueLib={cueLib} draft={draft} setDraft={setDraft} onClose={() => setDraft(null)} />
+      <SimPreviewModal target={preview ? { kind: "scene", id: scene.id, showId: ss.show?.id ?? null } : null} onClose={() => setPreview(false)} />
     </>
   );
 }

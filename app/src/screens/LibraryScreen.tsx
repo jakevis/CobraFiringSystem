@@ -4,19 +4,20 @@
  * the remote only when it is sent (Show screen). Phone: a list per tab, tap
  * to edit. iPad: scenes and shows show the list beside the editor.
  */
+import Ionicons from "@expo/vector-icons/Ionicons";
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { useState } from "react";
 import { ScrollView, StyleSheet, Text, View } from "react-native";
 
 import { formatScriptTime } from "../api/scripts";
 import { ScriptIcon } from "../components/icons";
-import { ConflictBanner, SaveState } from "../components/LibraryBits";
+import { ChipGrid, ConflictBanner, SaveState, Sheet } from "../components/LibraryBits";
 import { Screen } from "../components/Screen";
 import { Button, Chip, EmptyState, Section, Segmented, Tap } from "../components/ui";
 import { useLayout } from "../hooks/useLayout";
 import { useLibrary } from "../hooks/useLibrary";
 import { sceneIssues, showCheck } from "../library/checks";
-import { freeTriggerButton, newId, Scene, sceneLengthCs, setScene, setShow, Show, triggerLabel } from "../library/model";
+import { freeTriggerButton, Library, newId, newShow, Scene, sceneLengthCs, setScene, setShow, showsWithScene, showView, triggerLabel } from "../library/model";
 import { sceneKey, showKey } from "../library/sync";
 import type { LibraryStackParamList } from "../navigation/LibraryStack";
 import { COLORS, RADIUS, SPACE, TYPE } from "../theme";
@@ -31,8 +32,15 @@ export type LibraryTab = (typeof LIBRARY_TABS)[number];
 
 type Props = NativeStackScreenProps<LibraryStackParamList, "LibraryHome">;
 
-export function sceneIssueCount(scene: Scene, lib: Parameters<typeof sceneIssues>[1]): number {
-  const i = sceneIssues(scene, lib);
+/**
+ * Problems in a scene, its cues checked against the cue map of the first
+ * show holding it (else the only show). In no show, with several shows,
+ * nothing is known about its fireworks, so no cue counts as missing.
+ */
+export function sceneIssueCount(scene: Scene, lib: Library): number {
+  const ctx = showsWithScene(lib, scene.id)[0] ?? (lib.shows.length === 1 ? lib.shows[0] : null);
+  const i = sceneIssues(scene, showView(lib, ctx?.id ?? null));
+  if (!ctx) i.notInInventory.clear();
   return i.fields.length + new Set([...i.duplicate, ...i.notInInventory, ...i.outOfOrder, ...i.invalid]).size;
 }
 
@@ -88,16 +96,82 @@ function SceneList({ selected, onOpen }: { selected: string | null; onOpen: (id:
   );
 }
 
+/** New show: with other shows there, it can start empty or with a copy of one's cue map. */
+function NewShowSheet({ onClose, onCreated }: { onClose: () => void; onCreated: (id: string) => void }) {
+  const { lib, mutate } = useLibrary();
+  const [from, setFrom] = useState<string>(EMPTY);
+  const [withScenes, setWithScenes] = useState(false);
+  const names = new Map(lib.shows.map((s) => [s.id, s.name]));
+  const src = lib.shows.find((s) => s.id === from) ?? null;
+  const create = () => {
+    const show = newShow(lib, src ? `${src.name} copy` : `Show ${lib.shows.length + 1}`, src?.id ?? null, withScenes);
+    mutate([showKey(show.id)], (l) => setShow(l, show));
+    onCreated(show.id);
+  };
+  return (
+    <Sheet
+      visible
+      onClose={onClose}
+      title="New show"
+      footer={
+        <View style={styles.footRow}>
+          <View style={{ flex: 1 }} />
+          <Button label="Cancel" variant="plain" onPress={onClose} />
+          <Button label="Create" icon="checkmark" variant="filled" onPress={create} />
+        </View>
+      }
+    >
+      <Text style={styles.sheetText}>Each show has its own cue map: which firework is on which cue, the firing positions and where each module stands. Modules and stock are shared.</Text>
+      <View style={{ gap: SPACE.xs }}>
+        <Text style={styles.sheetLabel}>Cue map</Text>
+        <ChipGrid
+          options={[EMPTY, ...lib.shows.map((s) => s.id)]}
+          value={from}
+          onChange={setFrom}
+          label={(id) => (id === EMPTY ? "Start empty" : `Copy ${names.get(id) ?? id}`)}
+          accessibilityLabel="Cue map of the new show"
+        />
+        <Text style={styles.sheetHint}>
+          {src
+            ? `Starts with a copy of ${src.name}'s cue map: ${src.inventory?.length ?? 0} cue${src.inventory?.length === 1 ? "" : "s"}, ${src.positions?.length ?? 0} position${src.positions?.length === 1 ? "" : "s"}. Changes to one show's copy do not touch the other.`
+            : "Starts with no fireworks on any cue."}
+        </Text>
+      </View>
+      {src ? (
+        <Tap onPress={() => setWithScenes(!withScenes)} accessibilityRole="checkbox" accessibilityState={{ checked: withScenes }} style={styles.checkRow}>
+          <Ionicons name={withScenes ? "checkbox" : "square-outline"} size={22} color={withScenes ? COLORS.accent : COLORS.text3} />
+          <Text style={styles.sheetText}>Also use the same {src.scene_ids.length} scene{src.scene_ids.length === 1 ? "" : "s"}</Text>
+        </Tap>
+      ) : null}
+    </Sheet>
+  );
+}
+const EMPTY = "\u0000empty";
+
 function ShowList({ selected, onOpen }: { selected: string | null; onOpen: (id: string) => void }) {
   const { lib, mutate } = useLibrary();
+  const [asking, setAsking] = useState(false);
   const create = () => {
-    const show: Show = { id: newId("sh"), name: `Show ${lib.shows.length + 1}`, scene_ids: [] };
+    if (lib.shows.length) {
+      setAsking(true);
+      return;
+    }
+    const show = newShow(lib, "Show 1");
     mutate([showKey(show.id)], (l) => setShow(l, show));
     onOpen(show.id);
   };
   return (
     <>
       <Button label="New show" icon="add" onPress={create} variant="filled" style={styles.newButton} />
+      {asking ? (
+        <NewShowSheet
+          onClose={() => setAsking(false)}
+          onCreated={(id) => {
+            setAsking(false);
+            onOpen(id);
+          }}
+        />
+      ) : null}
       {lib.shows.length === 0 ? (
         <EmptyState compact icon="albums-outline" title="No shows yet" message="A show is a set of scenes, sent to the remote together." />
       ) : (
@@ -122,7 +196,7 @@ function ShowList({ selected, onOpen }: { selected: string | null; onOpen: (id: 
                     {s.name || "Unnamed"}
                   </Text>
                   <Text style={styles.line} numberOfLines={1}>
-                    {s.scene_ids.length} scene{s.scene_ids.length === 1 ? "" : "s"}
+                    {s.scene_ids.length} scene{s.scene_ids.length === 1 ? "" : "s"} · {s.inventory?.length ?? 0} cue{s.inventory?.length === 1 ? "" : "s"} in its cue map
                   </Text>
                 </View>
                 {check.blockers.length ? (
@@ -203,6 +277,11 @@ export default function LibraryScreen({ navigation, route }: Props) {
 }
 
 const styles = StyleSheet.create({
+  footRow: { flexDirection: "row", alignItems: "center", gap: SPACE.sm, flexWrap: "wrap" },
+  sheetText: { ...TYPE.callout, color: COLORS.text, flexShrink: 1 },
+  sheetLabel: { ...TYPE.caption, color: COLORS.text2 },
+  sheetHint: { ...TYPE.caption, color: COLORS.text3, fontWeight: "400" },
+  checkRow: { flexDirection: "row", alignItems: "center", gap: SPACE.sm, minHeight: 44 },
   head: { gap: SPACE.sm },
   headRow: { flexDirection: "row", alignItems: "center", gap: SPACE.sm, flexWrap: "wrap", justifyContent: "space-between" },
   saveState: { flexShrink: 1 },

@@ -11,6 +11,7 @@ import { useCommand } from "../hooks/useCommand";
 import { useLayout } from "../hooks/useLayout";
 import { DEFAULT_ADDRESS, isNameAddress, SOFT_AP_ADDRESS, usableIp } from "../lib/address";
 import { formatUptime } from "../lib/format";
+import { UNIT_OPTIONS, unitName } from "../lib/units";
 import { POLL_OPTIONS } from "../storage/settings";
 import { COLORS, RADIUS, SPACE, TOUCH, TYPE } from "../theme";
 
@@ -215,6 +216,18 @@ export default function SettingsScreen() {
             onChange={(pollMs) => updateSettings({ pollMs })}
             label={(ms) => (ms < 1000 ? `${ms} ms` : `${ms / 1000} s`)}
             accessibilityLabel="Status polling interval"
+          />
+        </SectionBlock>
+      </Section>
+
+      <Section title="Units" footer="How firing positions and heights are shown and typed, on this device. The library always stores metres. Calibre stays in mm.">
+        <SectionBlock>
+          <Segmented<string>
+            options={UNIT_OPTIONS}
+            value={settings.units}
+            onChange={(u) => updateSettings({ units: u === "ft" ? "ft" : "m" })}
+            label={(u) => unitName(u === "ft" ? "ft" : "m")}
+            accessibilityLabel="Length units"
           />
         </SectionBlock>
       </Section>

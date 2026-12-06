@@ -10,35 +10,47 @@ import { StyleSheet, Text, View } from "react-native";
 
 import { ModuleIcon } from "../components/icons";
 import { asOptInt, ChipGrid, Field, raw, Sheet } from "../components/LibraryBits";
-import { Button, ConfirmButton, EmptyState, Section, SectionBlock, Tap } from "../components/ui";
+import { Button, ConfirmButton, EmptyState, IconButton, Section, SectionBlock, Tap } from "../components/ui";
 import { useBridge } from "../hooks/useBridge";
-import { useLibrary } from "../hooks/useLibrary";
+import { useCueShow } from "../hooks/useCueShow";
+import { ShowPicker } from "../components/ShowPicker";
+import { useUnits } from "../hooks/useUnits";
 import { channelInfos, plannedFromLive } from "../library/channels";
+import { lengthText, lengthValue, parseLength, unitLabel } from "../lib/units";
 import { textProblem } from "../library/checks";
 import {
+  cuePosition,
   CUES_PER_CHANNEL,
+  FiringPosition,
   InventoryItem,
   inventoryAt,
   MODULE_TYPES,
+  moduleAt,
   moduleChannels,
   moduleOverlaps,
+  movePosition,
   newId,
+  pickVariant,
+  positionById,
+  positionUses,
   plannedModules,
   PlannedModule,
   removeInventoryItem,
-  removedChannels,
   removeModule,
+  removePosition,
   setInventoryItem,
   setModule,
+  setPosition,
+  stockById,
   stockUsage,
+  stockVariants,
 } from "../library/model";
-import { invKey, modKey } from "../library/sync";
 import { COLORS, RADIUS, SPACE, TYPE } from "../theme";
 import { leftText, stockDetails } from "./StockPanel";
 
 /** Pick the firework for a cue from stock: search, each with how many are left. */
 function StockPick({ stockId, ownId, onPick, onClear }: { stockId: string | null; ownId: string | null; onPick: (id: string) => void; onClear: () => void }) {
-  const { lib } = useLibrary();
+  const { view: lib } = useCueShow();
   const uses = stockUsage(lib);
   const [q, setQ] = useState("");
   const [open, setOpen] = useState(stockId === null);
@@ -62,7 +74,7 @@ function StockPick({ stockId, ownId, onPick, onClear }: { stockId: string | null
               {chosen.item.name}
             </Text>
             <Text style={[styles.meta, leftAfter(chosen.item.id, chosen.left) < 0 && { color: COLORS.armedText }]}>
-              {leftText({ left: leftAfter(chosen.item.id, chosen.left) })} after this cue · {chosen.qty} owned
+              {leftText({ left: leftAfter(chosen.item.id, chosen.left) })} after this cue · {chosen.units} owned
             </Text>
           </View>
           <Button label="Not from stock" size="sm" variant="plain" onPress={onClear} />
@@ -115,7 +127,7 @@ function StockPick({ stockId, ownId, onPick, onClear }: { stockId: string | null
 }
 
 function ItemSheet({ channel, cue, onClose }: { channel: number; cue: number; onClose: () => void }) {
-  const { lib, mutate } = useLibrary();
+  const { view: lib, mutateView: mutate } = useCueShow();
   const existing = inventoryAt(lib, channel, cue);
   const [name, setName] = useState(existing?.name ?? "");
   const [durText, setDurText] = useState(existing?.duration_s !== undefined ? String(existing.duration_s) : "");
@@ -123,11 +135,20 @@ function ItemSheet({ channel, cue, onClose }: { channel: number; cue: number; on
   const duration = durText.trim() && durOk ? Number(durText.trim()) : undefined;
   const [notes, setNotes] = useState(existing?.notes ?? "");
   const [stockId, setStockId] = useState<string | null>(typeof existing?.stock_id === "string" ? existing.stock_id : null);
+  const [posId, setPosId] = useState<string | null>(typeof existing?.position_id === "string" ? existing.position_id : null);
+  const [variant, setVariant] = useState<string | null>(typeof existing?.variant === "string" ? existing.variant : null);
+  const units = useUnits();
+  const positions = lib.positions ?? [];
+  const modPos = positionById(lib, moduleAt(lib, channel)?.module.position_id);
+  const stockItem = stockById(lib, stockId ?? undefined);
+  const variants = stockVariants(stockItem);
+  const guessed = variants.length && !variant ? pickVariant(stockItem, { name, notes }) : null;
   const pick = (id: string) => {
     const s = (lib.stock ?? []).find((x) => x.id === id);
     if (!s) return;
     setStockId(id);
     setName(s.name);
+    if (id !== stockId) setVariant(null);
     // The duration belongs to the firework: the stock's, or none (the old one was for another firework).
     setDurText(typeof s.duration_s === "number" ? String(s.duration_s) : "");
   };
@@ -140,7 +161,11 @@ function ItemSheet({ channel, cue, onClose }: { channel: number; cue: number; on
     else delete item.duration_s;
     if (notes.trim()) item.notes = notes.trim();
     else delete item.notes;
-    mutate([invKey(item.id)], (l) => setInventoryItem(l, item));
+    if (posId) item.position_id = posId;
+    else delete item.position_id;
+    if (variant && variants.some((v) => v.name === variant)) item.variant = variant;
+    else delete item.variant;
+    mutate([], (l) => setInventoryItem(l, item));
     onClose();
   };
   return (
@@ -156,7 +181,7 @@ function ItemSheet({ channel, cue, onClose }: { channel: number; cue: number; on
               confirmLabel="Tap to clear"
               icon="trash-outline"
               onConfirm={() => {
-                mutate([invKey(existing.id)], (l) => removeInventoryItem(l, existing.id));
+                mutate([], (l) => removeInventoryItem(l, existing.id));
                 onClose();
               }}
             />
@@ -179,8 +204,160 @@ function ItemSheet({ channel, cue, onClose }: { channel: number; cue: number; on
         placeholder="3.5"
         keyboardType="decimal-pad"
       />
+      {variants.length ? (
+        <View style={{ gap: SPACE.xs }}>
+          <Text style={styles.label}>Which shell of the assortment</Text>
+          <ChipGrid options={variants.map((v) => v.name)} value={variant} onChange={(v) => setVariant(v === variant ? null : v)} accessibilityLabel="Shell variant" />
+          <Text style={styles.hint}>
+            {variant ? "Tap it again to unset." : guessed && !guessed.assumed ? `Not picked: "${guessed.variant.name}" (named in the cue's name or notes).` : `Not picked: the preview uses the first, "${variants[0].name}".`}
+          </Text>
+        </View>
+      ) : null}
       <Field label="Notes (optional)" value={notes} format={(v) => v} parse={raw} onCommit={setNotes} error={textProblem(notes)} placeholder="Where it sits, angle, supplier" />
+      {positions.length ? (
+        <View style={{ gap: SPACE.xs }}>
+          <Text style={styles.label}>Firing position</Text>
+          <ChipGrid
+            options={["", ...positions.map((p) => p.id)]}
+            value={posId ?? ""}
+            onChange={(v) => setPosId(v || null)}
+            label={(id) => (id ? (positions.find((p) => p.id === id)?.name ?? id) : modPos ? `Module's (${modPos.name})` : "Module's (none)")}
+            accessibilityLabel="Firing position for this cue"
+          />
+          <Text style={styles.hint}>
+            {posId
+              ? `This cue only, e.g. on a cable or breakout: fires from ${positions.find((p) => p.id === posId)?.name ?? "?"} (${lengthText(positions.find((p) => p.id === posId)?.x_m ?? 0, units)}).`
+              : "Fires from its module's position. Pick another for a cue on a cable or breakout."}
+          </Text>
+        </View>
+      ) : null}
     </Sheet>
+  );
+}
+
+/** "12 m" or "12 m · 3 m back". */
+function placeText(p: FiringPosition, units: ReturnType<typeof useUnits>): string {
+  return [lengthText(p.x_m, units), typeof p.depth_m === "number" ? `${lengthText(p.depth_m, units)} back` : null].filter(Boolean).join(" · ");
+}
+
+function PositionSheet({ existing, onClose }: { existing: FiringPosition | null; onClose: () => void }) {
+  const { view: lib, mutateView: mutate } = useCueShow();
+  const units = useUnits();
+  const [name, setName] = useState(existing?.name ?? "");
+  const [xText, setXText] = useState(existing ? lengthValue(existing.x_m, units) : "");
+  const [dText, setDText] = useState(existing && typeof existing.depth_m === "number" ? lengthValue(existing.depth_m, units) : "");
+  const x = parseLength(xText, units);
+  const d = parseLength(dText, units);
+  const taken = (lib.positions ?? []).some((p) => p.id !== existing?.id && p.name.trim().toLowerCase() === name.trim().toLowerCase());
+  const ok = name.trim() !== "" && !textProblem(name) && !taken && x.ok && x.value !== undefined && d.ok;
+  const uses = existing ? positionUses(lib, existing.id) : { modules: [], cues: [] };
+  const useCount = uses.modules.length + uses.cues.length;
+  // keep the stored metres when the shown (rounded) number was not changed
+  const metres = (text: string, parsed: number | undefined, old: number | undefined) => (old !== undefined && lengthValue(old, units) === text.trim() ? old : parsed);
+  const save = () => {
+    if (!ok) return;
+    const p: FiringPosition = { ...(existing ?? { id: newId("pos") }), name: name.trim(), x_m: metres(xText, x.ok ? x.value : undefined, existing?.x_m) ?? 0 } as FiringPosition;
+    const depth = metres(dText, d.ok ? d.value : undefined, existing?.depth_m);
+    if (depth !== undefined) p.depth_m = depth;
+    else delete p.depth_m;
+    mutate([], (l) => setPosition(l, p));
+    onClose();
+  };
+  const remove = () => {
+    if (!existing) return;
+    mutate([], (l) => removePosition(l, existing.id).lib);
+    onClose();
+  };
+  return (
+    <Sheet
+      visible
+      onClose={onClose}
+      title={existing ? "Edit position" : "New firing position"}
+      footer={
+        <View style={styles.footRow}>
+          {existing ? <ConfirmButton label="Delete" confirmLabel={useCount ? `Tap: clear ${useCount} use${useCount === 1 ? "" : "s"}` : "Tap to delete"} icon="trash-outline" onConfirm={remove} /> : null}
+          <View style={{ flex: 1 }} />
+          <Button label="Cancel" variant="plain" onPress={onClose} />
+          <Button label="Save" icon="checkmark" variant="filled" onPress={save} disabled={!ok} />
+        </View>
+      }
+    >
+      <Field label="Name" value={name} format={(v) => v} parse={raw} onCommit={setName} error={taken ? "Another position has this name." : name.trim() ? textProblem(name) : null} placeholder="e.g. Left rack" autoFocus={!existing} />
+      <View style={styles.posRow}>
+        <Field
+          label={`Along the front, ${unitLabel(units)}`}
+          value={xText}
+          format={(v) => v}
+          parse={raw}
+          onCommit={setXText}
+          error={x.ok ? (xText.trim() ? null : null) : x.error}
+          placeholder={units === "ft" ? "e.g. 40" : "e.g. 12"}
+          keyboardType="numbers-and-punctuation"
+          hint="From the left; any zero point, only the gaps matter."
+          style={styles.posCell}
+        />
+        <Field
+          label={`Depth, ${unitLabel(units)}`}
+          value={dText}
+          format={(v) => v}
+          parse={raw}
+          onCommit={setDText}
+          error={d.ok ? null : d.error}
+          placeholder="optional"
+          hint="How far back from the front. Optional."
+          keyboardType="numbers-and-punctuation"
+          style={styles.posCell}
+        />
+      </View>
+      {existing && useCount ? (
+        <Text style={styles.warn}>
+          Used by{" "}
+          {[
+            uses.modules.length ? `${uses.modules.length === 1 ? "the module" : `${uses.modules.length} modules`} on ${uses.modules.map((m) => `Ch ${channelSpan(m)}`).join(", ")}` : null,
+            uses.cues.length ? `${uses.cues.length === 1 ? "cue" : `${uses.cues.length} cues`} ${uses.cues.map((c) => `${c.channel}/${c.cue}`).join(", ")}` : null,
+          ]
+            .filter(Boolean)
+            .join(" and ")}
+          . Deleting it leaves {useCount === 1 ? "that" : "those"} without this position (cues then fire from their module&apos;s position, if it has one).
+        </Text>
+      ) : null}
+    </Sheet>
+  );
+}
+
+function PositionsSection({ onEdit }: { onEdit: (p: FiringPosition | null) => void }) {
+  const { view: lib, mutateView: mutate } = useCueShow();
+  const units = useUnits();
+  const positions = lib.positions ?? [];
+  return (
+    <Section
+      title={`Firing positions · ${positions.length}`}
+      right={<Button label="Add" icon="add" size="sm" variant="plain" onPress={() => onEdit(null)} accessibilityLabel="Add a firing position" />}
+      footer="Where things stand along the front. Each module sits at one; a cue can fire from another (a cable or breakout). The preview launches from these places."
+    >
+      {positions.length === 0 ? (
+        <EmptyState compact icon="location-outline" title="No positions" message="Without positions the preview spreads the cues evenly across." />
+      ) : null}
+      {positions.map((p, i) => {
+        const u = positionUses(lib, p.id);
+        return (
+          <View key={p.id} style={styles.modRow}>
+            <Tap onPress={() => onEdit(p)} accessibilityRole="button" accessibilityLabel={`${p.name}, ${placeText(p, units)}, edit`} style={styles.posMain} pressedStyle={{ opacity: 0.6 }}>
+              <Text style={styles.modName} numberOfLines={1}>
+                {p.name}
+              </Text>
+              <Text style={styles.meta} numberOfLines={1}>
+                {placeText(p, units)}
+                {u.modules.length ? ` · ${u.modules.length} module${u.modules.length === 1 ? "" : "s"}` : ""}
+                {u.cues.length ? ` · ${u.cues.length} cue${u.cues.length === 1 ? "" : "s"} moved here` : ""}
+              </Text>
+            </Tap>
+            <IconButton icon="arrow-up" onPress={() => mutate([], (l) => movePosition(l, p.id, -1))} disabled={i === 0} accessibilityLabel={`Move ${p.name} up`} />
+            <IconButton icon="arrow-down" onPress={() => mutate([], (l) => movePosition(l, p.id, 1))} disabled={i === positions.length - 1} accessibilityLabel={`Move ${p.name} down`} />
+          </View>
+        );
+      })}
+    </Section>
   );
 }
 
@@ -193,35 +370,42 @@ function moduleTitle(m: PlannedModule): string {
   return [m.type, m.name].filter(Boolean).join(" ");
 }
 
-function ModuleSheet({ onClose }: { onClose: () => void }) {
-  const { lib, mutate } = useLibrary();
-  const [type, setType] = useState<string>("18M");
-  const [chText, setChText] = useState("");
+function ModuleSheet({ existing, onClose }: { existing: PlannedModule | null; onClose: () => void }) {
+  const { view: lib, mutateView: mutate } = useCueShow();
+  const [type, setType] = useState<string>(existing?.type ?? "18M");
+  const [chText, setChText] = useState(existing ? String(existing.channel) : "");
   const chOk = /^\d+$/.test(chText.trim()) && Number(chText) <= 199;
   const channel = chOk ? Number(chText.trim()) : undefined;
-  const [name, setName] = useState("");
+  const [name, setName] = useState(typeof existing?.name === "string" ? existing.name : "");
+  const [posId, setPosId] = useState<string | null>(typeof existing?.position_id === "string" ? existing.position_id : null);
+  const positions = lib.positions ?? [];
+  const units = useUnits();
   const entry: PlannedModule | null = channel === undefined ? null : { channel, type };
   const pastEnd = entry !== null && moduleChannels(entry).some((c) => c > 199);
-  const overlaps = entry ? moduleOverlaps(lib, entry) : [];
+  // editing: the module itself is not an overlap
+  const overlaps = entry ? moduleOverlaps(lib, entry).filter((o) => !existing || o.channel !== existing.channel) : [];
   const ok = entry !== null && !pastEnd && overlaps.length === 0 && !textProblem(name);
   const chError = chText.trim() && !chOk ? "A channel 0-199." : pastEnd ? "Bank B would be past channel 199." : null;
   const save = () => {
     if (!ok || !entry) return;
-    const m: PlannedModule = { ...entry };
+    const m: PlannedModule = { ...(existing ?? {}), ...entry };
     if (name.trim()) m.name = name.trim();
-    mutate([modKey(m.channel)], (l) => setModule(l, m));
+    else delete m.name;
+    if (posId) m.position_id = posId;
+    else delete m.position_id;
+    mutate([], (l) => setModule(existing && existing.channel !== m.channel ? removeModule(l, existing.channel) : l, m));
     onClose();
   };
   return (
     <Sheet
       visible
       onClose={onClose}
-      title="Plan a module"
+      title={existing ? `Module on channel ${channelSpan(existing)}` : "Plan a module"}
       footer={
         <View style={styles.footRow}>
           <View style={{ flex: 1 }} />
           <Button label="Cancel" variant="plain" onPress={onClose} />
-          <Button label="Add" icon="add" variant="filled" onPress={save} disabled={!ok} />
+          <Button label={existing ? "Save" : "Add"} icon={existing ? "checkmark" : "add"} variant="filled" onPress={save} disabled={!ok} />
         </View>
       }
     >
@@ -241,6 +425,21 @@ function ModuleSheet({ onClose }: { onClose: () => void }) {
         hint={type === "36M" ? "A 36M has two banks of 18 cues: bank A on this channel, bank B on the next." : "18 cues on this channel."}
       />
       <Field label="Name (optional)" value={name} format={(v) => v} parse={raw} onCommit={setName} error={textProblem(name)} placeholder="e.g. Rack 1" />
+      {positions.length ? (
+        <View style={{ gap: SPACE.xs }}>
+          <Text style={styles.label}>Firing position</Text>
+          <ChipGrid
+            options={["", ...positions.map((p) => p.id)]}
+            value={posId ?? ""}
+            onChange={(v) => setPosId(v || null)}
+            label={(id) => (id ? `${positions.find((p) => p.id === id)?.name ?? id} (${lengthText(positions.find((p) => p.id === id)?.x_m ?? 0, units)})` : "None")}
+            accessibilityLabel="Firing position of the module"
+          />
+          <Text style={styles.hint}>Its cues fire from here, unless a cue is moved to another position.</Text>
+        </View>
+      ) : (
+        <Text style={styles.hint}>Add firing positions (above) to say where this module stands.</Text>
+      )}
       {overlaps.length ? (
         <Text style={styles.warn}>
           {overlaps.map((o) => `The ${moduleTitle(o)} already uses channel${moduleChannels(o).length > 1 ? "s" : ""} ${channelSpan(o)}`).join(". ")}. Remove {overlaps.length > 1 ? "them" : "it"} first, or pick another channel.
@@ -251,12 +450,15 @@ function ModuleSheet({ onClose }: { onClose: () => void }) {
 }
 
 export default function CuesPanel() {
-  const { lib, mutate } = useLibrary();
+  const cs = useCueShow();
+  const { view: lib, mutateView: mutate } = cs;
   const { state } = useBridge();
   const infos = channelInfos(lib, state.status);
   const [sel, setSel] = useState<number | null>(null);
   const [editing, setEditing] = useState<{ channel: number; cue: number } | null>(null);
-  const [addingModule, setAddingModule] = useState(false);
+  const [addingModule, setAddingModule] = useState<{ m: PlannedModule | null } | null>(null);
+  const [editingPos, setEditingPos] = useState<{ p: FiringPosition | null } | null>(null);
+  const units = useUnits();
   const [otherCh, setOtherCh] = useState<number | undefined>(undefined);
   const channel = sel !== null && (infos.some((i) => i.channel === sel) || sel === otherCh) ? sel : (infos[0]?.channel ?? null);
   const fromLive = plannedFromLive(lib, state.status);
@@ -264,16 +466,20 @@ export default function CuesPanel() {
 
   const addLive = () =>
     mutate(
-      fromLive.map((m) => modKey(m.channel)),
+      [],
       (l) => fromLive.reduce((acc, m) => setModule(acc, m), l),
     );
 
   return (
     <>
+      <SectionBlock>
+        <ShowPicker cs={cs} what="cue map and firing positions" />
+      </SectionBlock>
+      {cs.show ? <PositionsSection onEdit={(p) => setEditingPos({ p })} /> : null}
       <Section
         title={`Planned modules · ${planned.length}`}
-        right={<Button label="Add" icon="add" size="sm" variant="plain" onPress={() => setAddingModule(true)} accessibilityLabel="Plan a module" />}
-        footer="Planned modules list their channels when you pick cues, even with the remote off."
+        right={<Button label="Add" icon="add" size="sm" variant="plain" onPress={() => setAddingModule({ m: null })} accessibilityLabel="Plan a module" />}
+        footer={`Planned modules list their channels when you pick cues, even with the remote off. They are shared by every show; where each stands${cs.show && cs.shows.length > 1 ? ` (shown here for ${cs.show.name})` : ""} belongs to the show.`}
       >
         {fromLive.length ? (
           <SectionBlock>
@@ -290,25 +496,37 @@ export default function CuesPanel() {
         {planned.map((m) => {
           const chs = moduleChannels(m);
           const live = state.status?.modules.some((x) => x.channel !== null && chs.includes(x.channel) && !x.stale);
+          const pos = positionById(lib, m.position_id);
           return (
             <View key={m.channel} style={styles.modRow}>
-              <Text style={styles.ch}>Ch {channelSpan(m)}</Text>
-              <Text style={styles.modName} numberOfLines={1}>
-                {m.type}
-                {m.name ? ` · ${m.name}` : ""}
-              </Text>
+              <Tap onPress={() => setAddingModule({ m })} accessibilityRole="button" accessibilityLabel={`Module on channel ${channelSpan(m)}, ${m.type}${pos ? `, at ${pos.name}` : ""}, edit`} style={styles.posMain} pressedStyle={{ opacity: 0.6 }}>
+                <View style={styles.modLine}>
+                  <Text style={styles.ch}>Ch {channelSpan(m)}</Text>
+                  <Text style={styles.modName} numberOfLines={1}>
+                    {m.type}
+                    {m.name ? ` · ${m.name}` : ""}
+                  </Text>
+                </View>
+                {pos ? (
+                  <Text style={styles.meta} numberOfLines={1}>
+                    <Ionicons name="location-outline" size={12} color={COLORS.text3} /> {pos.name} · {lengthText(pos.x_m, units)}
+                  </Text>
+                ) : (lib.positions ?? []).length ? (
+                  <Text style={styles.meta}>No position</Text>
+                ) : null}
+              </Tap>
               {live ? <Text style={styles.live}>● live</Text> : null}
               <ConfirmButton
                 label="Remove"
                 confirmLabel="Tap to remove"
-                onConfirm={() => mutate(removedChannels(lib, m.channel).map(modKey), (l) => removeModule(l, m.channel))}
+                onConfirm={() => mutate([], (l) => removeModule(l, m.channel))}
               />
             </View>
           );
         })}
       </Section>
 
-      <Section title="Cues by channel">
+      {cs.show ? <Section title={`Cues by channel · ${cs.show.name}`}>
         <SectionBlock>
           <View style={styles.chips}>
             {infos.map((i) => (
@@ -366,6 +584,11 @@ export default function CuesPanel() {
                     </Text>
                   ) : null}
                 </View>
+                {item?.position_id && cuePosition(lib, channel, n)?.from === "cue" ? (
+                  <Text style={styles.moved} numberOfLines={1}>
+                    <Ionicons name="location-outline" size={12} color={COLORS.accent} /> {cuePosition(lib, channel, n)?.position.name}
+                  </Text>
+                ) : null}
                 {item?.stock_id ? <Ionicons name="cube-outline" size={16} color={COLORS.text3} accessibilityLabel="From stock" /> : null}
                 {item?.wired ? <Ionicons name="checkmark-circle" size={18} color={COLORS.continuityText} accessibilityLabel="Wired" /> : null}
                 <Ionicons name={item ? "create-outline" : "add"} size={18} color={COLORS.text3} />
@@ -373,9 +596,10 @@ export default function CuesPanel() {
             );
           })
         )}
-      </Section>
+      </Section> : null}
       {editing ? <ItemSheet channel={editing.channel} cue={editing.cue} onClose={() => setEditing(null)} /> : null}
-      {addingModule ? <ModuleSheet onClose={() => setAddingModule(false)} /> : null}
+      {addingModule ? <ModuleSheet existing={addingModule.m} onClose={() => setAddingModule(null)} /> : null}
+      {editingPos ? <PositionSheet existing={editingPos.p} onClose={() => setEditingPos(null)} /> : null}
     </>
   );
 }
@@ -387,6 +611,11 @@ const styles = StyleSheet.create({
   modRow: { flexDirection: "row", alignItems: "center", gap: SPACE.md, minHeight: 52 },
   ch: { ...TYPE.headline, color: COLORS.text, minWidth: 56, ...TYPE.num },
   modName: { ...TYPE.body, color: COLORS.text, flex: 1, minWidth: 0 },
+  modLine: { flexDirection: "row", alignItems: "center", gap: SPACE.md },
+  posMain: { flex: 1, minWidth: 0, paddingVertical: SPACE.xs, gap: 2 },
+  posRow: { flexDirection: "row", gap: SPACE.md, flexWrap: "wrap" },
+  posCell: { flexGrow: 1, flexBasis: 160, minWidth: 0 },
+  moved: { ...TYPE.caption, color: COLORS.accent, maxWidth: 110 },
   live: { ...TYPE.caption, color: COLORS.continuityText },
   chips: { flexDirection: "row", flexWrap: "wrap", gap: SPACE.xs },
   chChip: {

@@ -22,6 +22,66 @@ export interface InventoryItem {
   wired?: boolean;
   /** The stock item on this cue (its name is copied into `name`). */
   stock_id?: string;
+  /** Firing position for this cue only, overriding its module's (a cable or breakout to another place). */
+  position_id?: string;
+  /** For a stock item with variants (a shell assortment): the name of the variant loaded on this cue. */
+  variant?: string;
+  [extra: string]: unknown;
+}
+
+/**
+ * A named place on the ground where fireworks stand. `x_m` is metres from
+ * the left along the front (any zero point; only differences matter),
+ * `depth_m` optional metres back from the front. Always metres: the app
+ * converts for display when feet are chosen.
+ */
+export interface FiringPosition {
+  id: string;
+  name: string;
+  x_m: number;
+  depth_m?: number;
+  [extra: string]: unknown;
+}
+
+/**
+ * One break of a multi-break shell (or of each cake shot). Missing fields
+ * fall back to those of the effect it belongs to. `burst` is one word, or a
+ * list to alternate shot by shot (cakes).
+ */
+export interface EffectBreak {
+  burst?: string | string[];
+  colours?: string[];
+  [extra: string]: unknown;
+}
+
+/** The effect fields shared by a stock item, a segment of a compound cake and a shell variant. All optional. */
+export interface EffectFields {
+  /** One burst word, or a list to alternate shot by shot (cakes). */
+  burst?: string | string[];
+  colours?: string[];
+  rising?: string;
+  /** Cakes: straight, fan, zipper or v. */
+  pattern?: string;
+  /** 2 or 3 entries for a double or triple break (cakes: per shot); absent or 1 entry = one break. */
+  breaks?: EffectBreak[];
+}
+
+/**
+ * One section of a cake, fired in list order: an effect section of one cake
+ * (a cake that changes effect partway), or one of the chained cakes of a
+ * compound (see isCompound). `name` is read for words like the item's name.
+ */
+export interface StockSegment extends EffectFields {
+  name?: string;
+  shots?: number;
+  [extra: string]: unknown;
+}
+
+/** One shell of an assortment (a pack of different shells); a cue's `variant` names the one loaded. */
+export interface StockVariant extends EffectFields {
+  name: string;
+  height_m?: number;
+  calibre_mm?: number;
   [extra: string]: unknown;
 }
 
@@ -30,7 +90,7 @@ export interface InventoryItem {
  * absent means 1. Used and left are derived from the inventory entries
  * whose `stock_id` is this id, never stored.
  */
-export interface StockItem {
+export interface StockItem extends EffectFields {
   id: string;
   name: string;
   qty?: number;
@@ -41,6 +101,17 @@ export interface StockItem {
   supplier?: string;
   sku?: string;
   notes?: string;
+  /** Pieces per pack (shells in an assortment): `qty` counts packs, used and left count pieces. */
+  per_pack?: number;
+  /** Effect details (EffectFields, all optional; anything missing is guessed from the name and notes). */
+  /** Break height in metres, overriding the height worked out from the calibre. */
+  height_m?: number;
+  /** Sections in firing order: a cake's effect sections, or a compound's chained cakes (a simple cake needs none). */
+  segments?: StockSegment[];
+  /** True: two or three cakes chained and fired from one cue as one unit (also read from "compound" in the name). */
+  compound?: boolean;
+  /** A shell assortment: the different shells in a pack. */
+  variants?: StockVariant[];
   [extra: string]: unknown;
 }
 
@@ -62,10 +133,26 @@ export interface Scene {
   [extra: string]: unknown;
 }
 
+/** A planned module's firing position in one show (the layout can change by venue). */
+export interface ModulePosition {
+  channel: number;
+  position_id: string;
+}
+
+/**
+ * A show: its scenes in order, and its own cue map. Each show has its own
+ * `inventory` (what is on which channel and cue), firing `positions` and
+ * `module_positions` (which planned module stands where). Planned modules
+ * and stock are shared by every show; scenes are shared and resolve
+ * against the cue map of the show they are played, sent or wired in.
+ */
 export interface Show {
   id: string;
   name: string;
   scene_ids: string[];
+  inventory?: InventoryItem[];
+  positions?: FiringPosition[];
+  module_positions?: ModulePosition[];
   [extra: string]: unknown;
 }
 
@@ -78,18 +165,34 @@ export interface PlannedModule {
   channel: number;
   type: string;
   name?: string;
+  /**
+   * Only in a show view (showView): the position the module stands at in
+   * that show. Stored per show in `Show.module_positions`, not here; an
+   * old library's value is moved into the shows when it is read.
+   */
+  position_id?: string;
   [extra: string]: unknown;
 }
 
 export interface Library {
   v: number;
+  /**
+   * Legacy global cue map: always empty once read (parseLibrary moves it into
+   * the shows). In a show view (showView) it is that show's inventory.
+   */
   inventory: InventoryItem[];
   scenes: Scene[];
   shows: Show[];
   modules?: PlannedModule[];
   stock?: StockItem[];
+  /** Legacy (moved into the shows when read); in a show view, that show's positions. */
+  positions?: FiringPosition[];
   [extra: string]: unknown;
 }
+
+/** Id and name of the show an old library's cue map moves into when it has no shows. */
+export const DEFAULT_SHOW_ID = "main";
+export const DEFAULT_SHOW_NAME = "Main show";
 
 export const CHANNEL_MAX = 199;
 export const CUES_PER_CHANNEL = 18;
@@ -109,6 +212,32 @@ export const STOCK_CATEGORIES = [
   "novelty",
   "other",
 ] as const;
+/** Colours the simulation knows (stock `colours`, a break's `colours`). */
+export const EFFECT_COLOURS = ["red", "green", "blue", "gold", "silver", "white", "purple", "orange", "pink", "yellow", "aqua"] as const;
+/** Burst words for `burst` (stock item, segment, variant, break). "brocade", "kamuro" and "report" are also read (as willow, willow and salute). */
+export const BURST_TYPES = [
+  "peony",
+  "chrysanthemum",
+  "willow",
+  "palm",
+  "crossette",
+  "strobe",
+  "crackle",
+  "ring",
+  "salute",
+  "crown",
+  "nishiki",
+  "lace",
+  "time rain",
+  "coconut",
+] as const;
+export const BURST_ALIASES: Record<string, string> = { brocade: "willow", kamuro: "willow", report: "salute" };
+/** Rising effects for `rising`. */
+export const RISING_EFFECTS = ["none", "tail", "crackling tail", "whistle", "coconut tail"] as const;
+/** Cake shot patterns for `pattern`. */
+export const PATTERNS = ["straight", "fan", "zipper", "v"] as const;
+export const MAX_BREAKS = 3;
+
 export const TRIGGER_BUTTONS: TriggerButton[] = [
   ...Array.from({ length: 18 }, (_, i) => i + 1),
   "STEP",
@@ -134,14 +263,143 @@ export function parseLibrary(v: unknown): Library {
     v: typeof v.v === "number" ? v.v : 1,
     inventory: objects<InventoryItem>(v.inventory),
     scenes: objects<Scene>(v.scenes).map((s) => ({ ...s, events: objects<SceneEvent>(s.events) })),
-    shows: objects<Show>(v.shows).map((s) => ({
-      ...s,
-      scene_ids: Array.isArray(s.scene_ids) ? s.scene_ids.filter((x): x is string => typeof x === "string") : [],
-    })),
+    shows: objects<Show>(v.shows).map((s) => {
+      const show: Show = { ...s, scene_ids: Array.isArray(s.scene_ids) ? s.scene_ids.filter((x): x is string => typeof x === "string") : [] };
+      if ("inventory" in s) show.inventory = objects<InventoryItem>(s.inventory);
+      if ("positions" in s) show.positions = objects<FiringPosition>(s.positions);
+      if ("module_positions" in s) show.module_positions = objects<ModulePosition>(s.module_positions);
+      return show;
+    }),
   };
   if ("modules" in v) lib.modules = objects<PlannedModule>(v.modules);
   if ("stock" in v) lib.stock = objects<StockItem>(v.stock);
-  return lib;
+  if ("positions" in v) lib.positions = objects<FiringPosition>(v.positions);
+  return migrateCueMaps(lib);
+}
+
+const clone = <T>(x: T): T => JSON.parse(JSON.stringify(x)) as T;
+
+/**
+ * One cue map per show. An older library kept `inventory`, `positions` and
+ * the modules' `position_id` for the whole library: they are copied into
+ * every show that has no cue map of its own (into a new "Main show" when
+ * there are no shows), and the global ones are emptied. A library already
+ * in the new shape comes back unchanged.
+ */
+export function migrateCueMaps(lib: Library): Library {
+  const inv = lib.inventory;
+  const pos = lib.positions ?? [];
+  const placed = (lib.modules ?? []).filter((m) => typeof m.position_id === "string" && typeof m.channel === "number");
+  const hasLegacy = inv.length > 0 || pos.length > 0 || placed.length > 0;
+  if (!hasLegacy && !("positions" in lib)) return lib;
+  const next: Library = { ...lib, inventory: [] };
+  delete next.positions;
+  if (!hasLegacy) return next;
+  const mp: ModulePosition[] = placed.map((m) => ({ channel: m.channel, position_id: m.position_id as string }));
+  const shows = lib.shows.length ? lib.shows : [{ id: DEFAULT_SHOW_ID, name: DEFAULT_SHOW_NAME, scene_ids: [] } as Show];
+  next.shows = shows.map((s) => {
+    const n: Show = { ...s };
+    if (!Array.isArray(s.inventory) && inv.length) n.inventory = clone(inv);
+    if (!Array.isArray(s.positions) && pos.length) n.positions = clone(pos);
+    if (!Array.isArray(s.module_positions) && mp.length) n.module_positions = clone(mp);
+    return n;
+  });
+  if (lib.modules) next.modules = lib.modules.map((m) => {
+    if (!("position_id" in m)) return m;
+    const c = { ...m };
+    delete c.position_id;
+    return c;
+  });
+  return next;
+}
+
+// ---------------------------------------------------------------- shows and their cue maps
+
+export function showById(lib: Library, id: string | null | undefined): Show | null {
+  return typeof id === "string" ? (lib.shows.find((s) => s.id === id) ?? null) : null;
+}
+
+/** The shows a scene is in, in show order. */
+export function showsWithScene(lib: Library, sceneId: string): Show[] {
+  return lib.shows.filter((s) => s.scene_ids.includes(sceneId));
+}
+
+/**
+ * The library as seen from one show: `inventory` and `positions` are that
+ * show's, and each planned module carries its `position_id` in that show.
+ * Every lookup that takes a Library (inventoryAt, cuePosition, stockUsage,
+ * the preview, the CSV, the checks) works on a view. With no show (null or
+ * unknown id) the cue map is empty: nothing is known about the fireworks.
+ */
+export function showView(lib: Library, showId: string | null | undefined): Library {
+  const show = showById(lib, showId);
+  const mp = new Map<number, string>();
+  for (const x of show?.module_positions ?? []) if (typeof x.channel === "number" && typeof x.position_id === "string") mp.set(x.channel, x.position_id);
+  const view: Library = { ...lib, inventory: show?.inventory ?? [], positions: show?.positions ?? [] };
+  if (lib.modules) view.modules = lib.modules.map((m) => {
+    const c = { ...m };
+    if (mp.has(m.channel)) c.position_id = mp.get(m.channel);
+    else delete c.position_id;
+    return c;
+  });
+  return view;
+}
+
+/**
+ * Writes an edited show view back: the view's inventory, positions and
+ * module positions go into the show; modules (without positions), stock,
+ * scenes and the other shows' fields are taken from the view as they are.
+ */
+export function applyView(lib: Library, showId: string | null, view: Library): Library {
+  const show = showById(view, showId) ?? showById(lib, showId);
+  if (!show) {
+    // No show: only the shared parts of the edit (modules, stock, scenes) are kept.
+    const next: Library = { ...view, inventory: lib.inventory, shows: view.shows };
+    if ("positions" in lib) next.positions = lib.positions;
+    else delete next.positions;
+    if (view.modules) next.modules = view.modules.map((m) => {
+      const c = { ...m };
+      delete c.position_id;
+      return c;
+    });
+    return next;
+  }
+  const s: Show = { ...show };
+  const put = <K extends "inventory" | "positions" | "module_positions">(k: K, v: Show[K] & unknown[]) => {
+    if (v.length || Array.isArray(show[k])) s[k] = v;
+    else delete s[k];
+  };
+  put("inventory", view.inventory);
+  put("positions", view.positions ?? []);
+  put("module_positions", (view.modules ?? []).filter((m) => typeof m.position_id === "string").map((m) => ({ channel: m.channel, position_id: m.position_id as string })));
+  const next: Library = { ...view, inventory: lib.inventory, shows: view.shows.map((x) => (x.id === show.id ? s : x)) };
+  if ("positions" in lib) next.positions = lib.positions;
+  else delete next.positions;
+  if (view.modules) next.modules = view.modules.map((m) => {
+    const c = { ...m };
+    delete c.position_id;
+    return c;
+  });
+  return next;
+}
+
+/** `fn` applied to one show's view, written back into the library. */
+export function editShow(lib: Library, showId: string | null, fn: (view: Library) => Library): Library {
+  return applyView(lib, showId, fn(showView(lib, showId)));
+}
+
+/**
+ * A new show: empty, or with a copy of another show's cue map (inventory,
+ * positions and module positions, with the same ids) and none of its scenes
+ * unless asked.
+ */
+export function newShow(lib: Library, name: string, copyFrom?: string | null, withScenes = false): Show {
+  const src = showById(lib, copyFrom);
+  const show: Show = { id: newId("sh"), name, scene_ids: src && withScenes ? [...src.scene_ids] : [] };
+  if (src?.inventory?.length) show.inventory = clone(src.inventory);
+  if (src?.positions?.length) show.positions = clone(src.positions);
+  if (src?.module_positions?.length) show.module_positions = clone(src.module_positions);
+  return show;
 }
 
 /** A new id: a short prefix and random base-36 digits ("sc-k3j9x2a"). */
@@ -220,13 +478,26 @@ export function stockQty(item: StockItem): number {
   return typeof item.qty === "number" ? item.qty : 1;
 }
 
+/** Pieces per pack: `per_pack` when a whole number 1 or more, else 1. */
+export function stockPerPack(item: StockItem): number {
+  return typeof item.per_pack === "number" && Number.isInteger(item.per_pack) && item.per_pack >= 1 ? item.per_pack : 1;
+}
+
+/**
+ * Used and left over one cue map: call it on a show view (showView) for one
+ * show; stockUsageByShow gives every show.
+ */
 export interface StockUse {
   item: StockItem;
+  /** Packs (or pieces when there is no per_pack). */
   qty: number;
+  perPack: number;
+  /** Pieces owned: qty x perPack. */
+  units: number;
   /** Inventory entries (cues) carrying this stock item. */
   cues: InventoryItem[];
   used: number;
-  /** qty - used; below 0 means more cues than owned. */
+  /** units - used; below 0 means more cues than owned. */
   left: number;
 }
 
@@ -240,8 +511,44 @@ export function stockUsage(lib: Library): StockUse[] {
   return (lib.stock ?? []).map((item) => {
     const cues = byId.get(item.id) ?? [];
     const qty = stockQty(item);
-    return { item, qty, cues, used: cues.length, left: qty - cues.length };
+    const perPack = stockPerPack(item);
+    return { item, qty, perPack, units: qty * perPack, cues, used: cues.length, left: qty * perPack - cues.length };
   });
+}
+
+/** One stock item's use in each show that uses it. Stock is one pile; nothing is consumed between shows. */
+export interface StockShowUse {
+  item: StockItem;
+  qty: number;
+  perPack: number;
+  units: number;
+  /** Shows with at least one cue carrying the item, in show order. */
+  shows: { show: Show; used: number; cues: InventoryItem[] }[];
+  /** The most any one show uses. */
+  maxUsed: number;
+  /** units - maxUsed: what the busiest show leaves. */
+  left: number;
+  /** Shows that need more than owned. */
+  over: Show[];
+  /** Cues across all shows together (not consumed: a show reuses what another used). */
+  total: number;
+}
+
+export function stockUsageByShow(lib: Library): StockShowUse[] {
+  const per = lib.shows.map((show) => ({ show, uses: stockUsage(showView(lib, show.id)) }));
+  return (lib.stock ?? []).map((item, i) => {
+    const qty = stockQty(item);
+    const perPack = stockPerPack(item);
+    const units = qty * perPack;
+    const shows = per.map((p) => ({ show: p.show, used: p.uses[i].used, cues: p.uses[i].cues })).filter((x) => x.used > 0);
+    const maxUsed = shows.reduce((m, x) => Math.max(m, x.used), 0);
+    return { item, qty, perPack, units, shows, maxUsed, left: units - maxUsed, over: shows.filter((x) => x.used > units).map((x) => x.show), total: shows.reduce((n, x) => n + x.used, 0) };
+  });
+}
+
+/** A compound cake: `compound: true`, or the word "compound" in its name. Its `segments` are its chained cakes. */
+export function isCompound(item: { name?: unknown; compound?: unknown }): boolean {
+  return item.compound === true || (typeof item.name === "string" && /\bcompound\b/i.test(item.name));
 }
 
 export function stockById(lib: Library, id: string | undefined): StockItem | null {
@@ -259,14 +566,41 @@ export function setStockItem(lib: Library, item: StockItem): Library {
  */
 export function removeStockItem(lib: Library, id: string): { lib: Library; cuesChanged: string[] } {
   const cuesChanged: string[] = [];
-  const inventory = lib.inventory.map((i) => {
-    if (i.stock_id !== id) return i;
-    cuesChanged.push(i.id);
-    const next = { ...i };
-    delete next.stock_id;
-    return next;
-  });
-  return { lib: { ...lib, stock: (lib.stock ?? []).filter((s) => s.id !== id), inventory }, cuesChanged };
+  const unlink = (list: InventoryItem[]) =>
+    list.map((i) => {
+      if (i.stock_id !== id) return i;
+      cuesChanged.push(i.id);
+      const next = { ...i };
+      delete next.stock_id;
+      return next;
+    });
+  const inventory = unlink(lib.inventory);
+  const shows = lib.shows.map((s) => (Array.isArray(s.inventory) && s.inventory.some((i) => i.stock_id === id) ? { ...s, inventory: unlink(s.inventory) } : s));
+  return { lib: { ...lib, stock: (lib.stock ?? []).filter((s) => s.id !== id), inventory, shows }, cuesChanged };
+}
+
+/** A stock item's variants that have a name (shell assortment). */
+export function stockVariants(stock: StockItem | null | undefined): StockVariant[] {
+  return Array.isArray(stock?.variants) ? stock.variants.filter((v): v is StockVariant => typeof v === "object" && v !== null && typeof v.name === "string" && v.name.trim() !== "") : [];
+}
+
+/**
+ * Which variant of an assortment is on a cue: the cue's `variant` (by name,
+ * any case), else the first variant whose name appears in the cue's name or
+ * notes (longest name first), else the first variant, marked assumed.
+ * Null when the stock item has no variants.
+ */
+export function pickVariant(stock: StockItem | null | undefined, cue: Pick<InventoryItem, "variant" | "name" | "notes"> | null | undefined): { variant: StockVariant; assumed: boolean } | null {
+  const list = stockVariants(stock);
+  if (!list.length) return null;
+  const norm = (v: unknown) => (typeof v === "string" ? v.trim().toLowerCase() : "");
+  const want = norm(cue?.variant);
+  const named = want ? list.find((v) => norm(v.name) === want) : undefined;
+  if (named) return { variant: named, assumed: false };
+  const hay = `${norm(cue?.name)} ${norm(cue?.notes)}`;
+  const inText = [...list].sort((a, b) => b.name.length - a.name.length).find((v) => hay.includes(norm(v.name)));
+  if (inText) return { variant: inText, assumed: false };
+  return { variant: list[0], assumed: true };
 }
 
 /** A cue entry carrying a stock item: link, name and (when the stock has one) duration copied. */
@@ -274,6 +608,86 @@ export function assignStock(item: InventoryItem, stock: StockItem): InventoryIte
   const next: InventoryItem = { ...item, stock_id: stock.id, name: stock.name };
   if (typeof stock.duration_s === "number") next.duration_s = stock.duration_s;
   return next;
+}
+
+// ---------------------------------------------------------------- firing positions
+
+export function positionById(lib: Library, id: unknown): FiringPosition | null {
+  if (typeof id !== "string") return null;
+  return (lib.positions ?? []).find((p) => p.id === id && typeof p.x_m === "number" && Number.isFinite(p.x_m)) ?? null;
+}
+
+/**
+ * Where a cue fires from: its own `position_id` (an override) first, else
+ * the position of the planned module on its channel. Null when neither
+ * names a known position.
+ */
+export function cuePosition(lib: Library, channel: number, cue: number): { position: FiringPosition; from: "cue" | "module" } | null {
+  const own = positionById(lib, inventoryAt(lib, channel, cue)?.position_id);
+  if (own) return { position: own, from: "cue" };
+  const mod = positionById(lib, moduleAt(lib, channel)?.module.position_id);
+  return mod ? { position: mod, from: "module" } : null;
+}
+
+/** What refers to a position: planned modules and cue entries (overrides). */
+export function positionUses(lib: Library, id: string): { modules: PlannedModule[]; cues: InventoryItem[] } {
+  return {
+    modules: plannedModules(lib).filter((m) => m.position_id === id),
+    cues: lib.inventory.filter((i) => i.position_id === id),
+  };
+}
+
+export function setPosition(lib: Library, p: FiringPosition): Library {
+  return { ...lib, positions: upsertBy(lib.positions ?? [], p, (x) => x.id === p.id) };
+}
+
+/**
+ * Removes a position and every reference to it (modules and cues then
+ * fire from their module's position, or the plain layout). Returns what
+ * changed, for the sync keys.
+ */
+export function removePosition(lib: Library, id: string): { lib: Library; modulesChanged: number[]; cuesChanged: string[] } {
+  const modulesChanged: number[] = [];
+  const cuesChanged: string[] = [];
+  const modules = lib.modules?.map((m) => {
+    if (m.position_id !== id) return m;
+    modulesChanged.push(m.channel);
+    const next = { ...m };
+    delete next.position_id;
+    return next;
+  });
+  const inventory = lib.inventory.map((i) => {
+    if (i.position_id !== id) return i;
+    cuesChanged.push(i.id);
+    const next = { ...i };
+    delete next.position_id;
+    return next;
+  });
+  const next: Library = { ...lib, inventory, positions: (lib.positions ?? []).filter((p) => p.id !== id) };
+  if (modules) next.modules = modules;
+  return { lib: next, modulesChanged, cuesChanged };
+}
+
+/** Moves a position one place up (-1) or down (+1) in the list. */
+export function movePosition(lib: Library, id: string, dir: -1 | 1): Library {
+  const list = [...(lib.positions ?? [])];
+  const i = list.findIndex((p) => p.id === id);
+  const j = i + dir;
+  if (i < 0 || j < 0 || j >= list.length) return lib;
+  [list[i], list[j]] = [list[j], list[i]];
+  return { ...lib, positions: list };
+}
+
+/** A module (by its channel) at a position, or back to none. */
+export function setModulePosition(lib: Library, channel: number, positionId: string | null): Library {
+  const modules = (lib.modules ?? []).map((m) => {
+    if (m.channel !== channel) return m;
+    const next = { ...m };
+    if (positionId) next.position_id = positionId;
+    else delete next.position_id;
+    return next;
+  });
+  return { ...lib, modules };
 }
 
 // ---------------------------------------------------------------- edits (pure)

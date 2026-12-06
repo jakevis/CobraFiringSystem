@@ -12,76 +12,7 @@
       "name": "Middle pair"
     }
   ],
-  "inventory": [
-    {
-      "id": "c0-1",
-      "channel": 0,
-      "cue": 1,
-      "name": "Red peony 30mm",
-      "duration_s": 2.5,
-      "wired": true
-    },
-    {
-      "id": "c0-2",
-      "channel": 0,
-      "cue": 2,
-      "name": "Green peony 30mm",
-      "duration_s": 2.5,
-      "wired": true
-    },
-    {
-      "id": "c0-3",
-      "channel": 0,
-      "cue": 3,
-      "name": "Gold willow 50mm",
-      "duration_s": 4,
-      "wired": true
-    },
-    {
-      "id": "c0-4",
-      "channel": 0,
-      "cue": 4,
-      "name": "Blue comet",
-      "duration_s": 3,
-      "wired": false
-    },
-    {
-      "id": "c0-5",
-      "channel": 0,
-      "cue": 5,
-      "name": "White strobe",
-      "duration_s": 6,
-      "notes": "loud"
-    },
-    {
-      "id": "c0-6",
-      "channel": 0,
-      "cue": 6,
-      "name": "Crackling mine",
-      "duration_s": 1.5
-    },
-    {
-      "id": "c1-1",
-      "channel": 1,
-      "cue": 1,
-      "name": "Silver fountain",
-      "duration_s": 20
-    },
-    {
-      "id": "c2-1",
-      "channel": 2,
-      "cue": 1,
-      "name": "25-shot cake",
-      "duration_s": 18
-    },
-    {
-      "id": "c2-18",
-      "channel": 2,
-      "cue": 18,
-      "name": "Salute",
-      "duration_s": 0.5
-    }
-  ],
+  "inventory": [],
   "scenes": [
     {
       "id": "bridgetest",
@@ -168,6 +99,76 @@
       "name": "Bench test",
       "scene_ids": [
         "bridgetest"
+      ],
+      "inventory": [
+        {
+          "id": "c0-1",
+          "channel": 0,
+          "cue": 1,
+          "name": "Red peony 30mm",
+          "duration_s": 2.5,
+          "wired": true
+        },
+        {
+          "id": "c0-2",
+          "channel": 0,
+          "cue": 2,
+          "name": "Green peony 30mm",
+          "duration_s": 2.5,
+          "wired": true
+        },
+        {
+          "id": "c0-3",
+          "channel": 0,
+          "cue": 3,
+          "name": "Gold willow 50mm",
+          "duration_s": 4,
+          "wired": true
+        },
+        {
+          "id": "c0-4",
+          "channel": 0,
+          "cue": 4,
+          "name": "Blue comet",
+          "duration_s": 3,
+          "wired": false
+        },
+        {
+          "id": "c0-5",
+          "channel": 0,
+          "cue": 5,
+          "name": "White strobe",
+          "duration_s": 6,
+          "notes": "loud"
+        },
+        {
+          "id": "c0-6",
+          "channel": 0,
+          "cue": 6,
+          "name": "Crackling mine",
+          "duration_s": 1.5
+        },
+        {
+          "id": "c1-1",
+          "channel": 1,
+          "cue": 1,
+          "name": "Silver fountain",
+          "duration_s": 20
+        },
+        {
+          "id": "c2-1",
+          "channel": 2,
+          "cue": 1,
+          "name": "25-shot cake",
+          "duration_s": 18
+        },
+        {
+          "id": "c2-18",
+          "channel": 2,
+          "cue": 18,
+          "name": "Salute",
+          "duration_s": 0.5
+        }
       ]
     },
     {
@@ -176,6 +177,76 @@
       "scene_ids": [
         "bridgetest",
         "finale"
+      ],
+      "inventory": [
+        {
+          "id": "c0-1",
+          "channel": 0,
+          "cue": 1,
+          "name": "Red peony 30mm",
+          "duration_s": 2.5,
+          "wired": true
+        },
+        {
+          "id": "c0-2",
+          "channel": 0,
+          "cue": 2,
+          "name": "Green peony 30mm",
+          "duration_s": 2.5,
+          "wired": true
+        },
+        {
+          "id": "c0-3",
+          "channel": 0,
+          "cue": 3,
+          "name": "Gold willow 50mm",
+          "duration_s": 4,
+          "wired": true
+        },
+        {
+          "id": "c0-4",
+          "channel": 0,
+          "cue": 4,
+          "name": "Blue comet",
+          "duration_s": 3,
+          "wired": false
+        },
+        {
+          "id": "c0-5",
+          "channel": 0,
+          "cue": 5,
+          "name": "White strobe",
+          "duration_s": 6,
+          "notes": "loud"
+        },
+        {
+          "id": "c0-6",
+          "channel": 0,
+          "cue": 6,
+          "name": "Crackling mine",
+          "duration_s": 1.5
+        },
+        {
+          "id": "c1-1",
+          "channel": 1,
+          "cue": 1,
+          "name": "Silver fountain",
+          "duration_s": 20
+        },
+        {
+          "id": "c2-1",
+          "channel": 2,
+          "cue": 1,
+          "name": "25-shot cake",
+          "duration_s": 18
+        },
+        {
+          "id": "c2-18",
+          "channel": 2,
+          "cue": 18,
+          "name": "Salute",
+          "duration_s": 0.5
+        }
       ]
     }
   ]
