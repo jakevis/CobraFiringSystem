@@ -242,7 +242,7 @@ export default function LibraryScreen({ navigation, route }: Props) {
 
   if (split) {
     return (
-      <Screen title="Library" scroll={false} maxWidth={1400}>
+      <Screen title="Library" scroll={false} maxWidth={LIBRARY_WIDTH}>
         {head}
         <View style={styles.split}>
           <ScrollView style={styles.listCol} contentContainerStyle={styles.colContent}>
@@ -264,7 +264,7 @@ export default function LibraryScreen({ navigation, route }: Props) {
   }
 
   return (
-    <Screen title="Library" maxWidth={tablet ? 960 : undefined}>
+    <Screen title="Library" maxWidth={tablet ? LIBRARY_WIDTH : undefined}>
       {head}
       {tab === "Scenes" ? <SceneList selected={null} onOpen={openScene} /> : null}
       {tab === "Shows" ? <ShowList selected={null} onOpen={openShow} /> : null}
@@ -275,6 +275,9 @@ export default function LibraryScreen({ navigation, route }: Props) {
     </Screen>
   );
 }
+
+/** One width for every Library tab, split or single column, so switching tabs doesn't jump. */
+const LIBRARY_WIDTH = 1200;
 
 const styles = StyleSheet.create({
   footRow: { flexDirection: "row", alignItems: "center", gap: SPACE.sm, flexWrap: "wrap" },
