@@ -28,6 +28,9 @@ start options (all optional; defaults in brackets):
     --wifi-delay S     start WiFi S seconds after USB (0 = at once)  [0]
     --exit hard|soft   chip reset (as the RESET button) or software restart  [hard]
     --no-restart       only arm: drive mode starts at the next power-on or restart
+    --reboot-remote    send the remote reboot (0x24), then restart into drive mode at once: the
+                       remote restarts, loads cobra.csv and comes back on USB with no hands
+                       (verified on 6.1.9 with the bridge cabled straight to the remote)
     --wait             after start/stop, wait until the bridge answers in the new mode
 
 image takes --layout, --size-mb, --cluster and --names (used only when the bridge is not in drive
@@ -277,11 +280,13 @@ def run(a, say=print):
             sys.stdout.buffer.write(data)
     elif a.cmd == "start":
         body = json.dumps(start_body(a)).encode()
-        r = api_json(host, "POST", "/api/drive/start", body)[0]
+        path = "/api/drive/start" + ("?reboot_remote=1" if getattr(a, "reboot_remote", False) else "")
+        r = api_json(host, "POST", path, body)[0]
         c = r["cfg"]
         say(f"armed: {c['layout']} {c['size_mb']} MB, cluster {c['cluster']}, names {c['names']}, timeout "
             f"{c['timeout_s']} s, leave when done {c['leave_when_done']}, exit {c['exit']}; "
-            + ("restarting into drive mode" if r["restarting"] else "drive mode starts at the next boot"))
+            + ("restarting into drive mode" if r["restarting"] else "drive mode starts at the next boot")
+            + ("; remote reboot (0x24) sent first" if r.get("reboot_remote") else ""))
         if a.wait and r["restarting"]:
             wait_mode(host, "drive", out=say)
     elif a.cmd == "stop":
@@ -522,6 +527,7 @@ def main():
     s.add_argument("--wifi-delay", type=int)
     s.add_argument("--exit", choices=["hard", "soft"])
     s.add_argument("--no-restart", action="store_true")
+    s.add_argument("--reboot-remote", action="store_true")
     s.add_argument("--wait", action="store_true")
     s = sub.add_parser("stop")
     s.add_argument("--wait", action="store_true")

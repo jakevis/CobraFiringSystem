@@ -30,7 +30,7 @@ The load happens at power-on, so it always involves a person at the remote.
 
 | Col | Field            | Values                                              | Notes |
 |-----|------------------|-----------------------------------------------------|-------|
-| A   | Trigger channel  | 0-199 (fw 6.0+), 0-99 (fw 5.1 and lower)            | Optional. Channel the remote must be on to start the script. |
+| A   | Trigger channel  | 0-199 (fw 6.0+), 0-99 (fw 5.1 and lower)            | Channel the remote must be on to start the script. Documented as optional, but **required on fw 6.1.9**: an empty one gets `Er 001` and the whole file is refused (verified 2026-12-05). |
 | B   | Trigger button   | 1-18, `STEP`, or `AUTO-FIRE`                        | Button that starts the script. |
 | C   | Deadman button   | 1-18, or `deadman` for the COBRA Deadman accessory  | Optional. Must differ from the trigger button. |
 | D   | Return channel   | channel number                                      | Channel the remote returns to when the script ends. |

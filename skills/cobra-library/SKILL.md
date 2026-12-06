@@ -89,7 +89,9 @@ channel, so they have no `id`.
 ```
 
 - `trigger_button`: 1-18, or `"STEP"` or `"AUTO-FIRE"`.
-  `trigger_channel` and `return_channel` (0-199) optional.
+  `trigger_channel` and `return_channel` (0-199) optional; if missing,
+  the script is set to trigger on channel 0. Set them when the user says
+  which channel the remote will be on.
 - **`t` is in hundredths of a second** from the trigger press, a whole
   number: 1.5 s is `150`, 1 minute is `6000`. Not tenths, not
   milliseconds.

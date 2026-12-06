@@ -201,8 +201,13 @@ def show_csv(lib, show):
     lines = []
     for sid in sh["scene_ids"]:
         s = scenes[sid]
-        lines.append(",".join([f(s.get("trigger_channel")), f(s.get("trigger_button")), "",
-                               f(s.get("return_channel")), "", f(s.get("name"))]))
+        # The 18R2 refuses an empty trigger channel (Er 001, whole file rejected): default 0,
+        # and the return channel defaults to the trigger channel (docs/protocol/verified.md).
+        trig = s.get("trigger_channel")
+        trig = 0 if trig is None else trig
+        ret = s.get("return_channel")
+        ret = trig if ret is None else ret
+        lines.append(",".join([str(trig), f(s.get("trigger_button")), "", str(ret), "", f(s.get("name"))]))
         for e in sorted(s["events"], key=lambda e: e["t"]):   # stable
             desc = e["note"] if "note" in e else names.get((e["channel"], e["cue"]), "")
             lines.append(f"{fmt_time(e['t'])},{e['channel']},{e['cue']},{desc}")
@@ -631,7 +636,7 @@ def selftest():
     ev = show_csv(lib0, "evening").decode()
     check(ev.count("\r\n") == len(ev.splitlines()) and ev.endswith("end\r\n") and ev.count("end\r\n") == 1,
           "evening CSV lines")
-    check("\r\n,STEP,,0,,Finale\r\n" in ev, "header with no trigger channel")
+    check("\r\n0,STEP,,0,,Finale\r\n" in ev, "header with no trigger channel: written as 0")
     check("00:00:00.00,0,3,Gold willow 50mm\r\n" in ev, "description from the inventory")
     check("00:00:01.50,0,4,Blue comet\r\n00:00:01.50,0,5,strobe with the comet\r\n" in ev, "note wins; stable order")
     check("00:00:24.50,2,18,Salute\r\n" in ev, "seconds past 10")
@@ -698,7 +703,7 @@ def selftest():
     del lib["scenes"][0]["trigger_channel"], lib["scenes"][0]["return_channel"], lib["modules"]
     errs, warns = validate(lib)
     check(not errs, f"unknown fields / optional fields: {errs}")
-    check(show_csv(lib, "bench").startswith(b",AUTO-FIRE,,,,BridgeTest\r\n"), "header with absent fields")
+    check(show_csv(lib, "bench").startswith(b"0,AUTO-FIRE,,0,,BridgeTest\r\n"), "header with absent fields: 0, return = trigger")
     check(validate(dict(EMPTY))[0] == [], "empty document valid")
 
     # ---- stock

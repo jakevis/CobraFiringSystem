@@ -282,6 +282,8 @@ All with the remote in TEST, sent through the bridge.
   remote's port whatever the bridge does. With the remote cabled straight
   to a bridge that can switch port power itself, the result may differ;
   untested. Behind the hub, 0x24 always ends with hands on the remote.
+  **With a drive there it comes back:** see "Hands-free script load"
+  below.
 - **The remote's battery level gave no warning.** It read 9 (P9) in the
   last status before the remote died, and 9 again on fresh batteries. The
   dead set were lithium cells, which hold their voltage until almost empty,
@@ -315,6 +317,42 @@ had no scripts before (cleared with `77 77`).
   reset at all. The remote looks for a drive as a host, and a hub's device
   port cannot be a host. So a load currently means moving the cable and
   power-cycling the remote by hand.
+
+## Hands-free script load: reboot into drive mode (2026-12-05)
+
+Bridge cabled straight to the 18R2 through a Y cable (the bridge powered by
+its own charger, data to the remote), remote on in TEST with no scripts.
+
+- **Power cycle by hand, bridge already in drive mode:** the remote read
+  the file 13 s after power-on (same five sectors as before), went away,
+  and the bridge left drive mode by itself (`host_gone`) and reopened the
+  remote as the normal bridge. The bridge on its own power through the Y
+  cable works for both roles with no cable moved.
+- **That file did not load** (0 scripts afterwards): its second script's
+  header had an empty trigger channel (`,STEP,,0,,Finale`). Found with
+  one change per run, all hands-free:
+  - that script alone: refused (status LED on the remote red);
+  - the same with trigger channel 0 (`0,STEP,,0,,F2`): loaded, STEP read
+    back as button 24;
+  - empty trigger channel with button 3 (`,3,,0,,F3`): refused, the remote
+    showed `Er 001` (line 1, the header);
+  - the original two-script show with the channel written as 0: both
+    scripts loaded.
+  So on 6.1.9 the trigger channel is required, although the format
+  document calls it optional. **A refused file also wipes the scripts the
+  remote already held** (0 afterwards). Channels 1 and 2, STEP and two cues
+  at the same time all load fine. The app and `tools/scenes.py` now write
+  a missing trigger channel as 0 and a missing return channel as the
+  trigger channel.
+- **0x24, then drive mode at once** (`tools/drive.py start
+  --reboot-remote`): the bridge sent `24 24` and restarted into drive mode
+  with no port-off wait. The remote restarted, found the drive, read the
+  file 14 s after the bridge's restart, went away, and the bridge returned
+  to bridge mode on its own. About 26 s from the request to the remote
+  answering again, and the remote then held the new script: "Opener", six
+  events, 29.00 s, trigger channel 0, button 2. No hands at any point.
+  So the earlier "stays off USB after 0x24" was most likely the remote
+  waiting, as a USB host, for a drive that was not there.
 
 ## The remote and a restarting host
 

@@ -40,9 +40,12 @@ Pairing and authentication belong in the final phone control channel.
 
 ## Never do
 
-- Send the remote reboot opcode **0x24**. Confirmed twice: the remote
-  restarts but stays off USB until someone power-cycles it at its own
-  power button. Bridge restarts and replugging the cable do not help.
+- Send the remote reboot opcode **0x24** on its own. With no drive there,
+  the remote restarts and stays off USB until someone power-cycles it at
+  its own power button. The one way it is safe: `tools/drive.py start
+  --reboot-remote`, which sends 0x24 and switches the bridge into drive
+  mode at once; the remote then loads `cobra.csv` and comes back by itself
+  (verified 2026-12-05, bridge cabled straight to the remote).
 - Send unknown or random bytes to the remote.
 - Send clear-scripts (**0x77**) unless the owner asks.
 - Flash or probe the wrong serial port. The ESP32 is USB `303A:1001`, the

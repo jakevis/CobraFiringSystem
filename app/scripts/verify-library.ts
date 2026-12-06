@@ -67,11 +67,11 @@ check("csv: BridgeTest is examples/cobra.csv byte for byte", scenesCsv([bridgeTe
 }
 check("csv: time 0", csvTime(0), "00:00:00.00");
 check("csv: time 1 h 2 min 3.45 s", csvTime(372345), "01:02:03.45");
-check("csv: header with optional channels absent", sceneHeader({ id: "x", name: "A", trigger_button: "STEP", events: [] }), ",STEP,,,,A");
+check("csv: header with optional channels absent", sceneHeader({ id: "x", name: "A", trigger_button: "STEP", events: [] }), "0,STEP,,0,,A");
 check(
   "csv: empty description",
   scenesCsv([{ id: "x", name: "N", trigger_button: 2, events: [{ t: 5, channel: 3, cue: 4 }] }], emptyLibrary()),
-  ",2,,,,N\r\n00:00:00.05,3,4,\r\nend\r\n",
+  "0,2,,0,,N\r\n00:00:00.05,3,4,\r\nend\r\n",
 );
 check(
   "csv: stable sort for equal times",

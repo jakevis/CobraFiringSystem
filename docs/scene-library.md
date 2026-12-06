@@ -88,7 +88,9 @@ Every response carries `Access-Control-Allow-Origin: *` and
   `qty - used`.
 - `scenes`: one scene is one script on the remote. `trigger_button` is
   1-18 or the strings `"STEP"` / `"AUTO-FIRE"`. `trigger_channel` and
-  `return_channel` (0-199) are optional. `events[].t` is the time from the
+  `return_channel` (0-199) are optional; in the CSV a missing trigger
+  channel is written as 0 and a missing return channel as the trigger
+  channel, because the remote refuses a file with an empty trigger channel. `events[].t` is the time from the
   trigger press in **hundredths of a second** (a whole number); `channel`
   0-199, `cue` 1-18, `note` optional.
 - `shows`: an ordered list of scene ids. Loading a show's CSV replaces

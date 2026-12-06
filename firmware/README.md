@@ -393,7 +393,7 @@ authentication:
 | `GET /api/drive` | drive mode state and the session record, see "Drive mode" |
 | `GET /api/drive/csv` | the stored `cobra.csv` (`text/csv`); 404 if none |
 | `POST /api/drive/csv` | store the request body as `cobra.csv` |
-| `POST /api/drive/start` | restart into drive mode (or arm it for the next boot) |
+| `POST /api/drive/start` | restart into drive mode (or arm it for the next boot); `?reboot_remote=1` sends 0x24 first |
 | `POST /api/drive/stop` | leave drive mode (restart), or disarm a pending start |
 | `GET /api/drive/image?lba=N&count=M` | raw sectors of the virtual disk, for checking it over WiFi |
 | `GET /api/library` | the scene library document, `ETag: "<rev>"`, see "Scene library" |
@@ -787,6 +787,15 @@ Nothing in drive mode sends anything to the remote.
 - **What runs in drive mode:** the USB drive (TinyUSB, device role), the LED,
   WiFi (soft-AP and home network), the HTTP API and OTA updates. Not
   started: the USB host stack and the 18R2 session, and Bluetooth LE.
+- **Reboot the remote into it.** `POST /api/drive/start?reboot_remote=1`
+  (`tools/drive.py start --reboot-remote`) stores the arm record, sends
+  the remote reboot (0x24) through the USB task, then restarts at once,
+  skipping the 1.5 s port-off wait, so the drive is up when the rebooted
+  remote looks for one. Verified on 6.1.9 (2026-12-05), bridge cabled
+  straight to the remote: the remote loaded the file and the bridge was
+  back in bridge mode with the remote answering about 26 s after the
+  request, with no hands. Without a drive there, 0x24 leaves the remote
+  off USB until its power button is pressed.
 - **Arm only.** With `"restart": false` the start request only stores the
   arm record; drive mode begins at the next boot, whatever causes it (a
   power cycle, `POST /api/restart`). This is for the case where the remote's

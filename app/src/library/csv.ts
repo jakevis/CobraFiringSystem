@@ -20,9 +20,17 @@ export function csvTime(cs: number): string {
 
 const opt = (v: unknown) => (v === undefined || v === null ? "" : String(v));
 
-/** Header row: trigger_channel,trigger_button,,return_channel,,name */
+/**
+ * Header row: trigger_channel,trigger_button,,return_channel,,name.
+ * The 18R2 (fw 6.1.9) refuses a file whose header has an empty trigger
+ * channel (Er 001, the whole file rejected; docs/protocol/verified.md), so a
+ * scene without one is written as channel 0, and a missing return channel
+ * as the trigger channel.
+ */
 export function sceneHeader(scene: Scene): string {
-  return [opt(scene.trigger_channel), opt(scene.trigger_button), "", opt(scene.return_channel), "", opt(scene.name)].join(",");
+  const trig = scene.trigger_channel ?? 0;
+  const ret = scene.return_channel ?? trig;
+  return [String(trig), opt(scene.trigger_button), "", String(ret), "", opt(scene.name)].join(",");
 }
 
 /** Rows for one scene (header first), without line endings. */

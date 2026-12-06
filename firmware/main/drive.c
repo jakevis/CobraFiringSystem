@@ -51,6 +51,7 @@
 #include "device/dcd.h"   /* DCD_EVENT_..., for tud_event_hook_cb */
 #include "esp_timer.h"
 #include "usb_bridge.h"   /* usb_bridge_shutdown() before restarting into drive mode; sends nothing */
+#include "control_slot.h" /* ?reboot_remote=1: 0x24 through the USB task, then restart at once */
 #include "vdisk.h"
 #include "web.h"
 
@@ -1019,6 +1020,27 @@ static esp_err_t csv_upload(httpd_req_t *req)
     return r;
 }
 
+/*
+ * ?reboot_remote=1 (owner's request, 2026-12-05): send the remote reboot (0x24) and restart into
+ * drive mode at once, without usb_bridge_shutdown()'s port-off wait, so the drive is there when the
+ * rebooted remote looks for one. On 6.1.9 a 0x24 with no drive present left the remote off USB
+ * until its power button was pressed (AGENTS.md); this tests whether a drive changes that.
+ */
+static void reboot_restart_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(200));   /* let the reply go out */
+    ctl_request_t cr = { 0 };
+    cr.cmd.kind = CTL_CMD_REBOOT;
+    ctl_result_t res = { 0 };
+    ctl_slot_rc_t rc = ctl_slot_submit(&cr, &res);
+    bool sent = rc == CTL_SLOT_DONE && res.code == CTL_RES_SENT;
+    ESP_LOGW(TAG, "remote reboot (0x24) %s; restarting into drive mode now", sent ? "sent" : "NOT sent");
+    bridge_log_event("drive: remote reboot (0x24) %s before restart", sent ? "sent" : "not sent");
+    vTaskDelay(pdMS_TO_TICKS(30));    /* the frame is on the wire */
+    esp_restart();
+}
+
 static void restart_task(void *arg)
 {
     (void)arg;
@@ -1048,6 +1070,11 @@ static esp_err_t start_post(httpd_req_t *req)
     bool restart = true;
     const char *err = drive_cfg_parse(body, got, &a.cfg, &restart);
     if (err) return send_err(req, "400 Bad Request", "bad_option", err);
+    char q[48], qv[8];
+    bool reboot_remote = httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+                         httpd_query_key_value(q, "reboot_remote", qv, sizeof(qv)) == ESP_OK && !strcmp(qv, "1");
+    if (reboot_remote && !restart)
+        return send_err(req, "400 Bad Request", "bad_option", "reboot_remote needs a restart");
 
     const esp_partition_t *run = esp_ota_get_running_partition();
     esp_ota_img_states_t st;
@@ -1068,12 +1095,14 @@ static esp_err_t start_post(httpd_req_t *req)
 
     char cfg[320], out[512];
     drive_cfg_json(cfg, sizeof(cfg), &a.cfg, d.spc * VDISK_SECTOR);
-    snprintf(out, sizeof(out), "{\"ok\":true,\"armed\":true,\"restarting\":%s,\"cfg\":%s,\"csv_bytes\":%" PRIu32 "}\n",
-             restart ? "true" : "false", cfg, loc.h.len);
+    snprintf(out, sizeof(out), "{\"ok\":true,\"armed\":true,\"restarting\":%s,\"reboot_remote\":%s,\"cfg\":%s,\"csv_bytes\":%" PRIu32 "}\n",
+             restart ? "true" : "false", reboot_remote ? "true" : "false", cfg, loc.h.len);
     ESP_LOGW(TAG, "drive mode armed (%s)%s", drive_layout_word(&a.cfg), restart ? ", restarting into it" : " for the next boot");
     bridge_log_event("drive mode armed (%s)%s", drive_layout_word(&a.cfg), restart ? ", restarting" : " for the next boot");
     esp_err_t r = send_json(req, "200 OK", out);
-    if (restart && xTaskCreate(restart_task, "drive_restart", 3072, NULL, 10, NULL) != pdPASS) restart_task(NULL);
+    if (reboot_remote) {
+        if (xTaskCreate(reboot_restart_task, "drive_reboot", 4096, NULL, 10, NULL) != pdPASS) reboot_restart_task(NULL);
+    } else if (restart && xTaskCreate(restart_task, "drive_restart", 3072, NULL, 10, NULL) != pdPASS) restart_task(NULL);
     return r;
 }
 

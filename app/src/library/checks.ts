@@ -71,7 +71,8 @@ export function sceneIssues(scene: Scene, lib: Pick<Library, "inventory">): Scen
   return out;
 }
 
-export const triggerKey = (s: Scene) => `${s.trigger_channel ?? ""}/${s.trigger_button}`;
+/** A scene with no trigger channel is written to the CSV as channel 0 (csv.ts). */
+export const triggerKey = (s: Scene) => `${s.trigger_channel ?? 0}/${s.trigger_button}`;
 
 export interface ShowCheck {
   /** Each blocks sending the show. */
@@ -94,7 +95,7 @@ export function showCheck(lib: Library, show: Show): ShowCheck {
   for (const group of byTrigger.values()) {
     if (group.length < 2) continue;
     const s = group[0];
-    const ch = s.trigger_channel === undefined ? "no trigger channel" : `trigger channel ${s.trigger_channel}`;
+    const ch = `trigger channel ${s.trigger_channel ?? 0}`;
     blockers.push(`${group.map((g) => `"${g.name}"`).join(", ")} share ${ch} and ${triggerLabel(s.trigger_button).toLowerCase()}. Give each its own trigger.`);
   }
   const ids = new Set<string>();

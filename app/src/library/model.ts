@@ -339,7 +339,7 @@ export function removeShow(lib: Library, id: string): Library {
 
 /** The first button 1-18 not used as a trigger on this trigger channel (null when all are). */
 export function freeTriggerButton(lib: Library, triggerChannel: number | undefined): number | null {
-  const used = new Set(lib.scenes.filter((s) => s.trigger_channel === triggerChannel).map((s) => s.trigger_button));
+  const used = new Set(lib.scenes.filter((s) => (s.trigger_channel ?? 0) === (triggerChannel ?? 0)).map((s) => s.trigger_button));
   return Array.from({ length: 18 }, (_, i) => i + 1).find((b) => !used.has(b)) ?? null;
 }
 
