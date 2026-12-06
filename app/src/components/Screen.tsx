@@ -17,6 +17,7 @@ import { useBridge } from "../hooks/useBridge";
 import { useLayout } from "../hooks/useLayout";
 import { useNow } from "../hooks/useNow";
 import { COLORS, SPACE, TOUCH_MIN, TYPE } from "../theme";
+import { ScrollHostContext, useScrollHost } from "./AutoScroll";
 import { bridgeHealth, ConnectionPill } from "./BridgeBits";
 import { Tap } from "./ui";
 
@@ -54,6 +55,7 @@ export function Screen({
   const now = useNow(1000);
   const insets = useSafeAreaInsets();
   const openSettings = useOpenSettings();
+  const scrollHost = useScrollHost();
   const health = bridgeHealth(state, now);
   const dim = dimWhenStale && state.status !== null && health.stale;
   const padH = tablet ? SPACE.xxl : SPACE.lg;
@@ -94,11 +96,12 @@ export function Screen({
       {header}
       {scroll ? (
         <ScrollView
+          {...scrollHost.props}
           contentContainerStyle={[styles.content, fill && styles.grow, { paddingHorizontal: padH, paddingBottom: bottomPad }]}
           refreshControl={refreshControl}
           keyboardShouldPersistTaps="handled"
         >
-          {inner}
+          <ScrollHostContext.Provider value={scrollHost.host}>{inner}</ScrollHostContext.Provider>
         </ScrollView>
       ) : (
         <View style={[styles.content, styles.fill, { paddingHorizontal: padH, paddingBottom: nav === "tabs" ? SPACE.md : insets.bottom + SPACE.md }]}>

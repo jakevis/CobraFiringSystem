@@ -52,8 +52,21 @@ bottom; on a phone, on the Fire and script screens).
   last good status, marked STALE after 3 s; the remote's mode as a large
   banner (TEST blue, ARMED red); remote channel, battery (0-9), firmware;
   bridge USB state and IP. A Tools card with "Refresh modules" (one
-  tap) and "Restart bridge" (`POST /api/restart`: tap, then tap again within
-  4 s to confirm); the reply appears as a toast. Pull to refresh.
+  tap), "Restart bridge" (`POST /api/restart`) and "Restart remote" (both:
+  tap, then tap again within 4 s to confirm); the reply appears as a toast.
+  Pull to refresh. **Restart remote** resets the remote's cue lights and
+  fired record. It uses the drive route only
+  (`POST /api/drive/start?reboot_remote=1`): the bridge sends 0x24 and
+  restarts into drive mode, the remote reloads the bridge's stored
+  `cobra.csv` and is back by itself in about 30 s. Loading a file replaces
+  every script on the remote, so the button is offered only when the stored
+  CSV (`GET /api/drive/csv`) holds the remote's current scripts: same
+  number, and for each the same name and event count (`src/lib/remoteRestart.ts`);
+  otherwise it is greyed out with the reason. The app never sends a plain
+  0x24: without a drive there the remote can stay off USB until its power
+  button is pressed (`docs/protocol/verified.md`). Progress: restarting and
+  reloading (seconds), then "Remote back after N s" with the script count,
+  or after 90 s a note to use the remote's power button.
 - **Modules**: each module's type and bank, channel, two battery levels,
   signal (dBm, closer to 0 is stronger), igniter and voltage, key TEST/ARM,
   when it was last heard (dimmed when not heard for 30 s) and an 18-cue
@@ -98,6 +111,9 @@ bottom; on a phone, on the Fire and script screens).
     flags a cue used twice, a cue with nothing in the inventory and events
     out of time order (with "Sort by time"). Names and notes cannot hold
     commas, quote marks or line breaks (the remote's file is CSV).
+    **Preview** (on a scene, and on a show) plays it full screen as a rough
+    fireworks picture from the library, with play/pause, scrub and names on
+    or off ([../docs/simulation.md](../docs/simulation.md)).
   - *Shows*: a named, ordered set of scenes. Sending is blocked when two
     scenes share a trigger channel and button, the show is empty, it has
     over 100 scenes or a scene is not valid; other findings are warnings.
@@ -156,10 +172,29 @@ bottom; on a phone, on the Fire and script screens).
   remote channel, bridge firmware version (`/api/version`), and a raw
   recent-frames viewer (`/api/frames`).
 
-Cue colours are the same everywhere (module strip, module grid, Fire grid),
-with a legend: green = continuity, red = fired, flashing = firing now. A cue
-that is fired and still shows continuity is shown fired. Fired cues come
-from the bridge's per-channel `fired` lines.
+Cue colours are the same everywhere (module strip, module grid, Fire grid)
+and mirror the remote's own ARM-view lights, with a legend: green =
+continuity, red = fired, red with a white ring and pulsing = the last cue
+fired (a static ring with reduced motion), flashing = firing now, and on
+the module and Fire screens a dark cell with a red ring = a cue a script
+on the remote uses but with no igniter (the remote's TEST view shows those
+red). A fired cue overrides continuity. Below the grid a line lists the
+fired cues with source and age ("Fired: 10, from the app, 2 min ago";
+"not yet confirmed by the remote" until a read lists it), with the note
+that it shows what the remote reports as fired and clears when the remote
+restarts; with no module listed the Fire screen still shows it, per
+channel. Fired cues come from the bridge's fired-this-session record
+(`fired_session` / `fired_cues` lines, `firmware/README.md`), or the
+per-channel `fired` lines on older firmware.
+
+**What the remote records as fired** (verified on 6.1.9): every fire
+command through the bridge, in TEST or ARM, and script fires; a cue pressed
+on the remote itself only while the remote is armed. In TEST the app adds
+"Cues pressed on the remote are recorded only while the remote is armed
+(module keys can stay on TEST)." **Rehearsal:** arm the remote by hand and
+leave the module keys on TEST: cues pressed on the remote are recorded and
+shown, and nothing fires. The app has no arming control (the remote ignores
+the USB arm command).
 
 The look: a dark design system (`src/theme.ts`), grouped rows with
 hairlines, coloured chips with icons, a custom icon set for this domain
@@ -278,9 +313,14 @@ the first scene), for trying a conflict; `POST /mock/library-wipe` (or
 `w`) empties the store and sets its rev back to 0, as an erased bridge;
 or PUT a document with curl:
 `curl -X PUT localhost:8787/api/library -H 'If-Match: "3"' --data-binary @lib.json`.
-A fire or Play
-in TEST is accepted and logged but marks nothing fired; ARMED marks cues
-fired (with a module key in ARM). With USB unplugged every control command
+A fire is recorded
+as fired in any mode, as on the real remote (`fired`, `fired_session` and
+`fired_cues` lines, source `app`); Play in TEST marks nothing fired.
+`POST /api/drive/start?reboot_remote=1` (with a CSV stored) plays the
+Restart remote sequence: down 8 s, up in drive mode with the remote off
+USB, the remote reloads the CSV, down 4 s, the remote open again at about
+27 s with the fired record empty. `GET /api/drive/csv` returns the stored
+file. With USB unplugged every control command
 is refused with `usb_not_open`.
 
 Play runs the script on the mock: the `show` line advances, and each

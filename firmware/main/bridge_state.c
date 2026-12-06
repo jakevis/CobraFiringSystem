@@ -14,12 +14,12 @@ static const char *TAG = "state";
 static bridge_state_t s_state;
 static SemaphoreHandle_t s_lock;
 static SemaphoreHandle_t s_store_lock;
-static cobra_script_events_t *s_store;   /* allocated on first use */
-static bool s_store_failed;
+static cobra_script_events_t s_store;   /* small: per-script blocks are allocated by script_store_reserve */
 
 void bridge_state_init(void)
 {
     memset(&s_state, 0, sizeof(s_state));
+    snprintf(s_state.shots_cleared, sizeof(s_state.shots_cleared), "boot");
     s_lock = xSemaphoreCreateMutex();
     configASSERT(s_lock);
     s_store_lock = xSemaphoreCreateMutex();
@@ -29,15 +29,31 @@ void bridge_state_init(void)
 cobra_script_events_t *script_store_lock(void)
 {
     xSemaphoreTake(s_store_lock, portMAX_DELAY);
-    if (!s_store && !s_store_failed) {
-        s_store = calloc(1, sizeof(*s_store));
-        if (!s_store) {
-            s_store_failed = true;
-            ESP_LOGE(TAG, "no memory for the script event store (%u bytes): events not kept",
-                     (unsigned)sizeof(*s_store));
-        }
+    return &s_store;
+}
+
+bool script_store_reserve(cobra_script_events_t *ev, int slot, uint16_t events)
+{
+    if (slot < 0 || slot >= COBRA_SCRIPTS_MAX) return false;
+    free(ev->e[slot]);
+    ev->n[slot] = 0;
+    ev->cap[slot] = cobra_script_events_cap(events);
+    ev->e[slot] = malloc(sizeof(cobra_script_event_t) * ev->cap[slot]);
+    if (!ev->e[slot]) {
+        ESP_LOGE(TAG, "no memory for %u event(s) of script slot %d: events not kept", ev->cap[slot], slot);
+        ev->cap[slot] = 0;
+        return false;
     }
-    return s_store;
+    return true;
+}
+
+void script_store_clear(cobra_script_events_t *ev)
+{
+    for (int i = 0; i < COBRA_SCRIPTS_MAX; i++) {
+        free(ev->e[i]);
+        ev->e[i] = NULL;
+        ev->cap[i] = ev->n[i] = 0;
+    }
 }
 
 void script_store_unlock(void)

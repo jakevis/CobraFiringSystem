@@ -21,10 +21,10 @@ import { ScrollView, StyleSheet, Text, View } from "react-native";
 
 import { fireCommand } from "../api/commands";
 import type { BridgeStatus } from "../api/status";
-import { channelContinuity, firedOnChannel, moduleChannels, modulesOnChannel, moduleTitle } from "../api/status";
+import { channelContinuity, firedOnChannel, lastFiredOnChannel, moduleChannels, modulesOnChannel, moduleTitle } from "../api/status";
 import type { ControlReply, ModuleMsg } from "../api/types";
 import { bridgeProblem, FireBanner, StopButton } from "../components/BridgeBits";
-import { CueGrid, CueLegend } from "../components/Cues";
+import { CueGrid, CueLegend, FiredSummary } from "../components/Cues";
 import { ModuleIcon } from "../components/icons";
 import { BatteryGauge, IgniterChip, KeyChip, SignalBars } from "../components/ModuleBits";
 import { Screen, useOpenSettings } from "../components/Screen";
@@ -32,6 +32,7 @@ import { Chip, EmptyState, Row, Section, SectionBlock, Tap } from "../components
 import { useBridge } from "../hooks/useBridge";
 import { useCommand } from "../hooks/useCommand";
 import { useLayout } from "../hooks/useLayout";
+import { useNeededCues } from "../hooks/useNeededCues";
 import { useNow } from "../hooks/useNow";
 import { flashingCues } from "../lib/bridgeState";
 import { formatAge } from "../lib/format";
@@ -158,6 +159,7 @@ export default function FireScreen() {
   const { run } = useCommand();
   const { tablet, wide, height } = useLayout();
   const now = useNow(250);
+  const neededOn = useNeededCues();
   const openSettings = useOpenSettings();
   const status = state.status;
   const channels = moduleChannels(status);
@@ -220,6 +222,10 @@ export default function FireScreen() {
     return (
       <Screen title="Fire" right={right}>
         {empty}
+        {/* With no module listed the grids are gone, but the remote's fired record still matters. */}
+        {!problem && status && Object.keys(status.firedCues).length > 0 ? (
+          <FiredSummary status={status} channel={null} now={now} style={styles.summary} />
+        ) : null}
       </Screen>
     );
   }
@@ -236,6 +242,8 @@ export default function FireScreen() {
           continuity={channelContinuity(status, channel)}
           fired={firedOnChannel(status, channel)}
           flashing={flashingCues(state, channel, now)}
+          last={lastFiredOnChannel(status, channel)}
+          needed={neededOn(channel)}
           onFire={onFire}
           locked={locked}
           mode={gate.ok ? gate.mode : null}
@@ -243,10 +251,8 @@ export default function FireScreen() {
           gap={gap}
         />
       ) : null}
-      <CueLegend style={styles.legend} />
-      {status && !status.reportsFired ? (
-        <Text style={styles.note}>This bridge firmware does not report fired cues.</Text>
-      ) : null}
+      <CueLegend style={styles.legend} showNeeded={channel !== null && neededOn(channel).size > 0} />
+      <FiredSummary status={status} channel={channel} now={now} style={styles.summary} />
     </View>
   );
 
@@ -373,7 +379,7 @@ const styles = StyleSheet.create({
     gap: SPACE.md,
   },
   legend: { justifyContent: "center" },
-  note: { ...TYPE.caption, color: COLORS.text3, textAlign: "center" },
+  summary: { alignSelf: "stretch" },
   last: { flexDirection: "row", alignItems: "center", gap: SPACE.sm, minHeight: 40 },
   lastText: { ...TYPE.callout, color: COLORS.text2, flex: 1, ...TYPE.num },
   rowChips: { flexDirection: "row", alignItems: "center", gap: 6 },

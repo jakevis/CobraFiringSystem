@@ -31,6 +31,7 @@ import {
 } from "../library/model";
 import { sceneKey, showKey } from "../library/sync";
 import type { LibraryStackParamList } from "../navigation/LibraryStack";
+import { SimPreviewModal } from "./SimPreview";
 import { COLORS, SPACE, TYPE } from "../theme";
 
 type Props = NativeStackScreenProps<LibraryStackParamList, "SceneEdit">;
@@ -141,6 +142,7 @@ export function SceneEditorPanel({
   const { lib, mutate } = useLibrary();
   const { tablet } = useLayout();
   const [draft, setDraft] = useState<Draft | null>(null);
+  const [preview, setPreview] = useState(false);
   const scene = lib.scenes.find((s) => s.id === id);
   if (!scene) {
     return (
@@ -188,6 +190,7 @@ export function SceneEditorPanel({
     <>
       <View style={styles.topRow}>
         {embedded ? <View style={{ flex: 1 }} /> : <SaveState style={{ flexGrow: 1, flexBasis: 200 }} />}
+        <Button label="Preview" icon="sparkles-outline" size="sm" variant="plain" onPress={() => setPreview(true)} accessibilityHint="Plays this scene as a rough fireworks picture" />
         <Button label="Duplicate" icon="copy-outline" size="sm" onPress={duplicate} />
         <ConfirmButton
           label="Delete"
@@ -297,6 +300,7 @@ export function SceneEditorPanel({
         })}
       </Section>
       <EventSheet scene={scene} draft={draft} setDraft={setDraft} onClose={() => setDraft(null)} />
+      <SimPreviewModal target={preview ? { kind: "scene", id: scene.id } : null} onClose={() => setPreview(false)} />
     </>
   );
 }

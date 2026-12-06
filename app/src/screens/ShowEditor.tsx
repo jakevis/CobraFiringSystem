@@ -25,6 +25,7 @@ import { compareWithRemote } from "../library/remoteCheck";
 import { removeShow, sceneLengthCs, setShow, Show, triggerLabel } from "../library/model";
 import { showKey } from "../library/sync";
 import type { LibraryStackParamList } from "../navigation/LibraryStack";
+import { SimPreviewModal } from "./SimPreview";
 import { COLORS, RADIUS, SPACE, TYPE } from "../theme";
 
 type Props = NativeStackScreenProps<LibraryStackParamList, "ShowEdit">;
@@ -232,6 +233,7 @@ export function ShowEditorPanel({
   const { lib, mutate } = useLibrary();
   const [sending, setSending] = useState(false);
   const [showFile, setShowFile] = useState(false);
+  const [preview, setPreview] = useState(false);
   const show = lib.shows.find((s) => s.id === id);
   if (!show) {
     return (
@@ -260,6 +262,7 @@ export function ShowEditorPanel({
     <>
       <View style={styles.topRow}>
         {embedded ? <View style={{ flex: 1 }} /> : <SaveState style={{ flexGrow: 1, flexBasis: 200 }} />}
+        <Button label="Preview" icon="sparkles-outline" size="sm" variant="plain" onPress={() => setPreview(true)} accessibilityHint="Plays the show as a rough fireworks picture" />
         <ConfirmButton
           label="Delete show"
           confirmLabel="Tap to delete"
@@ -373,6 +376,7 @@ export function ShowEditorPanel({
         </SectionBlock>
       </Section>
       {sending ? <SendSheet show={show} onClose={() => setSending(false)} /> : null}
+      <SimPreviewModal target={preview ? { kind: "show", id: show.id } : null} onClose={() => setPreview(false)} />
     </>
   );
 }

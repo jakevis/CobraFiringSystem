@@ -4,19 +4,27 @@
  *   npm run mock-bridge                    # http://localhost:8787
  *   npm run mock-bridge -- --port 9000 --armed --key-arm
  *   npm run mock-bridge -- --old-firmware  # no /api/scripts, no `fired` lines
+ *   npm run mock-bridge -- --no-events     # /api/scripts without `event` lines (bridge firmware before
+ *                                          # the per-script event store: the app falls back to the library)
  *
  * Serves the bridge's HTTP API (firmware/README.md, "HTTP API" and "Control")
  * with realistic lines: an 18R2 on firmware 6.1.9r in TEST, a 36M with banks
  * A and B on channels 0 and 1, an 18M on channel 2 (eMatch 14.8 V, continuity
- * on cue 1), and a 5-event script "BridgeTest".
+ * on cue 1), a 5-event script "BridgeTest", the bench remote's "Opener" and
+ * "Finale" (two events at the same time), and "Stepped" with a STEP event:
+ * the run holds there until {"cmd":"step"}, then its clock restarts from 0
+ * (an assumption: not yet seen on hardware).
  *
  * Behaviour, as seen on the bench (docs/protocol/verified.md):
  * - the remote cannot be armed over USB: {"cmd":"mode","mode":"arm"} is sent
  *   but the mock remote stays in TEST;
  * - fire and play are accepted in TEST (the remote marks the cues on its own
- *   display and runs the timeline) but nothing fires, so no cue is marked
- *   fired; cues are marked fired only when the remote is ARMED and a module
- *   on that channel has its key in ARM;
+ *   display and runs the timeline) but nothing fires; the remote still lists
+ *   the cues as fired (verified 2026-12-05), and so does the mock, in any mode;
+ * - fired cues come as `fired` (the remote's record) plus `fired_session` and
+ *   `fired_cues` (the bridge's record with sources and ages);
+ * - reboot_remote: the remote drops off USB for 13 s, then is back with its
+ *   fired cues cleared and its scripts kept;
  * - module_mode changes the module 2 s after the reply;
  * - play runs the script: a `show` line reports elapsed time and the next
  *   event, and each event's cues are marked fired when its time comes
@@ -47,6 +55,9 @@
  * fixed device id is 0123456789ab (MOCK_DEVICE=... to change it).
  * Drive mode: POST /api/drive/csv, /api/drive/start, /api/drive/stop and
  * GET /api/drive, enough for the app's send flow (`l` on stdin = /mock/load).
+ * GET /api/drive/csv returns the stored file; POST /api/drive/start?reboot_remote=1
+ * plays the Restart remote sequence (bridge down 8 s, drive mode, the remote
+ * reloads the CSV, bridge down 4 s, remote open at about 27 s).
  */
 import { createServer, IncomingMessage, ServerResponse } from "node:http";
 import * as readline from "node:readline";
@@ -61,6 +72,7 @@ const opt = (name: string, def: string) => {
 };
 const PORT = Number(opt("--port", process.env.PORT ?? "8787"));
 const OLD_FIRMWARE = flag("--old-firmware");
+const NO_EVENTS = flag("--no-events");
 
 // ---------------------------------------------------------------- state
 
@@ -122,6 +134,8 @@ interface Show {
   pausedAt: number | null;
   /** Events already fired (by index). */
   done: number;
+  /** Held at a STEP event since (ms): the clock stands until {"cmd":"step"}. */
+  heldAt: number | null;
   updatedAt: number;
 }
 let show: Show | null = null;
@@ -148,26 +162,80 @@ let SCRIPTS: MockScript[] = [
       { time_cs: 1250, step: false, channel: 2, cues: [18], group: 0, row: 6, desc: "Finale salute" },
     ],
   },
+  // As read from the bench remote (GET /api/scripts on the real bridge, 2026-12-05).
+  {
+    id: 1,
+    name: "Opener",
+    trigger_channel: 0,
+    button: 2,
+    events: [
+      { time_cs: 0, step: false, channel: 0, cues: [1], group: 0, row: 2, desc: "Red peony 30mm" },
+      { time_cs: 250, step: false, channel: 0, cues: [2], group: 0, row: 3, desc: "Green peony 30mm" },
+      { time_cs: 500, step: false, channel: 0, cues: [3], group: 0, row: 4, desc: "Gold willow 50mm" },
+      { time_cs: 700, step: false, channel: 0, cues: [4], group: 0, row: 5, desc: "Blue comet" },
+      { time_cs: 900, step: false, channel: 1, cues: [1], group: 0, row: 6, desc: "fountain under the comet" },
+      { time_cs: 2900, step: false, channel: 0, cues: [6], group: 0, row: 7, desc: "Crackling mine" },
+    ],
+  },
+  {
+    id: 2,
+    name: "Finale",
+    trigger_channel: 0,
+    button: 24,
+    events: [
+      { time_cs: 0, step: false, channel: 0, cues: [3], group: 0, row: 9, desc: "Gold willow 50mm" },
+      { time_cs: 150, step: false, channel: 0, cues: [4], group: 0, row: 10, desc: "Blue comet" },
+      { time_cs: 150, step: false, channel: 0, cues: [5], group: 0, row: 11, desc: "strobe with the comet" },
+      { time_cs: 400, step: false, channel: 2, cues: [1], group: 0, row: 12, desc: "" },
+      { time_cs: 2400, step: false, channel: 0, cues: [6], group: 0, row: 13, desc: "Crackling mine" },
+      { time_cs: 2450, step: false, channel: 2, cues: [18], group: 0, row: 14, desc: "Salute" },
+    ],
+  },
+  {
+    id: 3,
+    name: "Stepped",
+    trigger_channel: 0,
+    button: 3,
+    events: [
+      { time_cs: 0, step: false, channel: 0, cues: [7], group: 0, row: 16, desc: "Opening comet" },
+      { time_cs: 300, step: false, channel: 0, cues: [8], group: 0, row: 17, desc: "Second comet" },
+      { time_cs: 0, step: true, channel: 0, cues: [9], group: 0, row: 18, desc: "Big shell on STEP" },
+      { time_cs: 0, step: false, channel: 0, cues: [10], group: 0, row: 19, desc: "with the shell" },
+      { time_cs: 400, step: false, channel: 0, cues: [11], group: 0, row: 20, desc: "Close" },
+    ],
+  },
 ];
 
 // ---------------------------------------------------------------- show (script runs)
 
 function showElapsedMs(sh: Show, now = Date.now()): number {
-  return sh.baseMs + ((sh.pausedAt ?? now) - sh.startedAt);
+  const stop = sh.pausedAt !== null && sh.heldAt !== null ? Math.min(sh.pausedAt, sh.heldAt) : (sh.pausedAt ?? sh.heldAt ?? now);
+  return sh.baseMs + (stop - sh.startedAt);
 }
 
-function markFired(ch: number, cues: number[], why: string) {
+/** The bridge's "fired this session" record: "channel:cue" -> source and when. */
+let session = new Map<string, { src: "app" | "remote" | "script"; at: number }>();
+let sessionCleared = { why: "boot", at: Date.now() };
+
+function clearSession(why: string) {
+  session = new Map();
+  sessionCleared = { why, at: Date.now() };
+}
+
+function markFired(ch: number, cues: number[], why: string, src: "app" | "remote" | "script" = why.startsWith("script") ? "script" : "app") {
   const armedModule = modules.some((m) => m.channel === ch && m.key === "ARM");
+  // The remote records the cues in any mode (verified on 6.1.9); only an armed module actually fires.
+  const f = fired.get(ch) ?? { fired: new Set<number>(), last: [] };
+  cues.forEach((c) => f.fired.add(c));
+  f.last = [...cues];
+  fired.set(ch, f);
+  for (const c of cues) if (!session.has(`${ch}:${c}`)) session.set(`${ch}:${c}`, { src, at: Date.now() });
   if (remote.mode === "TEST") {
-    console.log(`[mock] ${why}: channel ${ch} cues ${cues.join(",")} accepted in TEST: shown on the remote, nothing fires`);
+    console.log(`[mock] ${why}: channel ${ch} cues ${cues.join(",")} accepted in TEST: recorded as fired, nothing fires`);
   } else if (armedModule) {
-    const f = fired.get(ch) ?? { fired: new Set<number>(), last: [] };
-    cues.forEach((c) => f.fired.add(c));
-    f.last = [...cues];
-    fired.set(ch, f);
     console.log(`[mock] FIRED channel ${ch} cues ${cues.join(",")} (${why})`);
   } else {
-    console.log(`[mock] ${why}: channel ${ch} cues ${cues.join(",")} not fired (ARMED, but no module key in ARM on the channel)`);
+    console.log(`[mock] ${why}: channel ${ch} cues ${cues.join(",")} recorded, nothing fires (no module key in ARM on the channel)`);
   }
 }
 
@@ -182,6 +250,14 @@ function tickShow() {
   const cs = showElapsedMs(show) / 10;
   while (show.done < script.events.length && script.events[show.done].time_cs <= cs) {
     const e = script.events[show.done];
+    if (e.step) {
+      // The remote waits here for the STEP button.
+      if (show.heldAt === null) {
+        show.heldAt = Date.now();
+        console.log(`[mock] script ${script.id} waiting for STEP`);
+      }
+      break;
+    }
     markFired(e.channel, e.cues, `script ${script.id} event ${show.done}`);
     show.done++;
   }
@@ -465,6 +541,17 @@ function statusText(): string {
       const f = fired.get(c);
       out += line({ t: "fired", channel: c, fired: f ? [...f.fired].sort((a, b) => a - b) : [], last: f?.last ?? [] });
     }
+    const byCh = new Map<number, { cue: number; src: string; at: number }[]>();
+    for (const [k, v] of session) {
+      const [ch, cue] = k.split(":").map(Number);
+      byCh.set(ch, [...(byCh.get(ch) ?? []), { cue, ...v }]);
+    }
+    out += line({ t: "fired_session", channels: byCh.size, cues: session.size, refused: 0, cleared: sessionCleared.why, cleared_ago_ms: now - sessionCleared.at });
+    for (const ch of [...byCh.keys()].sort((a, b) => a - b)) {
+      const list = byCh.get(ch)!.sort((a, b) => a.cue - b.cue);
+      const of = (src: string) => list.filter((x) => x.src === src).map((x) => x.cue);
+      out += line({ t: "fired_cues", channel: ch, cues: list.map((x) => x.cue), ago_ms: list.map((x) => now - x.at), app: of("app"), remote: of("remote"), script: of("script"), pending: [], read_ms: 1200 });
+    }
   }
   out += "not json, ignored by a defensive parser\n";
   out += line({ t: "future_line_type", x: 1 });
@@ -485,15 +572,16 @@ function scriptsText(): string {
       button2_raw: -1,
       events: s.events.length,
       length_cs,
-      step: false,
+      step: s.events.some((e) => e.step),
       timecode: 0,
-      stored: 1,
+      stored: s.events.length,
       events_truncated: false,
       groups: [],
     });
-    s.events.forEach((e, index) => {
-      out += line({ t: "event", script: s.id, index, ...e });
-    });
+    if (!NO_EVENTS)
+      s.events.forEach((e, index) => {
+        out += line({ t: "event", script: s.id, index, ...e });
+      });
   }
   out += line({ t: "scripts_end", n: SCRIPTS.length, truncated: false, reading: false, end: null });
   return out;
@@ -582,6 +670,19 @@ function handleControl(raw: string, src: string): Reply {
       markFired(ch, cues as number[], "fire");
       return reply;
     }
+    case "reboot_remote": {
+      const reply = sent(cmd, "reboot remote", [0x24], src);
+      setTimeout(() => {
+        setUsb(false);
+        fired = new Map();
+        clearSession("reboot_remote");
+      }, 500);
+      setTimeout(() => {
+        setUsb(true);
+        clearSession("remote reconnected");
+      }, 13500);
+      return reply;
+    }
     case "stop":
       if (show) console.log(`[mock] script ${show.script} stopped`);
       show = null;
@@ -646,6 +747,7 @@ function handleControl(raw: string, src: string): Reply {
           startedAt: now,
           baseMs: first > 0 ? script.events[first].time_cs * 10 : 0,
           pausedAt: r.paused ? now : null,
+          heldAt: null,
           done: first,
           updatedAt: now,
         };
@@ -662,9 +764,20 @@ function handleControl(raw: string, src: string): Reply {
         show.baseMs = showElapsedMs(show, now);
         show.startedAt = now;
         show.pausedAt = null;
+        if (show.heldAt !== null) show.heldAt = now;
       }
       return sent(cmd, "resume", [0x70], src);
     case "step":
+      if (show && show.heldAt !== null) {
+        // Fire the STEP event; times after it restart from zero.
+        const script = SCRIPTS.find((x) => x.id === show!.script);
+        const e = script?.events[show.done];
+        if (script && e) markFired(e.channel, e.cues, `script ${script.id} event ${show.done} (STEP)`);
+        show.done++;
+        show.baseMs = 0;
+        show.startedAt = Date.now();
+        show.heldAt = null;
+      }
       return sent(cmd, "step", [0x64], src);
     default:
       return sent(cmd, cmd, [0x00], src);
@@ -690,6 +803,7 @@ function setUsb(open: boolean) {
 function resetMock() {
   modules = initialModules();
   fired = new Map();
+  clearSession("boot");
   remote.mode = "TEST";
   remote.channel = 0;
   show = null;
@@ -771,6 +885,7 @@ const server = createServer(async (req, res) => {
       boot = Date.now() + 3000;
       show = null;
       fired = new Map();
+      clearSession("boot");
     }, 200);
     return;
   }
@@ -837,12 +952,43 @@ const server = createServer(async (req, res) => {
       return send(res, 400, JSON.stringify({ ok: false, error: "bad_json" }), "application/json");
     }
     if (!drive.csv) return send(res, 409, JSON.stringify({ ok: false, error: "no_csv", detail: "upload a CSV first" }), "application/json");
+    if (opts.restart !== false && url.searchParams.get("reboot_remote") === "1") {
+      // Restart remote, the drive way: 0x24, the bridge restarts into drive mode (down 8 s, then up with
+      // the remote off USB), the remote reloads the CSV, the bridge restarts back (down 4 s) and opens it.
+      const csv = drive.csv;
+      console.log("[mock] drive start with reboot_remote: 0x24, restarting into drive mode");
+      setTimeout(() => {
+        setUsb(false);
+        downUntil = Date.now() + 8000;
+        boot = Date.now() + 8000;
+        fired = new Map();
+        clearSession("boot");
+      }, 200);
+      setTimeout(() => {
+        SCRIPTS = scriptsFromCsv(csv);
+        drive.last = { t: "drive_last", live: false, session: drive.seq, exit: "host_gone", enumerated: true, mounts: 1, file_read: true };
+        console.log(`[mock] the remote reloaded ${SCRIPTS.length} script(s); bridge restarting back into bridge mode`);
+        downUntil = Date.now() + 4000;
+        boot = Date.now() + 4000;
+      }, 22000);
+      setTimeout(() => setUsb(true), 27000);
+      return send(
+        res,
+        200,
+        JSON.stringify({ ok: true, armed: true, restarting: true, reboot_remote: true, csv_bytes: Buffer.byteLength(csv) }),
+        "application/json",
+      );
+    }
     if (opts.restart !== false) {
       return send(res, 400, JSON.stringify({ ok: false, error: "mock_only_arm", detail: 'the mock only supports {"restart":false}' }), "application/json");
     }
     drive.armed = true;
     console.log("[mock] drive mode armed for the next power-up (POST /mock/load or `l` to simulate the remote loading it)");
     return send(res, 200, JSON.stringify({ ok: true, armed: true, restarting: false, csv_bytes: Buffer.byteLength(drive.csv) }), "application/json");
+  }
+  if (req.method === "GET" && path === "/api/drive/csv") {
+    if (!drive.csv) return send(res, 404, JSON.stringify({ ok: false, error: "no_csv" }), "application/json");
+    return send(res, 200, drive.csv, "text/csv");
   }
   if (req.method === "POST" && path === "/api/drive/stop") {
     drive.armed = false;

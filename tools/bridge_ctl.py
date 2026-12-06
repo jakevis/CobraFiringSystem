@@ -20,6 +20,7 @@ Usage:
     tools/bridge_ctl.py [--host H] [--confirm] [--wait S] refresh
     tools/bridge_ctl.py [--host H] [--confirm] [--wait S] fired CH
     tools/bridge_ctl.py [--host H] [--confirm] [--wait S] fired-walk
+    tools/bridge_ctl.py [--host H] watch [SECONDS]
     tools/bridge_ctl.py [--host H] [--confirm] [--wait S] play SCRIPT [--row N] [--paused]
     tools/bridge_ctl.py [--host H] [--confirm] [--wait S] pause | resume | step
     tools/bridge_ctl.py [--host H] [--confirm] [--wait S] jump-time T
@@ -45,7 +46,11 @@ Usage:
     refresh                                0x63 module refresh; the bridge walks the modules after its wait
     fired CH                               0x6B read the fired cues of channel CH 0-199 (0x42 reply); the
                                            channel is 1 byte below remote firmware 7.0, BE16 from 7.0
-    fired-walk                             0x6D walk the fired cues of every channel (from 0xFF)
+    fired-walk                             0x6D walk the fired cues of every channel (from 0xFF); on remote
+                                           firmware 6.1.9 it only ever returns its end marker: use fired CH
+    watch [SECONDS]                        read-only capture (sends nothing): every new frame of the bridge's
+                                           frame log (repeated 0x30/0x41/0x45 skipped) and every change of the
+                                           remote mode, fired and fired_cues lines, polled every 0.5 s (default 60 s)
     play SCRIPT [--row N] [--paused]       0x78 play script 0-254 from row N (default 0)
     pause / resume / step                  0x69 / 0x70 / 0x64
     jump-time T                            0x72 jump to time T 0-1000000 (raw BE32; unit unverified)
@@ -979,6 +984,55 @@ def selftest():
     return 1 if fails else 0
 
 
+def watch(host, seconds, every=0.5, say=print, sleep=time.sleep, clock=time.monotonic):
+    """Read-only capture: print every new frame of the bridge's frame log (0x30/0x41/0x45 only when their
+    bytes change), and every change of the fired / fired_cues / remote-mode status, for `seconds`.
+    Sends nothing to the remote. Returns 0, or 2 if the bridge cannot be reached."""
+    seen, last_by_type, last_status = set(), {}, {}
+    end = clock() + seconds
+    say(f"watching {host} for {seconds:g} s (read-only; Ctrl-C stops)")
+    while True:
+        try:
+            frames = get_frames(host)
+            _, data = request(host, "GET", "/api/status")
+        except BridgeError as e:
+            say(f"error: {e}")
+            return 2
+        for f in frames:
+            key = (f.get("t_ms"), f.get("dir"), f["hex"])
+            if key in seen:
+                continue
+            seen.add(key)
+            typ = f["hex"][:2]
+            if f.get("dir") == "rx" and typ in ("30", "41", "45"):
+                # Skip repeats of the chatty types; 0x45 keyed by module id, the rest by type.
+                k = typ + (f["hex"][12:17] if typ == "45" else "")
+                body = f["hex"][6:]
+                if last_by_type.get(k) == body:
+                    continue
+                last_by_type[k] = body
+            say(f"{f.get('t_ms', 0) / 1000:10.2f} {f.get('dir', '?'):2} {f['hex']}")
+        for m in parse_lines(data):
+            if m["t"] == "remote":
+                k, v = "remote", f"mode {m.get('mode')} (raw {m.get('mode_raw')}), hb {m.get('hb')}"
+            elif m["t"] == "fired":
+                k, v = f"fired {m.get('channel')}", f"fired {m.get('fired')} last {m.get('last')}"
+            elif m["t"] == "fired_cues":
+                k, v = (f"fired_cues {m.get('channel')}",
+                        f"cues {m.get('cues')} app {m.get('app')} remote {m.get('remote')} "
+                        f"script {m.get('script')} pending {m.get('pending')}")
+            elif m["t"] == "fired_session":
+                k, v = "fired_session", f"{m.get('cues')} cue(s), cleared: {m.get('cleared')}"
+            else:
+                continue
+            if last_status.get(k) != v:
+                last_status[k] = v
+                say(f"{'':10} == {k}: {v}")
+        if clock() >= end:
+            return 0
+        sleep(every)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Send one control message through the bridge "
                                              "(unauthenticated bench control; see firmware/README.md).",
@@ -1006,6 +1060,16 @@ def main(argv=None):
     a.command = words
     if a.selftest:
         return selftest()
+    if a.command[:1] == ["watch"]:
+        try:
+            secs = float(a.command[1]) if len(a.command) > 1 else 60.0
+        except ValueError:
+            print("error: watch SECONDS", file=sys.stderr)
+            return 1
+        try:
+            return watch(a.host, secs)
+        except KeyboardInterrupt:
+            return 0
     try:
         req = parse_command(a.command)
     except UsageError as e:

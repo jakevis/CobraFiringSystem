@@ -1,19 +1,26 @@
 /**
  * One script: the transport (state, big clock, progress with a tick per
- * event, hold to rehearse / play, pause, resume, STOP) and the timeline.
+ * event group, "Just fired" / "Next" while it runs, hold to rehearse / play,
+ * pause, resume, STOP) and the timeline, which keeps the next event in view.
  *
  * In TEST, Play is "Hold to rehearse" (blue): the remote runs the timeline
  * but nothing fires. ARMED: "Hold to play" (red): it fires. Both are
  * hold-to-confirm and sent once. Pause / Resume whenever a script runs.
+ *
+ * What has fired and what is next comes from lib/showProgress (pure). The
+ * events are the bridge's; when it sends none (older firmware) the library
+ * scene with the script's name is used and the screen says so.
  */
 import Ionicons from "@expo/vector-icons/Ionicons";
-import { useEffect, useState } from "react";
-import { StyleSheet, Text, View } from "react-native";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ScrollView, StyleSheet, Text, View } from "react-native";
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 
 import { ControlCommand, pauseCommand, playCommand, resumeCommand, stopCommand } from "../api/commands";
 import type { Script, ShowView } from "../api/scripts";
-import { eventPhase, formatScriptTime, scriptLengthCs, showView } from "../api/scripts";
+import { formatScriptTime, scriptLengthCs, showView } from "../api/scripts";
+import type { EventMsg } from "../api/types";
+import { ScrollHostContext, useScrollHost, useScrollHostContext } from "../components/AutoScroll";
 import { FireBanner } from "../components/BridgeBits";
 import { HoldButton } from "../components/HoldButton";
 import { FiredIcon, RehearseIcon, ScriptIcon, StopIcon } from "../components/icons";
@@ -22,14 +29,30 @@ import { Button, Chip, EmptyState, Section } from "../components/ui";
 import { useBridge } from "../hooks/useBridge";
 import { useCommand } from "../hooks/useCommand";
 import { useLayout } from "../hooks/useLayout";
+import { useLibrary } from "../hooks/useLibrary";
 import { useNow } from "../hooks/useNow";
 import { useScripts } from "../hooks/useScripts";
+import type { InventoryItem } from "../library/model";
 import type { FireMode } from "../lib/safety";
 import { remoteGate, showControlsGate } from "../lib/safety";
+import type { CueGroup, GroupPhase, ShowProgress } from "../lib/showProgress";
+import {
+  eventName,
+  formatSpan,
+  groupEvents,
+  groupTitle,
+  groupWhere,
+  sceneForScript,
+  showProgress,
+  timelineFromScene,
+} from "../lib/showProgress";
 import type { ScriptsStackParamList } from "../navigation/ScriptsStack";
 import { COLORS, modeColors, RADIUS, SPACE, TYPE } from "../theme";
 
 type Props = NativeStackScreenProps<ScriptsStackParamList, "ScriptDetail">;
+
+/** Where the timeline came from. */
+type TimelineSource = "bridge" | "library" | "none";
 
 function RunChip({ view, mode }: { view: ShowView | null; mode: FireMode | null }) {
   if (!view) return <Chip text="NOT RUNNING" icon="stop-circle-outline" />;
@@ -39,81 +62,264 @@ function RunChip({ view, mode }: { view: ShowView | null; mode: FireMode | null 
   return <Chip text="RUNNING" icon="play" tone="accent" />;
 }
 
+/** "Just fired" and "Next" while this script runs. */
+function NowNext({
+  prog,
+  test,
+  inventory,
+  compact,
+}: {
+  prog: ShowProgress;
+  test: boolean;
+  inventory: readonly InventoryItem[];
+  compact?: boolean;
+}) {
+  const { justFired: last, next } = prog;
+  const lastWhere = last ? groupWhere(last, inventory) : null;
+  const nextWhere = next ? groupWhere(next, inventory) : null;
+  const lastMeta = [prog.justFiredAgoCs !== null ? `${formatSpan(prog.justFiredAgoCs)} ago` : null, lastWhere]
+    .filter(Boolean)
+    .join(" · ");
+  const nextLabel = prog.waitingForStep
+    ? "Waiting for STEP"
+    : next?.step
+      ? "On STEP"
+      : prog.nextInCs !== null
+        ? `in ${formatSpan(prog.nextInCs)}`
+        : null;
+  // In TEST the remote runs the timeline but nothing fires.
+  const lastHead = test ? "Just passed" : "Just fired";
+  return (
+    <View style={[styles.nowNext, compact && styles.nowNextCompact]}>
+      <View
+        style={[styles.nnCard, compact && styles.nnCardCompact]}
+        accessible
+        accessibilityLabel={last ? `${lastHead}: ${groupTitle(last, inventory)}${lastMeta ? `, ${lastMeta}` : ""}` : `${lastHead}: nothing yet`}
+      >
+        <Text style={styles.nnHead}>{lastHead}</Text>
+        <Text style={[styles.nnTitle, compact && styles.nnTitleCompact, !last && styles.nnNone]} numberOfLines={compact ? 1 : 2}>
+          {last ? groupTitle(last, inventory) : "Nothing yet"}
+        </Text>
+        {lastMeta ? (
+          <Text style={styles.nnMeta} numberOfLines={1}>
+            {lastMeta}
+          </Text>
+        ) : null}
+      </View>
+      <View
+        style={[styles.nnCard, compact && styles.nnCardCompact, next && styles.nnCardNext]}
+        accessible
+        accessibilityLabel={
+          next ? `Next${nextLabel ? `, ${nextLabel}` : ""}: ${groupTitle(next, inventory)}` : prog.allDone ? "All events done" : "Next: not known"
+        }
+      >
+        <View style={styles.nnHeadRow}>
+          <Text style={[styles.nnHead, next && { color: COLORS.accent }]}>Next</Text>
+          {nextLabel ? (
+            <Text style={[styles.nnCount, compact && styles.nnCountCompact, prog.waitingForStep && { color: COLORS.warningText }]} numberOfLines={1}>
+              {nextLabel}
+            </Text>
+          ) : null}
+        </View>
+        <Text style={[styles.nnTitle, compact && styles.nnTitleCompact, !next && styles.nnNone]} numberOfLines={compact ? 1 : 2}>
+          {next ? groupTitle(next, inventory) : prog.allDone ? "All events done" : "Not known"}
+        </Text>
+        {nextWhere ? (
+          <Text style={styles.nnMeta} numberOfLines={1}>
+            {nextWhere}
+          </Text>
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
 function Transport({
   script,
   view,
   mode,
   otherRunning,
   supported,
+  groups,
+  prog,
+  source,
+  inventory,
+  compact,
 }: {
   script: Script;
   view: ShowView | null;
   mode: FireMode | null;
   otherRunning: number | null;
   supported: boolean;
+  groups: CueGroup[];
+  prog: ShowProgress | null;
+  source: TimelineSource;
+  inventory: readonly InventoryItem[];
+  /** Pinned on a phone: the clock beside the state chip, smaller cards. */
+  compact?: boolean;
 }) {
   const lengthCs = scriptLengthCs(script);
   const c = modeColors(view ? mode : null);
   const fillColor = view?.paused ? COLORS.warning : view ? c.main : COLORS.text3;
-  const next = view && view.nextIndex !== null ? script.timeline.find((e) => e.index === view.nextIndex) : null;
-  const dueIn = next && view && next.time !== null ? Math.max(0, next.time - view.elapsedCs) : null;
+  const eventCount = script.events ?? script.timeline.length;
+  const status = view
+    ? source === "none"
+      ? "No event list for this script: only the clock is shown."
+      : null
+    : otherRunning !== null
+      ? `Script #${otherRunning} is running on the remote.`
+      : supported
+        ? "Not running."
+        : "This bridge firmware does not report show progress.";
   return (
-    <View style={[styles.transport, view && { borderColor: `${fillColor}88` }]}>
-      <View style={styles.transportHead}>
-        <RunChip view={view} mode={mode} />
-        <Text style={styles.events}>
-          {script.timeline.length} events · {formatScriptTime(lengthCs)}
-        </Text>
-      </View>
-      <View style={styles.clockRow} accessible accessibilityLabel={`Elapsed ${formatScriptTime(view ? view.elapsedCs : 0)} of ${formatScriptTime(lengthCs)}`}>
-        <Text style={[styles.clock, !view && { color: COLORS.text3 }]} numberOfLines={1} adjustsFontSizeToFit>
-          {formatScriptTime(view ? view.elapsedCs : 0)}
-        </Text>
-      </View>
-      <View style={styles.track} accessible accessibilityLabel={`Progress ${Math.round((view?.progress ?? 0) * 100)} percent`}>
+    <View style={[styles.transport, compact && styles.transportCompact, view && { borderColor: `${fillColor}88` }]}>
+      {compact ? (
+        <View style={styles.compactHead}>
+          <View style={styles.compactChip}>
+            <RunChip view={view} mode={mode} />
+            <Text style={styles.events} numberOfLines={1}>
+              {eventCount} events · {formatScriptTime(lengthCs)}
+            </Text>
+          </View>
+          <Text
+            style={[styles.clockCompact, !view && { color: COLORS.text3 }]}
+            numberOfLines={1}
+            adjustsFontSizeToFit
+            accessibilityLabel={`Elapsed ${formatScriptTime(view ? view.elapsedCs : 0)} of ${formatScriptTime(lengthCs)}`}
+          >
+            {formatScriptTime(view ? view.elapsedCs : 0)}
+          </Text>
+        </View>
+      ) : (
+        <>
+          <View style={styles.transportHead}>
+            <RunChip view={view} mode={mode} />
+            <Text style={styles.events}>
+              {eventCount} events · {formatScriptTime(lengthCs)}
+            </Text>
+          </View>
+          <View style={styles.clockRow} accessible accessibilityLabel={`Elapsed ${formatScriptTime(view ? view.elapsedCs : 0)} of ${formatScriptTime(lengthCs)}`}>
+            <Text style={[styles.clock, !view && { color: COLORS.text3 }]} numberOfLines={1} adjustsFontSizeToFit>
+              {formatScriptTime(view ? view.elapsedCs : 0)}
+            </Text>
+          </View>
+        </>
+      )}
+      <View style={[styles.track, compact && styles.trackCompact]} accessible accessibilityLabel={`Progress ${Math.round((view?.progress ?? 0) * 100)} percent`}>
         <View style={[styles.trackFill, { width: `${(view?.progress ?? 0) * 100}%`, backgroundColor: fillColor }]} />
         {lengthCs > 0
-          ? script.timeline.map((e) =>
-              e.time === null ? null : (
+          ? groups.map((g, i) =>
+              // Ticks on the script's own clock: only before the first STEP.
+              g.time === null || g.segment > 0 ? null : (
                 <View
-                  key={e.index}
+                  key={g.key}
                   style={[
                     styles.tick,
-                    { left: `${Math.min(99.5, (e.time / lengthCs) * 100)}%` },
-                    eventPhase(e.index, view) === "past" && { backgroundColor: COLORS.white, opacity: 0.8 },
-                    eventPhase(e.index, view) === "next" && styles.tickNext,
+                    { left: `${Math.min(99.5, (g.time / lengthCs) * 100)}%` },
+                    prog?.phases[i] === "past" && { backgroundColor: COLORS.white, opacity: 0.8 },
+                    prog?.phases[i] === "next" && styles.tickNext,
                   ]}
                 />
               ),
             )
           : null}
       </View>
-      <Text style={styles.nextLine} numberOfLines={1}>
-        {next && dueIn !== null
-          ? `Next: ${next.description ?? `ch ${next.channel} cue ${next.cues.join(",")}`} in ${(dueIn / 100).toFixed(1)} s`
-          : view
-            ? "All events done."
-            : otherRunning !== null
-              ? `Script #${otherRunning} is running on the remote.`
-              : supported
-                ? "Not running."
-                : "This bridge firmware does not report show progress."}
-      </Text>
+      {view && prog && groups.length ? <NowNext prog={prog} test={mode === "test"} inventory={inventory} compact={compact} /> : null}
+      {status ? (
+        <Text style={styles.nextLine} numberOfLines={2}>
+          {status}
+        </Text>
+      ) : null}
     </View>
   );
 }
 
-/** Used full screen on phones and beside the script list on iPad. */
-export function ScriptDetailPanel({ id }: { id: number }) {
+/** One fire-together group in the timeline: one line per event, the time on the first. */
+function GroupRow({
+  group,
+  phase,
+  dueLabel,
+  firedIcon,
+  tablet,
+  inventory,
+  rowRef,
+}: {
+  group: CueGroup;
+  phase: GroupPhase;
+  dueLabel: string | null;
+  firedIcon: boolean;
+  tablet: boolean;
+  inventory: readonly InventoryItem[];
+  rowRef: (v: View | null) => void;
+}) {
+  const label = (e: EventMsg, i: number) =>
+    `${i === 0 ? (group.step ? "STEP" : `${formatScriptTime(group.time)}${group.segment > 0 ? " after the STEP" : ""}`) : "same time"}, channel ${e.channel ?? "?"}, cue ${e.cues.join(", ")}${
+      eventName(e, inventory) ? `, ${eventName(e, inventory)}` : ""
+    }`;
+  return (
+    <View
+      ref={rowRef}
+      style={[styles.event, phase === "next" && styles.eventNext, phase === "past" && styles.eventPast]}
+      accessible
+      accessibilityLabel={`${phase === "past" ? "Done: " : phase === "next" ? "Next: " : ""}${group.events.map(label).join("; ")}${dueLabel ? `, ${dueLabel}` : ""}`}
+    >
+      <View style={styles.markCol}>
+        {phase === "past" ? (
+          firedIcon ? <FiredIcon size={20} color={COLORS.fired} /> : <Ionicons name="checkmark-circle" size={20} color={COLORS.text3} />
+        ) : phase === "next" ? (
+          <Ionicons name="radio-button-on" size={20} color={COLORS.accent} />
+        ) : (
+          <Ionicons name="ellipse-outline" size={18} color={COLORS.text3} />
+        )}
+      </View>
+      <View style={styles.groupBody}>
+        {group.events.map((e, i) => {
+          const name = eventName(e, inventory);
+          return (
+            <View key={e.index} style={[styles.eventBody, tablet && styles.eventBodyRow]}>
+              <View style={styles.eventLine}>
+                <Text style={[styles.time, i > 0 && styles.timeSame]}>
+                  {i > 0 ? "" : group.step ? "STEP" : group.segment > 0 && group.time !== null ? `+${(group.time / 100).toFixed(2)} s` : formatScriptTime(group.time)}
+                </Text>
+                <Chip text={`CH ${e.channel ?? "?"}`} size="sm" />
+                <Text style={styles.cues} numberOfLines={1}>
+                  Cue {e.cues.join(", ") || "?"}
+                </Text>
+              </View>
+              {name ? (
+                <Text style={[styles.desc, !tablet && styles.descBelow]} numberOfLines={tablet ? 1 : 2}>
+                  {name}
+                </Text>
+              ) : null}
+            </View>
+          );
+        })}
+      </View>
+      {dueLabel ? <Text style={styles.due}>{dueLabel}</Text> : null}
+    </View>
+  );
+}
+
+/**
+ * Used full screen on phones and beside the script list on iPad. `pinned`
+ * (phones): the banner, clock, cards and controls stay at the top and only
+ * the timeline scrolls below them.
+ */
+export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?: boolean }) {
   const { state } = useBridge();
   const { run } = useCommand();
   const { scripts, loading, error, load } = useScripts();
+  const { lib } = useLibrary();
   const { tablet } = useLayout();
+  const outerScroll = useScrollHostContext();
+  const listScroll = useScrollHost();
+  const scrollHost = pinned ? listScroll.host : outerScroll;
   const status = state.status;
   const running = status?.show?.running === true;
   const now = useNow(running ? 50 : 250);
-  const script = scripts?.find((s) => s.id === id) ?? null;
+  const found = scripts?.find((s) => s.id === id) ?? null;
   const [busy, setBusy] = useState(false);
+  const rowRefs = useRef(new Map<number, View>());
 
   const gate = remoteGate(status, now);
   const showGate = showControlsGate(status, now);
@@ -122,6 +328,27 @@ export function ScriptDetailPanel({ id }: { id: number }) {
   useEffect(() => {
     if (needsLoad) void load();
   }, [needsLoad, load]);
+
+  // The bridge's events; on older firmware (none sent) the library scene of the same name.
+  const { script, source } = useMemo((): { script: Script | null; source: TimelineSource } => {
+    if (!found) return { script: null, source: "none" };
+    if (found.timeline.length) return { script: found, source: "bridge" };
+    const scene = sceneForScript(lib.scenes, found.name);
+    const timeline = scene ? timelineFromScene(scene, found.id) : [];
+    return timeline.length ? { script: { ...found, timeline }, source: "library" } : { script: found, source: "none" };
+  }, [found, lib.scenes]);
+  const groups = useMemo(() => (script ? groupEvents(script.timeline) : []), [script]);
+
+  const view = script && status ? showView(script, status.show, status.receivedAt, now) : null;
+  const elapsedKnown = status?.show?.elapsed_cs !== null && status?.show?.elapsed_cs !== undefined;
+  const prog = view ? showProgress(groups, elapsedKnown ? view.elapsedCs : null, view.nextIndex) : null;
+  const nextKey = prog?.next?.key ?? null;
+
+  // Keep the next event in view while the script runs.
+  useEffect(() => {
+    if (nextKey === null || !scrollHost) return;
+    scrollHost.ensureVisible(rowRefs.current.get(nextKey) ?? null, 24);
+  }, [nextKey, scrollHost]);
 
   const send = async (label: string, cmd: ControlCommand, check?: () => boolean, failNote?: string) => {
     if (busy) return;
@@ -144,7 +371,6 @@ export function ScriptDetailPanel({ id }: { id: number }) {
     );
   }
 
-  const view = status ? showView(script, status.show, status.receivedAt, now) : null;
   const otherRunning =
     running && status?.show?.script !== null && status?.show?.script !== script.id ? (status?.show?.script ?? null) : null;
   const paused = status?.show?.paused === true;
@@ -163,13 +389,72 @@ export function ScriptDetailPanel({ id }: { id: number }) {
         : test
           ? "Hold to rehearse"
           : "Hold to play";
+  const total = script.events;
+  const shown = script.timeline.length;
 
-  return (
+  const timeline = (
+    <Section
+      title={
+        source === "none"
+          ? "Timeline"
+          : `Timeline · ${source === "bridge" && total !== null && total !== shown ? `${shown} of ${total}` : shown} events`
+      }
+      footer={source === "library" ? "Events from the library scene of the same name." : undefined}
+    >
+      {source === "none" ? (
+        <EmptyState
+          compact
+          icon={ScriptIcon}
+          title="No event list"
+          message="The bridge sent no events for this script, and no library scene has its name. Re-read the scripts."
+        />
+      ) : null}
+      {groups.map((g, i) => {
+        const phase: GroupPhase = prog ? prog.phases[i] : "future";
+        const dueLabel =
+          phase !== "next" || !prog
+            ? null
+            : prog.waitingForStep
+              ? "STEP"
+              : prog.nextInCs !== null
+                ? formatSpan(prog.nextInCs)
+                : null;
+        return (
+          <GroupRow
+            key={g.key}
+            group={g}
+            phase={phase}
+            dueLabel={dueLabel}
+            firedIcon={!test && view !== null}
+            tablet={tablet}
+            inventory={lib.inventory}
+            rowRef={(v) => {
+              if (v) rowRefs.current.set(g.key, v);
+              else rowRefs.current.delete(g.key);
+            }}
+          />
+        );
+      })}
+    </Section>
+  );
+
+  const header = (
     <>
-      <FireBanner gate={gate} kind="script" compact />
-      <Transport script={script} view={view} mode={gate.mode} otherRunning={otherRunning} supported={!status || status.show !== null} />
+      <FireBanner gate={gate} kind="script" compact slim={pinned} />
+      <Transport
+        script={script}
+        view={view}
+        mode={gate.mode}
+        otherRunning={otherRunning}
+        supported={!status || status.show !== null}
+        groups={groups}
+        prog={prog}
+        source={source}
+        inventory={lib.inventory}
+        compact={pinned}
+      />
 
-      <View style={styles.controls}>
+      <View style={[styles.controls, pinned && styles.controlsCompact]}>
         <HoldButton
           accessibilityLabel={`${test ? "Rehearse" : "Play"} script ${script.name ?? script.id}${!gate.ok ? `, locked: ${gate.reason}` : ""}`}
           onConfirm={() =>
@@ -183,7 +468,7 @@ export function ScriptDetailPanel({ id }: { id: number }) {
           disabled={playDisabled}
           direction="right"
           fillColor="rgba(255,255,255,0.28)"
-          style={[styles.play, { backgroundColor: gate.ok ? c.main : COLORS.surface2 }, playDisabled && styles.dim]}
+          style={[styles.play, pinned && styles.playCompact, { backgroundColor: gate.ok ? c.main : COLORS.surface2 }, playDisabled && styles.dim]}
           pressedStyle={styles.playPressed}
         >
           {test ? <RehearseIcon size={28} color={COLORS.onColor} /> : <Ionicons name={gate.ok ? "play" : "lock-closed"} size={26} color={gate.ok ? COLORS.onColor : COLORS.text2} />}
@@ -207,51 +492,24 @@ export function ScriptDetailPanel({ id }: { id: number }) {
           <Button label="STOP" icon={StopIcon} variant="danger" onPress={() => send("Stop", stopCommand())} style={styles.flex} />
         </View>
       </View>
+    </>
+  );
 
-      <Section
-        title={`Timeline · ${script.timeline.length}${script.events !== null && script.events !== script.timeline.length ? ` of ${script.events}` : ""} events`}
-      >
-        {script.timeline.length === 0 ? (
-          <EmptyState compact icon={ScriptIcon} title="No events" message="The bridge sent no events for this script. Re-read the scripts." />
-        ) : null}
-        {script.timeline.map((e) => {
-          const phase = eventPhase(e.index, view);
-          const dueIn = phase === "next" && view && e.time !== null ? Math.max(0, e.time - view.elapsedCs) : null;
-          return (
-            <View
-              key={e.index}
-              style={[styles.event, phase === "next" && styles.eventNext, phase === "past" && styles.eventPast]}
-              accessible
-              accessibilityLabel={`${phase === "past" ? "Done: " : phase === "next" ? "Next: " : ""}${formatScriptTime(e.time)}, channel ${e.channel ?? "?"}, cue ${e.cues.join(", ")}${e.description ? `, ${e.description}` : ""}`}
-            >
-              <View style={styles.markCol}>
-                {phase === "past" ? (
-                  test || !view ? <Ionicons name="checkmark-circle" size={20} color={COLORS.text3} /> : <FiredIcon size={20} color={COLORS.fired} />
-                ) : phase === "next" ? (
-                  <Ionicons name="radio-button-on" size={20} color={COLORS.accent} />
-                ) : (
-                  <Ionicons name="ellipse-outline" size={18} color={COLORS.text3} />
-                )}
-              </View>
-              <View style={[styles.eventBody, tablet && styles.eventBodyRow]}>
-                <View style={styles.eventLine}>
-                  <Text style={styles.time}>{e.step ? "STEP" : formatScriptTime(e.time)}</Text>
-                  <Chip text={`CH ${e.channel ?? "?"}`} size="sm" />
-                  <Text style={styles.cues} numberOfLines={1}>
-                    Cue {e.cues.join(", ") || "?"}
-                  </Text>
-                </View>
-                {e.description ? (
-                  <Text style={[styles.desc, !tablet && styles.descBelow]} numberOfLines={tablet ? 1 : 2}>
-                    {e.description}
-                  </Text>
-                ) : null}
-              </View>
-              {dueIn !== null ? <Text style={styles.due}>{(dueIn / 100).toFixed(1)} s</Text> : null}
-            </View>
-          );
-        })}
-      </Section>
+  if (pinned) {
+    return (
+      <View style={styles.pinRoot}>
+        <View style={styles.pinTop}>{header}</View>
+        <ScrollView {...listScroll.props} style={styles.pinList} contentContainerStyle={styles.pinListContent}>
+          <ScrollHostContext.Provider value={listScroll.host}>{timeline}</ScrollHostContext.Provider>
+        </ScrollView>
+      </View>
+    );
+  }
+
+  return (
+    <>
+      {header}
+      {timeline}
     </>
   );
 }
@@ -262,8 +520,17 @@ export default function ScriptDetailScreen({ route, navigation }: Props) {
   const { tablet } = useLayout();
   const script = scripts?.find((s) => s.id === id) ?? null;
   const back = () => (navigation.canGoBack() ? navigation.goBack() : navigation.navigate("ScriptList"));
+  const title = script ? script.name || `Script ${script.id}` : `Script #${id}`;
+  if (!tablet) {
+    // Phones: the transport stays put, only the timeline scrolls.
+    return (
+      <Screen title={title} subtitle={`Script #${id}`} onBack={back} dimWhenStale scroll={false} contentStyle={styles.pinScreen}>
+        <ScriptDetailPanel id={id} pinned />
+      </Screen>
+    );
+  }
   return (
-    <Screen title={script ? script.name || `Script ${script.id}` : `Script #${id}`} subtitle={`Script #${id}`} onBack={back} dimWhenStale maxWidth={tablet ? 900 : undefined}>
+    <Screen title={title} subtitle={`Script #${id}`} onBack={back} dimWhenStale maxWidth={900}>
       <ScriptDetailPanel id={id} />
     </Screen>
   );
@@ -287,6 +554,43 @@ const styles = StyleSheet.create({
   tick: { position: "absolute", top: 3, bottom: 3, width: 2, marginLeft: -1, backgroundColor: COLORS.text3, borderRadius: 1 },
   tickNext: { backgroundColor: COLORS.accent, width: 4, marginLeft: -2, top: 0, bottom: 0 },
   nextLine: { ...TYPE.callout, color: COLORS.text2, ...TYPE.num },
+  nowNext: { flexDirection: "row", flexWrap: "wrap", gap: SPACE.sm },
+  nowNextCompact: { flexWrap: "nowrap" },
+  nnCardCompact: { flexBasis: 0, paddingVertical: SPACE.xs + 2, paddingHorizontal: SPACE.sm + 2, gap: 0 },
+  nnTitleCompact: { ...TYPE.callout, fontWeight: "600" },
+  nnCountCompact: { ...TYPE.caption, fontWeight: "800" },
+  transportCompact: { padding: SPACE.md, gap: SPACE.sm },
+  compactHead: { flexDirection: "row", alignItems: "center", gap: SPACE.sm },
+  compactChip: { gap: SPACE.xs, flex: 1, minWidth: 0, alignItems: "flex-start" },
+  // Fits "00:00.00" beside the chip on a 375 pt phone (adjustsFontSizeToFit does nothing on web).
+  clockCompact: { ...TYPE.numLarge, fontSize: 34, lineHeight: 40, color: COLORS.text, flexShrink: 0, textAlign: "right" },
+  trackCompact: { height: 10, borderRadius: 5 },
+  controlsCompact: { gap: SPACE.xs + 2 },
+  playCompact: { minHeight: 52 },
+  pinScreen: { flex: 1, minHeight: 0, gap: SPACE.sm },
+  pinRoot: { flex: 1, minHeight: 0, gap: SPACE.sm },
+  pinTop: { gap: SPACE.sm },
+  pinList: { flex: 1, minHeight: 0 },
+  pinListContent: { paddingBottom: SPACE.lg },
+  nnCard: {
+    flexGrow: 1,
+    flexBasis: 220,
+    minWidth: 0,
+    gap: 2,
+    backgroundColor: COLORS.surface2,
+    borderRadius: RADIUS.md,
+    paddingVertical: SPACE.sm,
+    paddingHorizontal: SPACE.md,
+    borderWidth: 1,
+    borderColor: "transparent",
+  },
+  nnCardNext: { backgroundColor: COLORS.accentTint, borderColor: `${COLORS.accent}55` },
+  nnHeadRow: { flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: SPACE.sm },
+  nnHead: { ...TYPE.overline, color: COLORS.text3 },
+  nnCount: { ...TYPE.headline, color: COLORS.accent, fontWeight: "800", ...TYPE.num, flexShrink: 1 },
+  nnTitle: { ...TYPE.headline, color: COLORS.text },
+  nnNone: { color: COLORS.text3, fontWeight: "500" },
+  nnMeta: { ...TYPE.caption, color: COLORS.text2, ...TYPE.num },
   controls: { gap: SPACE.sm },
   play: {
     flexDirection: "row",
@@ -306,6 +610,8 @@ const styles = StyleSheet.create({
   eventNext: { backgroundColor: COLORS.accentTint, marginHorizontal: -SPACE.lg, paddingHorizontal: SPACE.lg },
   markCol: { width: 22, alignItems: "center" },
   time: { ...TYPE.headline, color: COLORS.text, ...TYPE.num, width: 84 },
+  timeSame: { color: COLORS.text3 },
+  groupBody: { flex: 1, minWidth: 0, gap: SPACE.xs },
   cues: { ...TYPE.callout, color: COLORS.text, minWidth: 64, ...TYPE.num },
   eventBody: { flex: 1, minWidth: 0 },
   eventBodyRow: { flexDirection: "row", alignItems: "center", gap: SPACE.md },

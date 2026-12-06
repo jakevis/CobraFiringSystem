@@ -1111,18 +1111,19 @@ static void test_fired_decode(void)
     static const uint8_t E1[] = { 0x42, 0x0c, 0x01, 0x01, 0xff, 0, 0, 0, 0, 0, 0, 0 };
     CHECK(cobra_decode_fired(msg_of(&a, E2, sizeof E2), &f) && f.end);
     CHECK(cobra_decode_fired(msg_of(&a, E1, sizeof E1), &f) && f.end && f.width == 1);
-    /* 14-byte form, as the fw 6.1.9 remote answers `6b 00 02` and the 0x6D walk: 1-byte channel. */
+    /* 14-byte form, as the fw 6.1.9 remote answers `6b 00` and the 0x6D walk: 2-byte channel. */
     static const uint8_t B0[] = { 0x42, 0x0e, 0x01, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x52 };
     static const uint8_t BE[] = { 0x42, 0x0e, 0x01, 0x01, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0x51 };
     CHECK(cobra_checksum(B0, 13) == 0x52 && cobra_checksum(BE, 13) == 0x51);
     CHECK(cobra_decode_fired(msg_of(&a, B0, sizeof B0), &f));
-    CHECK(f.width == 1 && f.channel == 0 && !f.end && !f.fired && !f.last);
-    CHECK(cobra_decode_fired(msg_of(&a, BE, sizeof BE), &f) && f.end && f.width == 1);   /* not "channel 65280" */
-    /* Masks at the documented offsets shifted for the 1-byte channel (unconfirmed): channel 5, cues 1 and 18
-       fired, cue 18 last; raw[11-12] ignored. */
-    static const uint8_t B5[] = { 0x42, 0x0e, 0x01, 0x01, 0x05, 0x01, 0x00, 0x20, 0x00, 0x00, 0x20, 0x7f, 0x7f, 0 };
-    CHECK(cobra_decode_fired(msg_of(&a, B5, sizeof B5), &f));
-    CHECK(f.width == 1 && f.channel == 5 && !f.end && f.fired == (1u | 1u << 17) && f.last == 1u << 17);
+    CHECK(f.width == 2 && f.channel == 0 && !f.end && !f.fired && !f.last);
+    CHECK(cobra_decode_fired(msg_of(&a, BE, sizeof BE), &f) && f.end);   /* not "channel 65280" */
+    /* The real reply to `6b 02` on fw 6.1.9 after cue 10 (from the bridge, TEST) and cue 15 (from the remote's own
+       buttons) were fired on channel 2 (2026-12-05): channel 2, fired 10, 11 and 15, last fired 15. */
+    static const uint8_t REAL[] = { 0x42, 0x0e, 0x01, 0x01, 0x00, 0x02, 0x00, 0x18, 0x04, 0x00, 0x00, 0x04, 0x00, 0x74 };
+    CHECK(cobra_checksum(REAL, 13) == 0x74);
+    CHECK(cobra_decode_fired(msg_of(&a, REAL, sizeof REAL), &f));
+    CHECK(f.width == 2 && f.channel == 2 && !f.end && f.fired == (1u << 9 | 1u << 10 | 1u << 14) && f.last == 1u << 14);
     /* 2-byte layout: 0xFF in the first channel byte is an end marker too. */
     static const uint8_t E3[] = { 0x42, 0x0d, 0x01, 0x01, 0xff, 0x00, 0, 0, 0, 0, 0, 0, 0 };
     CHECK(cobra_decode_fired(msg_of(&a, E3, sizeof E3), &f) && f.end);
@@ -1153,6 +1154,54 @@ static void test_fired_decode(void)
         cobra_fired_merge(&t, &x, 50);
     }
     CHECK(t.n == COBRA_FIRED_MAX && t.refused == 2);
+}
+
+/* Fired this session: marks, reads (the remote is the truth), pending window, sources, room. */
+static void test_shots(void)
+{
+    static cobra_shots_t t;
+    cobra_shots_clear(&t);
+    const uint32_t C10 = 1u << 9, C11 = 1u << 10, C15 = 1u << 14;
+    /* The app fires cue 10 on channel 2 at 1 s: pending. */
+    CHECK(cobra_shots_mark(&t, 2, C10, COBRA_SHOT_APP, 1000) == 1);
+    CHECK(t.n == 1 && t.ch[0].channel == 2 && t.ch[0].mask == C10 && !t.ch[0].confirmed && !t.ch[0].read_ms);
+    CHECK(t.ch[0].src[9] == COBRA_SHOT_APP && t.ch[0].t_ms[9] == 1000 && cobra_shots_count(&t) == 1);
+    /* Marked again: unchanged (keeps the first source and time). Bits above cue 18 are ignored. */
+    CHECK(cobra_shots_mark(&t, 2, C10 | 1u << 20, COBRA_SHOT_SCRIPT, 1500) == 0 && t.ch[0].src[9] == COBRA_SHOT_APP);
+    /* A read 0.5 s later that does not list it yet: still pending, kept. */
+    CHECK(!cobra_shots_read(&t, 2, 0, COBRA_SHOT_REMOTE, 1500) && t.ch[0].mask == C10 && t.ch[0].read_ms == 1500);
+    /* The real read (the frame in test_fired_decode): 10, 11, 15. 10 confirmed (still "app"), 11 and 15 new
+       ("remote", first seen now). */
+    CHECK(cobra_shots_read(&t, 2, C10 | C11 | C15, COBRA_SHOT_REMOTE, 2000));
+    CHECK(t.ch[0].mask == (C10 | C11 | C15) && t.ch[0].confirmed == t.ch[0].mask);
+    CHECK(t.ch[0].src[9] == COBRA_SHOT_APP && t.ch[0].t_ms[9] == 1000);
+    CHECK(t.ch[0].src[10] == COBRA_SHOT_REMOTE && t.ch[0].src[14] == COBRA_SHOT_REMOTE && t.ch[0].t_ms[14] == 2000);
+    CHECK(!cobra_shots_read(&t, 2, C10 | C11 | C15, COBRA_SHOT_REMOTE, 7000));   /* same again: no change */
+    /* The remote no longer lists 11 (its record is the truth): dropped although confirmed before. */
+    CHECK(cobra_shots_read(&t, 2, C10 | C15, COBRA_SHOT_REMOTE, 8000) && t.ch[0].mask == (C10 | C15));
+    CHECK(t.ch[0].src[10] == 0 && cobra_shots_count(&t) == 2);
+    /* A mark the remote never confirms is dropped by the first read COBRA_SHOT_PENDING_MS after it. */
+    CHECK(cobra_shots_mark(&t, 2, 1u, COBRA_SHOT_SCRIPT, 10000) == 1);
+    CHECK(!cobra_shots_read(&t, 2, C10 | C15, COBRA_SHOT_REMOTE, 10000 + COBRA_SHOT_PENDING_MS - 1) &&
+          (t.ch[0].mask & 1u));
+    CHECK(cobra_shots_read(&t, 2, C10 | C15, COBRA_SHOT_REMOTE, 10000 + COBRA_SHOT_PENDING_MS) &&
+          !(t.ch[0].mask & 1u));
+    /* An empty read (after a remote restart) removes the channel; a read of an unknown channel with nothing
+       fired adds nothing. */
+    CHECK(cobra_shots_read(&t, 2, 0, COBRA_SHOT_REMOTE, 20000) && t.n == 0);
+    CHECK(!cobra_shots_read(&t, 5, 0, COBRA_SHOT_REMOTE, 20000) && t.n == 0);
+    /* Sorted by channel; a read adds a channel too; the source is the caller's choice. */
+    CHECK(cobra_shots_mark(&t, 9, 1u << 17, COBRA_SHOT_APP, 1) == 1);
+    CHECK(cobra_shots_read(&t, 0, 3u, COBRA_SHOT_SCRIPT, 2) && t.n == 2 && t.ch[0].channel == 0 && t.ch[1].channel == 9);
+    CHECK(t.ch[0].src[0] == COBRA_SHOT_SCRIPT && t.ch[0].src[1] == COBRA_SHOT_SCRIPT && cobra_shots_count(&t) == 3);
+    CHECK(!strcmp(cobra_shot_src_name(COBRA_SHOT_APP), "app") && !strcmp(cobra_shot_src_name(COBRA_SHOT_REMOTE), "remote") &&
+          !strcmp(cobra_shot_src_name(COBRA_SHOT_SCRIPT), "script") && !strcmp(cobra_shot_src_name(0), "?"));
+    /* Full: further channels are refused and counted per cue. */
+    for (uint16_t c = 100; c < 100 + COBRA_SHOT_CHANNELS; c++) cobra_shots_mark(&t, c, 1u, COBRA_SHOT_APP, 3);
+    CHECK(t.n == COBRA_SHOT_CHANNELS && t.refused == 2);
+    CHECK(cobra_shots_read(&t, 0, 0, COBRA_SHOT_REMOTE, 4) && t.n == COBRA_SHOT_CHANNELS - 1);
+    cobra_shots_clear(&t);
+    CHECK(t.n == 0 && !t.refused && cobra_shots_count(&t) == 0);
 }
 
 static void test_scripts(void)
@@ -1202,14 +1251,36 @@ static void test_scripts(void)
     CHECK(cobra_scripts_find(&ix, 14) == 7 && cobra_scripts_find(&ix, 99) == -1);
     sh.end = true;
     CHECK(cobra_scripts_add(&ix, &sh) == -1);
+    /* Per-script blocks: the store itself is small (one 8 x 200 block, about 70 KB, never fitted on the
+       bridge's heap, so no event was kept), and one block is at most 200 entries. */
+    CHECK(sizeof(cobra_script_events_t) < 256);
+    CHECK(cobra_script_events_cap(0) == 1 && cobra_script_events_cap(6) == 6 &&
+          cobra_script_events_cap(60000) == COBRA_SCRIPT_EVENTS_MAX);
+    CHECK(sizeof(cobra_script_event_t) * cobra_script_events_cap(65535) <= 16 * 1024);
+    static cobra_script_event_t block3[COBRA_SCRIPT_EVENTS_MAX];
+    ev.e[3] = block3;
+    ev.cap[3] = COBRA_SCRIPT_EVENTS_MAX;
     int kept = 0;
     for (int k = 0; k < COBRA_SCRIPT_EVENTS_MAX + 5; k++) {
         e.index = (uint16_t)k;
         kept += cobra_scripts_add_event(&ix, &ev, 3, &e);
     }
     CHECK(kept == COBRA_SCRIPT_EVENTS_MAX && ix.s[3].stored == COBRA_SCRIPT_EVENTS_MAX && ix.s[3].events_truncated);
-    CHECK(ev.e[3][199].index == 199 && !ix.s[2].events_truncated);
-    CHECK(cobra_scripts_add_event(&ix, NULL, 2, &e) && ix.s[2].stored == 1);   /* header-only store */
+    CHECK(ev.e[3][199].index == 199 && ev.n[3] == COBRA_SCRIPT_EVENTS_MAX && !ix.s[3].events_lost);
+    CHECK(!ix.s[2].events_truncated);
+    CHECK(cobra_scripts_add_event(&ix, NULL, 2, &e) && ix.s[2].stored == 1);   /* count-only store */
+    CHECK(!ix.s[2].events_lost);
+    /* No block for slot 1 (no memory): counted, not kept, and said so. */
+    CHECK(cobra_scripts_add_event(&ix, &ev, 1, &e) && ix.s[1].stored == 1 && ev.n[1] == 0 && ix.s[1].events_lost);
+    /* A block smaller than the events that arrive: the rest are lost, not written past it. */
+    static cobra_script_event_t block0[2];
+    ev.e[0] = block0;
+    ev.cap[0] = 2;
+    for (int k = 0; k < 3; k++) {
+        e.index = (uint16_t)(10 + k);
+        CHECK(cobra_scripts_add_event(&ix, &ev, 0, &e));
+    }
+    CHECK(ev.n[0] == 2 && block0[1].index == 11 && ix.s[0].stored == 3 && ix.s[0].events_lost);
     CHECK(!cobra_scripts_add_event(&ix, &ev, 8, &e) && !cobra_scripts_add_event(&ix, &ev, -1, &e));
 
     /* Group name. */
@@ -1250,6 +1321,7 @@ int main(void)
     test_added_messages();
     test_firmware_gate();
     test_fired_decode();
+    test_shots();
     test_progress_decode();
     test_scripts();
 

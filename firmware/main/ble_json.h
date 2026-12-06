@@ -41,6 +41,13 @@ size_t blej_module(char *out, size_t cap, const cobra_module_entry_t *e, uint32_
 size_t blej_modules_end(char *out, size_t cap, const cobra_module_table_t *t);
 /* {"t":"fired","channel":2,"fired":[1,18],"last":[1],"heard_ms":...} (cues 1-based) */
 size_t blej_fired(char *out, size_t cap, const cobra_fired_entry_t *e, uint32_t now_ms, bool cmp);
+/* Fired this session (s->shots), always sent: {"t":"fired_session","channels":1,"cues":3,"refused":0,
+   "cleared":"remote reconnected","cleared_ago_ms":...}. cmp leaves out cleared_ago_ms. */
+size_t blej_fired_session(char *out, size_t cap, const bridge_state_t *s, uint32_t now_ms, bool cmp);
+/* One per channel in s->shots: {"t":"fired_cues","channel":2,"cues":[10,15],"ago_ms":[...],"app":[10],
+   "remote":[15],"script":[],"pending":[],"read_ms":...|null}. ago_ms per cue, in the order of cues; pending =
+   marked by the bridge, not yet listed by a read of the remote. cmp leaves out ago_ms and read_ms. */
+size_t blej_fired_cues(char *out, size_t cap, const cobra_shot_ch_t *c, uint32_t now_ms, bool cmp);
 /* {"t":"show","running":true,"script":0,"elapsed_cs":483,"next_event":3,"age_ms":40,"count":48,"raw":"46 13 .."}
    Script progress from the 0x46 frames; running = one within SHOW_RUNNING_MS. cmp leaves out age_ms and count. */
 size_t blej_show(char *out, size_t cap, const show_status_t *sh, uint32_t now_ms, bool cmp);

@@ -289,6 +289,56 @@ size_t blej_fired(char *out, size_t cap, const cobra_fired_entry_t *e, uint32_t 
     return jb_end(&b);
 }
 
+size_t blej_fired_session(char *out, size_t cap, const bridge_state_t *s, uint32_t now_ms, bool cmp)
+{
+    jb_t b;
+    jb_init(&b, out, cap);
+    jb_fmt(&b, "{\"t\":\"fired_session\",\"channels\":%u,\"cues\":%u,\"refused\":%" PRIu32 ",\"cleared\":",
+           s->shots.n, cobra_shots_count(&s->shots), s->shots.refused);
+    jb_str_n(&b, s->shots_cleared, sizeof(s->shots_cleared));
+    if (!cmp) jb_fmt(&b, ",\"cleared_ago_ms\":%" PRIu32, now_ms - s->shots_cleared_ms);
+    jb_ch(&b, '}');
+    return jb_end(&b);
+}
+
+static void jb_src_cues(jb_t *b, const char *name, const cobra_shot_ch_t *c, uint8_t src)
+{
+    uint32_t m = 0;
+    for (unsigned k = 0; k < COBRA_SHOT_CUES; k++)
+        if ((c->mask & (1u << k)) && c->src[k] == src) m |= 1u << k;
+    jb_fmt(b, ",\"%s\":", name);
+    jb_cues(b, m);
+}
+
+size_t blej_fired_cues(char *out, size_t cap, const cobra_shot_ch_t *c, uint32_t now_ms, bool cmp)
+{
+    jb_t b;
+    jb_init(&b, out, cap);
+    jb_fmt(&b, "{\"t\":\"fired_cues\",\"channel\":%u,\"cues\":", c->channel);
+    jb_cues(&b, c->mask);
+    if (!cmp) {
+        jb_fmt(&b, ",\"ago_ms\":[");
+        bool first = true;
+        for (unsigned k = 0; k < COBRA_SHOT_CUES; k++) {
+            if (!(c->mask & (1u << k))) continue;
+            jb_fmt(&b, "%s%" PRIu32, first ? "" : ",", now_ms - c->t_ms[k]);
+            first = false;
+        }
+        jb_ch(&b, ']');
+    }
+    jb_src_cues(&b, "app", c, COBRA_SHOT_APP);
+    jb_src_cues(&b, "remote", c, COBRA_SHOT_REMOTE);
+    jb_src_cues(&b, "script", c, COBRA_SHOT_SCRIPT);
+    jb_fmt(&b, ",\"pending\":");
+    jb_cues(&b, c->mask & ~c->confirmed);
+    if (!cmp) {
+        if (c->read_ms) jb_fmt(&b, ",\"read_ms\":%" PRIu32, now_ms - c->read_ms);
+        else jb_fmt(&b, ",\"read_ms\":null");
+    }
+    jb_ch(&b, '}');
+    return jb_end(&b);
+}
+
 size_t blej_script(char *out, size_t cap, const cobra_script_info_t *si)
 {
     const cobra_script_hdr_t *h = &si->hdr;
@@ -300,8 +350,8 @@ size_t blej_script(char *out, size_t cap, const cobra_script_info_t *si)
     if (h->button1 >= 0) jb_fmt(&b, "%d", h->button1 + 1); else jb_fmt(&b, "null");
     jb_fmt(&b, ",\"button2_raw\":%d,\"events\":%u,\"length_cs\":%" PRIu32 ",\"step\":%s,\"timecode\":%u",
            h->button2, h->events, h->length_cs, h->step ? "true" : "false", h->timecode);
-    jb_fmt(&b, ",\"stored\":%u,\"events_truncated\":%s,\"groups\":[", si->stored,
-           si->events_truncated ? "true" : "false");
+    jb_fmt(&b, ",\"stored\":%u,\"events_truncated\":%s,\"events_lost\":%s,\"groups\":[", si->stored,
+           si->events_truncated ? "true" : "false", si->events_lost ? "true" : "false");
     bool cut = false;
     for (unsigned g = 0; g < si->n_groups && g < COBRA_SCRIPT_GROUPS; g++) {
         /* Worst case (every character escaped) a full set does not fit in one line: stop before it would. */

@@ -285,7 +285,18 @@ function HeroStat({ label, value }: { label: string; value: string | number }) {
  * The state of the fire / play controls, impossible to confuse at a glance:
  * TEST FIRE (blue, flask), LIVE (red, warning), LOCKED (grey, lock).
  */
-export function FireBanner({ gate, kind, compact }: { gate: FireGate; kind: "fire" | "script"; compact?: boolean }) {
+/** `slim`: one line (word and a short line), for screens that pin it above a scrolling list on phones. */
+export function FireBanner({
+  gate,
+  kind,
+  compact,
+  slim,
+}: {
+  gate: FireGate;
+  kind: "fire" | "script";
+  compact?: boolean;
+  slim?: boolean;
+}) {
   const c = modeColors(gate.ok ? gate.mode : null);
   let word: string;
   let line: string;
@@ -305,6 +316,24 @@ export function FireBanner({ gate, kind, compact }: { gate: FireGate; kind: "fir
     word = "LIVE";
     line = kind === "fire" ? "ARMED: holding a cue fires it." : "ARMED: playing the script fires it.";
     icon = "warning";
+  }
+  if (slim) {
+    const short = !gate.ok ? gate.reason : gate.mode === "test" ? "nothing fires" : kind === "fire" ? "holding a cue fires it" : "playing fires it";
+    return (
+      <View
+        style={[styles.bannerSlim, { backgroundColor: gate.ok ? c.deep : COLORS.surface2, borderColor: gate.ok ? c.main : COLORS.hairline }]}
+        accessible
+        accessibilityRole="summary"
+        accessibilityLiveRegion="polite"
+        accessibilityLabel={`${word}. ${line}`}
+      >
+        <Glyph icon={icon} size={18} color={gate.ok ? c.text : COLORS.text2} />
+        <Text style={[styles.bannerWordSlim, { color: gate.ok ? c.text : COLORS.text2 }]}>{word}</Text>
+        <Text style={styles.bannerLineSlim} numberOfLines={1}>
+          {short}
+        </Text>
+      </View>
+    );
   }
   return (
     <LinearGradient
@@ -455,6 +484,17 @@ const styles = StyleSheet.create({
     minHeight: 72,
   },
   bannerCompact: { minHeight: 60, paddingVertical: SPACE.sm, paddingHorizontal: SPACE.md },
+  bannerSlim: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: SPACE.sm,
+    minHeight: 36,
+    paddingHorizontal: SPACE.md,
+    borderRadius: RADIUS.md,
+    borderWidth: 1,
+  },
+  bannerWordSlim: { fontSize: 14, lineHeight: 18, fontWeight: "900", letterSpacing: 1.2 },
+  bannerLineSlim: { ...TYPE.caption, color: COLORS.text, opacity: 0.9, flex: 1, minWidth: 0 },
   bannerIcon: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center" },
   bannerTexts: { flex: 1, minWidth: 0 },
   bannerWord: { fontSize: 22, lineHeight: 26, fontWeight: "900", letterSpacing: 1.5 },

@@ -21,7 +21,9 @@ import { eventPhase, formatScriptTime, scriptLengthCs, scriptsFromText, showView
 import {
   cueState,
   channelContinuity,
+  firedDetails,
   firedOnChannel,
+  lastFiredOnChannel,
   moduleChannels,
   parseStatus,
   statusFromMessages,
@@ -30,6 +32,7 @@ import {
 import { baseUrlFor, fallbackAddress, isNameAddress, splitBase, usableIp } from "../src/lib/address";
 import { bridgeReducer, flashingCues, FLASH_MS, initialBridgeState } from "../src/lib/bridgeState";
 import { HoldTracker, insideBounds } from "../src/lib/hold";
+import { checkRestart, csvScripts } from "../src/lib/remoteRestart";
 import { canFire, remoteGate, showControlsGate, STALE_MS } from "../src/lib/safety";
 
 let pass = 0;
@@ -345,6 +348,70 @@ check("no fallback without ip", fallbackAddress("cobra-bridge.local", null, "cob
 check("fired beats continuity", cueState(1, new Set([1]), new Set([1]), new Set()), "fired");
 check("firing beats fired", cueState(1, new Set([1]), new Set([1]), new Set([1])), "firing");
 check("continuity only", cueState(2, new Set([2]), new Set([1]), new Set()), "continuity");
+check("last fired beats fired", cueState(15, new Set(), new Set([10, 15]), new Set(), new Set([15])), "last");
+check("last needs fired", cueState(3, new Set(), new Set([10]), new Set(), new Set([3])), "none");
+check("needed: no continuity, not fired", cueState(18, new Set([1]), new Set(), new Set(), new Set(), new Set([18])), "needed");
+check("needed with continuity is continuity", cueState(1, new Set([1]), new Set(), new Set(), new Set(), new Set([1])), "continuity");
+
+// Fired this session (fired_session / fired_cues), as the real bridge sent it on 2026-12-05.
+{
+  const text = [
+    '{"t":"fired","channel":2,"fired":[10,11,12,15],"last":[12],"heard_ms":2484}',
+    '{"t":"fired_session","channels":1,"cues":4,"refused":0,"cleared":"boot","cleared_ago_ms":59790}',
+    '{"t":"fired_cues","channel":2,"cues":[10,11,12,15],"ago_ms":[50464,50464,4031,50464],"app":[12],"remote":[10,11,15],"script":[],"pending":[],"read_ms":2484}',
+  ].join("\n");
+  const st = parseStatus(text, 1000);
+  check("session: reports fired", st.reportsFired, true);
+  check("session: cleared", st.firedSession?.cleared, "boot");
+  check("session: fired on ch 2", [...firedOnChannel(st, 2)], [10, 11, 12, 15]);
+  check("session: last fired", [...lastFiredOnChannel(st, 2)], [12]);
+  check("session: details", firedDetails(st, 2).map((f) => [f.cue, f.source, f.agoMs, f.pending]), [
+    [10, "remote", 50464, false],
+    [11, "remote", 50464, false],
+    [12, "app", 4031, false],
+    [15, "remote", 50464, false],
+  ]);
+  check("session: other channel empty", [...firedOnChannel(st, 3)], []);
+  // A pending app fire not yet in the remote's record shows fired (not last).
+  const pend = parseStatus(
+    [
+      '{"t":"fired","channel":2,"fired":[],"last":[],"heard_ms":100}',
+      '{"t":"fired_session","channels":1,"cues":1,"refused":0,"cleared":"reboot_remote","cleared_ago_ms":100}',
+      '{"t":"fired_cues","channel":2,"cues":[10],"ago_ms":[50],"app":[10],"remote":[],"script":[],"pending":[10],"read_ms":null}',
+    ].join("\n"),
+    1000,
+  );
+  check("session: pending fired", [...firedOnChannel(pend, 2)], [10]);
+  check("session: pending not last", [...lastFiredOnChannel(pend, 2)], []);
+  check("session: pending detail", firedDetails(pend, 2)[0], { cue: 10, source: "app", agoMs: 50, pending: true });
+  // Header with no channels: nothing fired, even if an old fired line lingers.
+  const cleared = parseStatus(
+    ['{"t":"fired","channel":2,"fired":[10],"last":[10]}', '{"t":"fired_session","channels":0,"cues":0,"cleared":"remote reconnected"}'].join("\n"),
+    1000,
+  );
+  check("session: cleared means none", [...firedOnChannel(cleared, 2)], []);
+}
+
+// ---------------------------------------------------------------- Restart remote guard (stored CSV vs the remote)
+{
+  const csv = "0,2,,0,,Opener\r\n00:00:01.00,2,1,a\r\n00:00:02.50,2,2,b\r\n0,24,,0,,Finale\r\nSTEP,2,3\r\n1.5,2,4\r\nend\r\n";
+  check("restart: csv scripts", csvScripts(csv), [
+    { name: "Opener", events: 2 },
+    { name: "Finale", events: 2 },
+  ]);
+  const same = [
+    { name: "Opener", events: 2 },
+    { name: "Finale", events: 2 },
+  ];
+  check("restart: same scripts ok", checkRestart(same, csv), { ok: true, scripts: 2 });
+  check("restart: no csv refused", checkRestart(same, null).ok, false);
+  check("restart: scripts not read refused", checkRestart(null, csv).ok, false);
+  check("restart: other count refused", checkRestart(same.slice(0, 1), csv).ok, false);
+  check("restart: other name refused", checkRestart([same[0], { name: "Finale 2", events: 2 }], csv).ok, false);
+  check("restart: other events refused", checkRestart([same[0], { name: "Finale", events: 3 }], csv).ok, false);
+  check("restart: unknown events refused", checkRestart([same[0], { name: "Finale", events: null }], csv).ok, false);
+  check("restart: empty csv refused", checkRestart([], "end\r\n").ok, false);
+}
 
 // ---------------------------------------------------------------- transport: one send, never retried
 

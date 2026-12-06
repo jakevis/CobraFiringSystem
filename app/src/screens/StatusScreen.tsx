@@ -3,10 +3,11 @@
  * modules, and the tools. Phone: one column of grouped sections. iPad: a
  * dashboard of tiles.
  */
-import { ReactNode, useState } from "react";
+import { ReactNode, useEffect, useMemo, useState } from "react";
 import { RefreshControl, StyleSheet, Text, View } from "react-native";
 
 import { refreshCommand } from "../api/commands";
+import { LibraryClient } from "../api/library";
 import { bridgeProblem, ModeHero } from "../components/BridgeBits";
 import { BridgeIcon, ContinuityIcon, KeyArmIcon, ModuleIcon, RefreshModulesIcon, RemoteIcon, RestartIcon, SignalIcon } from "../components/icons";
 import { Screen, useOpenSettings } from "../components/Screen";
@@ -15,7 +16,9 @@ import { useBridge } from "../hooks/useBridge";
 import { useCommand } from "../hooks/useCommand";
 import { useLayout } from "../hooks/useLayout";
 import { useNow } from "../hooks/useNow";
+import { useScripts } from "../hooks/useScripts";
 import { formatAge, formatLevel, formatUptime } from "../lib/format";
+import { checkRestart, RestartCheck } from "../lib/remoteRestart";
 import { STALE_MS } from "../lib/safety";
 import { COLORS, SPACE, TYPE } from "../theme";
 
@@ -26,6 +29,68 @@ const USB_WORDS: Record<string, string> = {
   reenumerating: "Re-connecting",
   error: "USB error",
 };
+
+/**
+ * Restart remote progress (lib/remoteRestart.ts): sent -> the bridge restarts into drive mode and the
+ * remote reloads its show (status gone, or USB not open) -> the bridge is back in bridge mode with the
+ * remote open, having restarted since the request (its uptime is shorter than the time since).
+ */
+type RemoteRestart =
+  | { phase: "sending" }
+  | { phase: "waiting"; at: number }
+  | { phase: "offline"; at: number }
+  | { phase: "back"; at: number; backAt: number }
+  | { phase: "late"; at: number }
+  | { phase: "failed"; why: string };
+
+const RESTART_CONFIRM =
+  "Resets the remote's lights and fired cues. The remote restarts and reloads its show from the bridge; back in about 30 s.";
+const RESTART_LATE_MS = 90000; // verified at about 26-30 s; the drive gives up after 180 s
+
+interface RestartSeen {
+  /** A status received recently. */
+  fresh: boolean;
+  usb: string | null;
+  upMs: number | null;
+  receivedAt: number | null;
+}
+
+function advanceRestart(r: RemoteRestart | null, seen: RestartSeen, now: number): RemoteRestart | null {
+  if (!r || r.phase === "sending" || r.phase === "back" || r.phase === "failed") return r;
+  const restarted =
+    seen.fresh && seen.usb === "open" && seen.upMs !== null && seen.receivedAt !== null && seen.upMs + 500 < seen.receivedAt - r.at;
+  if (restarted) return { phase: "back", at: r.at, backAt: seen.receivedAt ?? now };
+  if (r.phase === "waiting" && (!seen.fresh || seen.usb !== "open")) return { phase: "offline", at: r.at };
+  if (r.phase !== "late" && now - r.at > RESTART_LATE_MS) return { phase: "late", at: r.at };
+  return r;
+}
+
+function restartLine(r: RemoteRestart, now: number, scripts: number | null): { text: string; tone: string } {
+  switch (r.phase) {
+    case "sending":
+      return { text: "Checking the bridge's copy of the show, then sending the restart…", tone: COLORS.text2 };
+    case "waiting":
+    case "offline":
+      return {
+        text: `Remote restarting and reloading its show from the bridge (${Math.round((now - r.at) / 1000)} s)…`,
+        tone: COLORS.warningText,
+      };
+    case "back":
+      return {
+        text:
+          `Remote back after ${Math.round((r.backAt - r.at) / 1000)} s. Lights and fired cues reset.` +
+          (scripts !== null ? ` ${scripts} script${scripts === 1 ? "" : "s"} on the remote.` : ""),
+        tone: COLORS.continuityText,
+      };
+    case "late":
+      return {
+        text: "The remote is not back after 90 s. If the bridge is back but the remote is not, switch the remote off and on at its power button.",
+        tone: COLORS.warningText,
+      };
+    case "failed":
+      return { text: `Restart not sent: ${r.why}`, tone: COLORS.warningText };
+  }
+}
 
 function Stat({ label, value, tone, half }: { label: string; value: string | number; tone?: string; half?: boolean }) {
   return (
@@ -41,7 +106,7 @@ function Stat({ label, value, tone, half }: { label: string; value: string | num
 }
 
 export default function StatusScreen() {
-  const { state, refreshNow } = useBridge();
+  const { state, refreshNow, transport } = useBridge();
   const { run, restart } = useCommand();
   const { tablet, wide } = useLayout();
   const now = useNow(500);
@@ -49,6 +114,11 @@ export default function StatusScreen() {
   const [pulling, setPulling] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [restarting, setRestarting] = useState(false);
+  const [remoteRestart, setRemoteRestart] = useState<RemoteRestart | null>(null);
+  const [restartArmed, setRestartArmed] = useState(false);
+  const [restartCheck, setRestartCheck] = useState<RestartCheck | null>(null);
+  const { scripts, load: loadScripts } = useScripts();
+  const client = useMemo(() => new LibraryClient(transport.label), [transport]);
 
   const s = state.status;
   const stale = !s || now - s.receivedAt > STALE_MS;
@@ -78,6 +148,57 @@ export default function StatusScreen() {
       setRestarting(false);
     }
   };
+
+  // Restart remote reloads the bridge's stored CSV onto the remote: offer it only when that copy holds
+  // the remote's current scripts. Checked when the scripts are (re)loaded, and again just before sending.
+  useEffect(() => {
+    if (scripts === null) void loadScripts();
+  }, [scripts, loadScripts]);
+  useEffect(() => {
+    let live = true;
+    client
+      .getCsv()
+      .then((csv) => live && setRestartCheck(checkRestart(scripts, csv)))
+      .catch((e: unknown) => live && setRestartCheck({ ok: false, why: `Cannot read the bridge's copy of the show: ${e instanceof Error ? e.message : String(e)}` }));
+    return () => {
+      live = false;
+    };
+  }, [client, scripts]);
+
+  const onRestartRemote = async () => {
+    setRemoteRestart({ phase: "sending" });
+    try {
+      const [fresh, csv] = await Promise.all([transport.getScripts(), client.getCsv()]);
+      const check = checkRestart(fresh, csv);
+      setRestartCheck(check);
+      if (!check.ok) return setRemoteRestart({ phase: "failed", why: check.why });
+      const reply = await client.restartRemoteViaDrive();
+      setRemoteRestart(reply.ok ? { phase: "waiting", at: Date.now() } : { phase: "failed", why: reply.error ?? "error" });
+    } catch (e) {
+      setRemoteRestart({ phase: "failed", why: e instanceof Error ? e.message : String(e) });
+    }
+  };
+
+  // Follow the restart from the latest status and the clock (worked out while rendering).
+  const advanced = advanceRestart(
+    remoteRestart,
+    {
+      fresh: !!s && now - s.receivedAt <= STALE_MS,
+      usb: s?.bridge?.usb ?? null,
+      upMs: s?.bridge?.up_ms ?? null,
+      receivedAt: s?.receivedAt ?? null,
+    },
+    now,
+  );
+  if (advanced !== remoteRestart) setRemoteRestart(advanced);
+  const backAt = remoteRestart?.phase === "back" ? remoteRestart.backAt : null;
+  useEffect(() => {
+    if (backAt === null) return;
+    // the bridge reads the scripts again after reconnecting: give it a few seconds, then count them
+    const t = setTimeout(() => void loadScripts(), 5000);
+    return () => clearTimeout(t);
+  }, [backAt, loadScripts]);
+  const restartBusy = remoteRestart !== null && (remoteRestart.phase === "sending" || remoteRestart.phase === "waiting" || remoteRestart.phase === "offline");
 
   const refresh = <RefreshControl refreshing={pulling} onRefresh={onPull} tintColor={COLORS.text2} />;
 
@@ -147,9 +268,35 @@ export default function StatusScreen() {
         style={tablet ? styles.flex : undefined}
         accessibilityHint="Restarts the bridge; it is back in a few seconds. Tap twice."
       />
+      <ConfirmButton
+        label="Restart remote"
+        confirmLabel="Tap again to restart"
+        icon={RemoteIcon}
+        onConfirm={onRestartRemote}
+        onArmedChange={setRestartArmed}
+        loading={restartBusy}
+        disabled={!restartBusy && (!usbOk || !restartCheck?.ok)}
+        style={tablet ? styles.flex : undefined}
+        accessibilityHint={`${RESTART_CONFIRM} Tap twice.`}
+      />
     </View>
   );
-  const toolsNote = "Restart bridge: tap, then tap again within 4 s. Neither is resent automatically.";
+  const restartInfo = restartArmed
+    ? { text: RESTART_CONFIRM, tone: COLORS.warningText }
+    : remoteRestart && !(remoteRestart.phase === "back" && now - remoteRestart.backAt > 120000)
+      ? restartLine(remoteRestart, now, remoteRestart.phase === "back" ? (scripts?.length ?? null) : null)
+      : restartCheck && !restartCheck.ok && usbOk
+        ? { text: `Restart remote is off: ${restartCheck.why}`, tone: COLORS.text2 }
+        : null;
+  const toolsNote =
+    "Restart remote resets the remote's lights and fired cues: the remote restarts and reloads its show from the bridge's copy, " +
+    "so it is offered only when that copy matches the scripts on the remote. " +
+    "Restart bridge and Restart remote: tap, then tap again within 4 s. Nothing is resent automatically.";
+  const restartText = restartInfo ? (
+    <Text style={[styles.restartLine, { color: restartInfo.tone }]} accessibilityLiveRegion="polite">
+      {restartInfo.text}
+    </Text>
+  ) : null;
 
   if (!tablet) {
     return (
@@ -162,7 +309,10 @@ export default function StatusScreen() {
         <Section title="Bridge">{bridgeRows}</Section>
         <Section title="Network">{netRows}</Section>
         <Section title="Tools" footer={toolsNote}>
-          <SectionBlock>{tools}</SectionBlock>
+          <SectionBlock>
+            {tools}
+            {restartText}
+          </SectionBlock>
         </Section>
       </Screen>
     );
@@ -207,6 +357,7 @@ export default function StatusScreen() {
           "construct-outline",
           <>
             {tools}
+            {restartText}
             <Text style={styles.note}>{toolsNote}</Text>
           </>,
         )}
@@ -227,4 +378,5 @@ const styles = StyleSheet.create({
   tools: { gap: SPACE.sm },
   toolsRow: { flexDirection: "row" },
   note: { ...TYPE.caption, color: COLORS.text3 },
+  restartLine: { ...TYPE.caption, marginTop: SPACE.sm },
 });

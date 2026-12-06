@@ -84,11 +84,15 @@ export function ModuleRow({
   m,
   fired,
   flashing,
+  last,
+  needed,
   selected,
 }: {
   m: ModuleMsg;
   fired: Set<number>;
   flashing: Set<number>;
+  last?: Set<number>;
+  needed?: Set<number>;
   selected?: boolean;
 }) {
   return (
@@ -111,7 +115,7 @@ export function ModuleRow({
         <BatteryGauge batt={m.batt} />
         <SignalBars dbm={m.signal_dbm} />
       </View>
-      <CueDots continuity={new Set(m.cont)} fired={fired} flashing={flashing} />
+      <CueDots continuity={new Set(m.cont)} fired={fired} flashing={flashing} last={last} needed={needed} />
     </View>
   );
 }

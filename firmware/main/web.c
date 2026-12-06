@@ -398,8 +398,8 @@ static size_t fetch_events(void *ctx, int slot, cobra_script_event_t *out, size_
     (void)ctx;
     size_t n = 0;
     cobra_script_events_t *ev = script_store_lock();   /* copy one script under the lock, send without it */
-    if (ev && slot >= 0 && slot < COBRA_SCRIPTS_MAX) {
-        n = max < COBRA_SCRIPT_EVENTS_MAX ? max : COBRA_SCRIPT_EVENTS_MAX;
+    if (slot >= 0 && slot < COBRA_SCRIPTS_MAX && ev->e[slot]) {
+        n = ev->n[slot] < max ? ev->n[slot] : max;
         memcpy(out, ev->e[slot], n * sizeof(*out));
     }
     script_store_unlock();
@@ -411,16 +411,20 @@ static esp_err_t api_scripts_get(httpd_req_t *req)
     web_cors(req);
     api_buf_t b;
     if (!api_alloc(&b)) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
-    cobra_script_event_t *buf = malloc(sizeof(cobra_script_event_t) * COBRA_SCRIPT_EVENTS_MAX);
+    bridge_state_snapshot(b.snap);
+    size_t most = 1;   /* the buffer holds the longest script only (up to 200 x 68 bytes) */
+    for (unsigned i = 0; i < b.snap->scripts.n && i < COBRA_SCRIPTS_MAX; i++)
+        if (b.snap->scripts.s[i].stored > most) most = b.snap->scripts.s[i].stored;
+    if (most > COBRA_SCRIPT_EVENTS_MAX) most = COBRA_SCRIPT_EVENTS_MAX;
+    cobra_script_event_t *buf = malloc(sizeof(cobra_script_event_t) * most);
     if (!buf) {
         api_free(&b);
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
     }
-    bridge_state_snapshot(b.snap);
     httpd_resp_set_type(req, "application/x-ndjson");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     chunk_ctx_t c = { .req = req, .failed = false };
-    api_scripts_lines(b.snap, fetch_events, NULL, buf, COBRA_SCRIPT_EVENTS_MAX, b.line, BLEJ_LINE_MAX + 1,
+    api_scripts_lines(b.snap, fetch_events, NULL, buf, most, b.line, BLEJ_LINE_MAX + 1,
                       send_chunk, &c);
     free(buf);
     api_free(&b);

@@ -352,13 +352,12 @@ const char *cobra_module_type_name(cobra_module_type_t t);
 
 /*
  * 0x42 fired cues (remote-to-host.md 3.3). Layouts, told apart by length:
- *   frame == 14 bytes: channel raw[4],        fired raw[5-7], last raw[8-10],
- *                      raw[11-12] unknown (0 so far). Seen on fw 6.1.9:
- *                      `42 0e 01 01 00 00 .. 00 52` (channel 0); the masks'
- *                      offsets are the documented ones shifted for the
- *                      1-byte channel, NOT yet confirmed after a real fire.
- *   frame == 13 or >= 15: channel BE16 raw[4-5], fired raw[6-8], last raw[9-11]
- *                      (documented, not seen on hardware)
+ *   frame >= 13 bytes: channel BE16 raw[4-5], fired raw[6-8], last raw[9-11].
+ *                      The 14-byte form is what fw 6.1.9 sends (raw[12]
+ *                      unknown, 0 so far). VERIFIED 2026-12-05 after real
+ *                      fires (cue 10 from the bridge in TEST, cue 15 from the
+ *                      remote's own buttons): `42 0e 01 01 00 02 00 18 04 00
+ *                      00 04 00 74` = channel 2, fired 10, 11, 15, last 15.
  *   frame == 12 bytes: channel raw[4],        fired raw[5-7], last raw[8-10]
  * Masks are 6 bits per byte (cues 1-6, 7-12, 13-18), as module continuity.
  * End marker of a 0x6D walk: raw[4] == 0xFF in any layout (channels are
@@ -392,6 +391,52 @@ typedef struct {
 void cobra_fired_clear(cobra_fired_table_t *t);
 /* Insert or update by channel; an end marker is ignored (false). */
 bool cobra_fired_merge(cobra_fired_table_t *t, const cobra_fired_t *f, uint32_t now_ms);
+
+/*
+ * Fired this session: the bridge's own record of fired cues, per channel and
+ * cue, with where each came from and when it was first seen. The remote's
+ * fired record (0x42, read with 0x6B per channel) is the truth: a read makes
+ * the record for that channel equal to the remote's (cues the remote lists
+ * are confirmed; cues it does not list are dropped). A fire command sent by
+ * the bridge, or a script event the run has passed, is marked at once as
+ * pending and stays until a read lists it, or until a read COBRA_SHOT_PENDING_MS
+ * or more after the mark does not. Sources: "app" (sent through the
+ * bridge's control path), "remote" (first seen in a read, not sent by the
+ * bridge: fired at the remote itself), "script" (passed by a running script,
+ * or first seen in a read while a script ran).
+ */
+#define COBRA_SHOT_CHANNELS   16
+#define COBRA_SHOT_CUES       18
+#define COBRA_SHOT_PENDING_MS 3000
+
+typedef enum { COBRA_SHOT_NONE = 0, COBRA_SHOT_APP, COBRA_SHOT_REMOTE, COBRA_SHOT_SCRIPT } cobra_shot_src_t;
+
+typedef struct {
+    uint16_t channel;
+    uint32_t mask;                         /* cues recorded, cue n = bit n-1 */
+    uint32_t confirmed;                    /* of those, listed by the remote's last read */
+    uint32_t read_ms;                      /* when the remote's record for this channel was last read, 0 = not yet */
+    uint32_t t_ms[COBRA_SHOT_CUES];        /* when each cue was first recorded */
+    uint8_t src[COBRA_SHOT_CUES];          /* cobra_shot_src_t */
+} cobra_shot_ch_t;
+
+typedef struct {
+    uint8_t n;                             /* sorted by channel; a channel with no cue left is removed */
+    uint32_t refused;                      /* cues not recorded: no room for their channel */
+    cobra_shot_ch_t ch[COBRA_SHOT_CHANNELS];
+} cobra_shots_t;
+
+void cobra_shots_clear(cobra_shots_t *t);
+/* Mark cues as fired (pending until a read lists them). Cues already recorded keep their source and time.
+   Bits above cue 18 are ignored. Returns the number of cues newly recorded. */
+unsigned cobra_shots_mark(cobra_shots_t *t, uint16_t channel, uint32_t mask, cobra_shot_src_t src, uint32_t now_ms);
+/* The remote's fired record for one channel was read (0x42): cues it lists are recorded (new ones with
+   new_src) and confirmed; recorded cues it does not list are dropped unless still pending (marked less than
+   COBRA_SHOT_PENDING_MS before now_ms and never confirmed). Returns true if the record changed. */
+bool cobra_shots_read(cobra_shots_t *t, uint16_t channel, uint32_t mask, cobra_shot_src_t new_src, uint32_t now_ms);
+unsigned cobra_shots_count(const cobra_shots_t *t);
+/* "app", "remote", "script" ("?" otherwise). */
+const char *cobra_shot_src_name(uint8_t src);
 
 /* -------------------------------------------------------- script progress */
 
@@ -445,7 +490,7 @@ typedef struct {
 } cobra_script_hdr_t;
 bool cobra_decode_script(const cobra_msg_t *m, cobra_script_hdr_t *out);
 
-#define COBRA_EVENT_DESC_MAX 24
+#define COBRA_EVENT_DESC_MAX 48   /* 47 characters kept; the remote sends more than 23 (seen on 6.1.9) */
 #define COBRA_EVENT_END_ABOVE 60000u   /* event index above this ends the walk (probe.py rule) */
 
 /* 0x65 one pyro event (remote-to-host.md 3.12, verified on 6.1.9). */
@@ -477,6 +522,7 @@ typedef struct {
     uint16_t stored;               /* events in the store */
     bool events_truncated;         /* more events than COBRA_SCRIPT_EVENTS_MAX */
     bool events_done;              /* the event walk ended (any reason) */
+    bool events_lost;              /* events read but not kept (no memory for this script's events) */
     uint8_t n_groups;              /* group names read */
     char group[COBRA_SCRIPT_GROUPS][COBRA_GROUP_NAME_MAX];
 } cobra_script_info_t;
@@ -487,16 +533,29 @@ typedef struct {
     cobra_script_info_t s[COBRA_SCRIPTS_MAX];
 } cobra_script_index_t;
 
+/*
+ * Event storage, one block per script sized from its header's event count
+ * (cobra_script_events_cap). One 8 x 200 block (about 70 KB) could not be
+ * allocated on the bridge (no PSRAM), so no event was ever kept.
+ * e[slot] may be NULL (not reserved, or no memory): events are then counted
+ * in `stored` but not kept, and events_lost is set.
+ */
 typedef struct {
-    cobra_script_event_t e[COBRA_SCRIPTS_MAX][COBRA_SCRIPT_EVENTS_MAX];
+    cobra_script_event_t *e[COBRA_SCRIPTS_MAX];
+    uint16_t cap[COBRA_SCRIPTS_MAX];   /* entries e[slot] has room for */
+    uint16_t n[COBRA_SCRIPTS_MAX];     /* entries kept in e[slot] */
 } cobra_script_events_t;
+
+/* Entries to reserve for a script whose header says `events`: at least 1, at most COBRA_SCRIPT_EVENTS_MAX. */
+uint16_t cobra_script_events_cap(uint16_t events);
 
 void cobra_scripts_clear(cobra_script_index_t *ix);
 /* Add a header (not an end marker). Returns the slot, or -1 (full: truncated set, or end marker). */
 int cobra_scripts_add(cobra_script_index_t *ix, const cobra_script_hdr_t *h);
 /* Slot of script id, or -1. */
 int cobra_scripts_find(const cobra_script_index_t *ix, uint8_t id);
-/* Store one event for slot (ev may be NULL: header-only store). False if full (flag set) or bad slot. */
+/* Store one event for slot (ev may be NULL: count only). False if full (flag set) or bad slot. If ev has
+   no room for it in e[slot], it is counted but not kept and events_lost is set (still true). */
 bool cobra_scripts_add_event(cobra_script_index_t *ix, cobra_script_events_t *ev, int slot,
                              const cobra_script_event_t *e);
 

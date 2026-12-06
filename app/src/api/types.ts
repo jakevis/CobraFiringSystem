@@ -126,6 +126,33 @@ export interface FiredMsg {
 }
 
 /**
+ * The bridge's "fired this session" record for one channel (newer firmware):
+ * {"t":"fired_cues","channel":2,"cues":[10,15],"ago_ms":[120000,30000],"app":[10],"remote":[15],"script":[],
+ *  "pending":[],"read_ms":800}. ago_ms is per cue, in the order of `cues`; `pending` are cues the bridge
+ * sent a fire for that the remote's own record does not list yet.
+ */
+export interface FiredCuesMsg {
+  t: "fired_cues";
+  channel: number;
+  cues: number[];
+  agoMs: (number | null)[];
+  app: number[];
+  remote: number[];
+  script: number[];
+  pending: number[];
+  readMs: number | null;
+}
+
+/** Header of the session record, always sent by newer firmware: {"t":"fired_session","cues":3,"cleared":"reboot_remote",...}. */
+export interface FiredSessionMsg {
+  t: "fired_session";
+  cues: number | null;
+  /** Why it was last cleared: "boot", "remote reconnected", "reboot_remote". */
+  cleared: string | null;
+  clearedAgoMs: number | null;
+}
+
+/**
  * Script playback on the remote (newer firmware):
  * {"t":"show","running":true,"script":0,"elapsed_cs":483,"next_event":3,"age_ms":40}.
  * Idle: running false, next_event null. `paused` is optional (the mock sends it).
@@ -188,6 +215,8 @@ export type BridgeMessage =
   | UsbDevMsg
   | ControlMsg
   | FiredMsg
+  | FiredCuesMsg
+  | FiredSessionMsg
   | ShowMsg
   | FrameMsg
   | ScriptMsg

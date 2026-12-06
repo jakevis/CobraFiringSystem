@@ -290,6 +290,7 @@ typedef struct {
     uint32_t mod[COBRA_TABLE_MAX];
     uint8_t fired_n;
     uint32_t fired[COBRA_FIRED_MAX];
+    uint32_t shots;              /* hash over the cmp forms of fired_session and every fired_cues line */
     uint32_t last_bridge_ms;
 } sent_t;
 
@@ -339,6 +340,25 @@ static void send_fired(const bridge_state_t *s, uint32_t now, sent_t *c, bool fo
     c->fired_n = s->fired.n;
 }
 
+/* Fired this session: fired_session and every fired_cues line, all of them when anything in them changed. */
+static uint32_t shots_hash(const bridge_state_t *s, uint32_t now)
+{
+    uint32_t h = cmp_hash(blej_fired_session(s_line, sizeof(s_line), s, now, true));
+    for (unsigned i = 0; i < s->shots.n && i < COBRA_SHOT_CHANNELS; i++)
+        h = h * 16777619u ^ cmp_hash(blej_fired_cues(s_line, sizeof(s_line), &s->shots.ch[i], now, true));
+    return h;
+}
+
+static void send_shots(const bridge_state_t *s, uint32_t now, sent_t *c, bool force)
+{
+    uint32_t h = shots_hash(s, now);
+    if (!force && h == c->shots) return;
+    c->shots = h;
+    send_line(s_line, blej_fired_session(s_line, sizeof(s_line), s, now, false));
+    for (unsigned i = 0; i < s->shots.n && i < COBRA_SHOT_CHANNELS; i++)
+        send_line(s_line, blej_fired_cues(s_line, sizeof(s_line), &s->shots.ch[i], now, false));
+}
+
 static void send_snapshot(bridge_state_t *s, sent_t *c)
 {
     bridge_state_snapshot(s);
@@ -350,6 +370,7 @@ static void send_snapshot(bridge_state_t *s, sent_t *c)
     for (unsigned i = 0; i < s->usb_dev_n && i < USB_DEVS_MAX; i++)
         send_line(s_line, blej_usbdev(s_line, sizeof(s_line), &s->usb_devs[i]));
     send_fired(s, now, c, true);
+    send_shots(s, now, c, true);
     send_modules(s, now, c);   /* modules_end comes last: the snapshot is complete */
     c->primed = true;
 }
@@ -385,6 +406,7 @@ static void push_changes(bridge_state_t *s, sent_t *c)
         send_show(s, now, c);
 
     send_fired(s, now, c, false);
+    send_shots(s, now, c, false);
 
     /* A module added or removed: the whole list again, ending in modules_end (its ids). */
     if (cmp_hash(blej_modules_end(s_line, sizeof(s_line), &s->modules)) != c->ids || c->n != s->modules.n) {

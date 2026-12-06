@@ -8,6 +8,7 @@ import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 
 import { clearScriptsCommand, readScriptsCommand } from "../api/commands";
 import { formatScriptTime, scriptLengthCs } from "../api/scripts";
+import { ScrollHostContext, useScrollHost } from "../components/AutoScroll";
 import { bridgeProblem } from "../components/BridgeBits";
 import { RehearseIcon, ScriptIcon } from "../components/icons";
 import { Screen, useOpenSettings } from "../components/Screen";
@@ -31,6 +32,7 @@ export default function ScriptsScreen({ navigation }: Props) {
   const [rereading, setRereading] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [selected, setSelected] = useState<number | null>(null);
+  const detailScroll = useScrollHost();
   const status = state.status;
   const show = status?.show ?? null;
   const runningId = show?.running ? show.script : null;
@@ -181,14 +183,16 @@ export default function ScriptsScreen({ navigation }: Props) {
   }
 
   return (
-    <Screen title="Scripts" right={right} scroll={false} maxWidth={1400} dimWhenStale>
+    <Screen title="Scripts" right={right} scroll={false} maxWidth={1400} dimWhenStale contentStyle={styles.bounded}>
       <View style={styles.split}>
         <ScrollView style={styles.listCol} contentContainerStyle={styles.colContent} refreshControl={refresh}>
           {listSection}
           {removeSection}
         </ScrollView>
-        <ScrollView style={styles.detailCol} contentContainerStyle={styles.colContent}>
-          {selectedId !== null ? <ScriptDetailPanel id={selectedId} /> : null}
+        <ScrollView {...detailScroll.props} style={styles.detailCol} contentContainerStyle={styles.colContent}>
+          <ScrollHostContext.Provider value={detailScroll.host}>
+            {selectedId !== null ? <ScriptDetailPanel id={selectedId} /> : null}
+          </ScrollHostContext.Provider>
         </ScrollView>
       </View>
     </Screen>
@@ -212,7 +216,9 @@ const styles = StyleSheet.create({
   title: { ...TYPE.headline, color: COLORS.text, fontWeight: "700" },
   id: { ...TYPE.callout, color: COLORS.text3, fontWeight: "500" },
   line: { ...TYPE.caption, color: COLORS.text2, ...TYPE.num },
-  split: { flex: 1, flexDirection: "row", gap: SPACE.xl },
+  // Bounded height, so each column scrolls on its own (and the timeline can keep its next event in view).
+  bounded: { flex: 1, minHeight: 0 },
+  split: { flex: 1, minHeight: 0, flexDirection: "row", gap: SPACE.xl },
   listCol: { flex: 4, minWidth: 0 },
   detailCol: { flex: 7, minWidth: 0 },
   colContent: { gap: SPACE.lg, paddingBottom: SPACE.xl },

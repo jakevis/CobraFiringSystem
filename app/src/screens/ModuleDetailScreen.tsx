@@ -7,14 +7,15 @@ import { StyleSheet, Text, View } from "react-native";
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 
 import { moduleModeCommand } from "../api/commands";
-import { firedOnChannel, moduleTitle, VOLTS, Volts, voltsOption } from "../api/status";
-import { CueGrid, CueLegend } from "../components/Cues";
+import { firedOnChannel, lastFiredOnChannel, moduleTitle, VOLTS, Volts, voltsOption } from "../api/status";
+import { CueGrid, CueLegend, FiredSummary } from "../components/Cues";
 import { ClipIgniterIcon, IgniterIcon } from "../components/icons";
 import { BatteryGauge, ChannelBadge, IgniterChip, KeyChip, SignalBars } from "../components/ModuleBits";
 import { Screen } from "../components/Screen";
 import { Button, Chip, EmptyState, Section, SectionBlock, Segmented } from "../components/ui";
 import { useBridge } from "../hooks/useBridge";
 import { useCommand } from "../hooks/useCommand";
+import { useNeededCues } from "../hooks/useNeededCues";
 import { useNow } from "../hooks/useNow";
 import { flashingCues } from "../lib/bridgeState";
 import { formatAge, formatVolts } from "../lib/format";
@@ -36,6 +37,7 @@ export function ModuleDetailPanel({ id }: { id: number }) {
   const { state } = useBridge();
   const { run } = useCommand();
   const now = useNow(250);
+  const neededOn = useNeededCues();
   const m = state.status?.modules.find((x) => x.id === id) ?? null;
 
   const [igniter, setIgniter] = useState<Igniter | null>(null);
@@ -97,15 +99,18 @@ export function ModuleDetailPanel({ id }: { id: number }) {
         </View>
       </View>
 
-      <Section title={channel !== null ? `Cues · channel ${channel}` : "Cues"} footer={state.status && !state.status.reportsFired ? "This bridge firmware does not report fired cues." : undefined}>
+      <Section title={channel !== null ? `Cues · channel ${channel}` : "Cues"}>
         <SectionBlock>
           <CueGrid
             continuity={new Set(m.cont)}
             fired={channel === null ? new Set() : firedOnChannel(state.status, channel)}
             flashing={channel === null ? new Set() : flashingCues(state, channel, now)}
+            last={channel === null ? new Set() : lastFiredOnChannel(state.status, channel)}
+            needed={channel === null ? new Set() : neededOn(channel)}
             maxCell={84}
           />
-          <CueLegend />
+          <CueLegend showNeeded={channel !== null && neededOn(channel).size > 0} />
+          <FiredSummary status={state.status} channel={channel} now={now} />
         </SectionBlock>
       </Section>
 

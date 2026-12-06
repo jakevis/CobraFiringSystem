@@ -11,7 +11,9 @@ import type {
   BridgeMsg,
   ControlMsg,
   EventMsg,
+  FiredCuesMsg,
   FiredMsg,
+  FiredSessionMsg,
   FrameMsg,
   HelloMsg,
   ModuleMsg,
@@ -189,6 +191,34 @@ export function normalizeMessage(o: Obj): BridgeMessage | null {
       if (channel === null) return null;
       return { t: "fired", channel, fired: cueList(o.fired), last: cueList(o.last) } satisfies FiredMsg;
     }
+    case "fired_cues": {
+      const channel = int(o.channel);
+      if (channel === null) return null;
+      const cues = Array.isArray(o.cues) ? o.cues : [];
+      const ago = Array.isArray(o.ago_ms) ? o.ago_ms : [];
+      // keep ago_ms aligned with the cues that survive the cue filter
+      const pairs = cues
+        .map((c, i) => [c, ago[i]] as const)
+        .filter(([c]) => typeof c === "number" && Number.isInteger(c) && c >= 1 && c <= 18);
+      return {
+        t: "fired_cues",
+        channel,
+        cues: pairs.map(([c]) => c as number),
+        agoMs: pairs.map(([, a]) => num(a)),
+        app: cueList(o.app),
+        remote: cueList(o.remote),
+        script: cueList(o.script),
+        pending: cueList(o.pending),
+        readMs: num(o.read_ms),
+      } satisfies FiredCuesMsg;
+    }
+    case "fired_session":
+      return {
+        t: "fired_session",
+        cues: int(o.cues),
+        cleared: str(o.cleared),
+        clearedAgoMs: num(o.cleared_ago_ms),
+      } satisfies FiredSessionMsg;
     case "show":
       return {
         t: "show",

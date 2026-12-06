@@ -229,12 +229,11 @@ eMatch mode at 14.8 V; remote on channel 2.
   and marks the cue on its own display, but modules in TEST do not fire.
 - The 0x30 fired flag stayed 0 after every fire. One byte near the end of
   the 0x41 status reply stepped up by one after each fire (3 to 4). Fired-cue
-  state probably has to be read with its own request (0x6B / 0x6D), not yet
-  tried.
+  state is read with 0x6B: see "Fired-cue record" below.
 - Armed state in the data: remote status byte 7 = `02`; in the module record
   byte 9 bit 7 is set and byte 10 reads `08`.
 - A cue's lights: green for continuity, flashing red while firing, solid red
-  once fired.
+  once fired. Fuller list under "The remote's cue lights" below.
 - Continuity needs a real igniter. A bare wire shorting the terminals reads
   as unconnected on the module (it registered only intermittently in the
   record).
@@ -262,9 +261,10 @@ All with the remote in TEST, sent through the bridge.
   opcode.
 - **Fired-cue reads.** `6d ff` (walk from the start) returns a 14-byte 0x42
   whose byte 4 is `ff`: end of list, nothing recorded. A fire sent in TEST
-  does not create a fired record. On 6.1.9 the 0x6B request takes a
-  **one-byte** channel: `6b 00 02` was answered for channel 0. The layout of
-  a non-empty reply is still to be confirmed after a real fire.
+  does not show up there: the walk always returns the end marker on 6.1.9.
+  On 6.1.9 the 0x6B request takes a **one-byte** channel: `6b 00 02` was
+  answered for channel 0. The reply layout is now confirmed: see
+  "Fired-cue record" below.
 - **Clear all scripts (`77 77`) works on 6.1.9.** With one script stored,
   one `77 77` left the script list empty: the next read returned only the
   end marker. There is no dedicated reply; one 0x30 heartbeat shortly after
@@ -283,7 +283,12 @@ All with the remote in TEST, sent through the bridge.
   to a bridge that can switch port power itself, the result may differ;
   untested. Behind the hub, 0x24 always ends with hands on the remote.
   **With a drive there it comes back:** see "Hands-free script load"
-  below.
+  below. **Cabled straight (Y cable), plain 0x24 is not reliable either**
+  (2026-12-05): once the remote came back by itself about 13 s later with
+  its scripts; in two later tries it re-enumerated briefly within about
+  1.3 s of the 0x24 and then stayed off USB (the second time still off
+  75 s later, until the owner power-cycled it). Only the drive route
+  (`POST /api/drive/start?reboot_remote=1`) is safe.
 - **The remote's battery level gave no warning.** It read 9 (P9) in the
   last status before the remote died, and 9 again on fresh batteries. The
   dead set were lithium cells, which hold their voltage until almost empty,
@@ -352,7 +357,59 @@ its own charger, data to the remote), remote on in TEST with no scripts.
   answering again, and the remote then held the new script: "Opener", six
   events, 29.00 s, trigger channel 0, button 2. No hands at any point.
   So the earlier "stays off USB after 0x24" was most likely the remote
-  waiting, as a USB host, for a drive that was not there.
+  waiting, as a USB host, for a drive that was not there. The drive route
+  has since come back by itself three times (about 26-30 s), and it is
+  what the app's Restart remote button uses, offered only when the
+  bridge's stored CSV holds the remote's current scripts (the reload
+  replaces them).
+
+## Fired-cue record (2026-12-05)
+
+Remote and module 18M on channel 2, igniter on cue 1, through the bridge.
+
+- **0x6B reply layout, confirmed.** `6b 02` (one-byte channel on 6.1.9)
+  after cues 10, 11 and 15 had been fired (11 pressed by the owner on the
+  armed remote):
+
+  ```
+  42 0e 01 01 00 02 00 18 04 00 00 04 00 74
+  ```
+
+  Bytes 4-5 channel (BE16, 2), bytes 6-8 fired cues (six cues per byte in
+  the low bits, lowest cue first: `00 18 04` = cues 10, 11, 15), bytes 9-11
+  the last fired cue (`00 00 04` = 15), byte 12 unknown (seen `00` and
+  `01`), then the checksum. The 6.1.9 reply is 14 bytes with the two-byte
+  channel, although the request takes one byte. "Last fired" is one cue for
+  the whole remote: after a later fire on channel 0 the channel 2 reply's
+  last-fired bytes were empty.
+- **The 0x6D walk is useless on 6.1.9.** `6d ff` always returns the end
+  marker `42 0e 01 01 ff 00 00 00 00 00 00 00 00 51`, even with cues
+  recorded. Read each channel with 0x6B instead.
+- **No unrequested frame marks a fire.** With the frame log watched while
+  cues were fired, the 0x30 heartbeat's fired byte stayed 0 and no other
+  frame arrived. The record has to be polled; the bridge reads 0x6B per
+  channel every 5 s (2 s during a script) and at once after a fire command.
+- **What gets recorded:** every fire command (0x67) through the bridge, in
+  TEST or ARM, and script fires; a cue pressed on the remote itself only
+  while the remote is armed. With the remote and the module in TEST a press
+  on the remote was not recorded.
+- **Rehearsal set-up:** remote armed by hand, module keys on TEST. Cues
+  pressed on the remote are recorded, and nothing fires.
+- A fire of cue 12 on channel 2 in TEST from the bridge was listed by the
+  next read about 3 s later, with last fired 12; cue 10 again later the
+  same way.
+- **The record is cleared when the remote restarts:** after a reconnect
+  the read came back empty. Scripts stayed.
+
+## The remote's cue lights
+
+- **ARM view:** green = continuity, red = fired, flashing = the last cue
+  fired.
+- **TEST view:** the 18R2 shows the cues its scripts use: green for those
+  with continuity, red for those with no igniter.
+
+The app's cue grids mirror the ARM view (and mark script cues with no
+igniter with a red ring).
 
 ## The remote and a restarting host
 
@@ -384,5 +441,5 @@ and a way to re-enumerate the port.
 ## Not yet tested
 
 Pause, resume, step and jump during a script; a script played while armed;
-fire disable; the fired-cue record after a real fire; group and deadman
+fire disable; group and deadman
 settings.

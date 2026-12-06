@@ -46,6 +46,7 @@ export const COLORS = {
   continuityCell: "#1e9e46",
 
   fired: "#d8352b",
+  firedText: "#ff8a80",
   firedCell: "#b3261e",
   firing: "#ff4d40",
 

@@ -82,7 +82,13 @@ static const char *TAG = "usb";
 #define POST_FIRED_MS      1000  /* after a fire / step / play / alternate send: fired-cue walk this long after it */
 #define FIRED_REPLY_MS     1500  /* no 0x42 this long after a 0x6D: the fired walk ends ("no reply") */
 #define FIRED_WALK_MAX     20    /* 0x42 replies per fired walk */
-#define FIRED_NOTICE_MS    3000  /* at most one heartbeat-triggered fired walk this often */
+#define FIRED_NOTICE_MS    3000  /* at most one heartbeat-triggered fired read round this often */
+#define FIRED_POLL_MS      5000  /* fired-cue read round (0x6B per channel) this often while idle ... */
+#define FIRED_POLL_SHOW_MS 2000  /* ... and this often while a script runs */
+#define FIRED_READ_MS      1500  /* no 0x42 this long after a 0x6B: go on with the next channel */
+#define FIRED_POLL_CH      COBRA_SHOT_CHANNELS   /* channels read per round */
+#define SCRIPT_SRC_MS      5000  /* a cue first seen in a read within this long of a 0x46: source "script" */
+#define PLAY_BASELINE_MS   5000  /* first 0x46 within this long of our play: the run started at the play's row */
 #define SCRIPT_REPLY_MS    2000  /* script read: no reply this long, ask again ... */
 #define SCRIPT_TRIES       2     /* ... this many times in all, then stop */
 #define SCRIPT_INDEX_MAX   32    /* 0x44 replies per index walk (loop guard; COBRA_SCRIPTS_MAX are kept) */
@@ -387,6 +393,20 @@ typedef struct {
     uint32_t prog_ms;            /* last 0x46 */
     uint32_t prog_logged_ms;     /* last 0x46 put in the frame log, 0 = none yet */
     uint32_t play_ms;            /* last play (0x78 / 0x68) sent */
+    uint16_t play_row;           /* its row (0 for 0x68) */
+    bool prog_have_next;         /* prog_next is set for this run */
+    uint16_t prog_next;          /* script events below this index are marked fired (this run) */
+
+    /* Fired-cue read rounds: 0x6B for each channel that has a module (and each channel in the session's
+       record), one at a time. The remote's record is the truth for "fired this session". */
+    bool fp_round;               /* a round is in progress */
+    bool fp_due;                 /* start a round as soon as nothing else is running */
+    uint32_t fp_round_ms;        /* when the last round started */
+    uint8_t fp_n, fp_i;          /* channels in this round, next to read */
+    uint16_t fp_ch[FIRED_POLL_CH];
+    bool fp_waiting;             /* a 0x6B is out */
+    uint16_t fp_channel;
+    uint32_t fp_sent_ms;
 
     /* Bench control: one request at a time, taken from control_slot. */
     bool ctl_active;
@@ -424,6 +444,16 @@ typedef struct {
 } session_t;
 
 static uint32_t s_reboot_ms;     /* last 0x24 sent, 0 = never (survives the session) */
+static bool s_remote_gone;       /* the remote dropped off USB (or rebooted): clear "fired this session" at the next open */
+
+static void shots_clear(const char *why)
+{
+    bridge_state_t *st = bridge_state_lock();
+    cobra_shots_clear(&st->shots);
+    st->shots_cleared_ms = bridge_now_ms();
+    snprintf(st->shots_cleared, sizeof(st->shots_cleared), "%s", why);
+    bridge_state_unlock();
+}
 
 static void hex(char *out, size_t cap, const uint8_t *b, size_t n)
 {
@@ -645,17 +675,28 @@ static void on_fired(session_t *s, const cobra_msg_t *m)
         return;
     }
     if (!f.end) {
+        uint32_t now = bridge_now_ms();
         bridge_state_t *st = bridge_state_lock();
-        cobra_fired_merge(&st->fired, &f, bridge_now_ms());
+        uint32_t before = 0, before_last = 0;
+        for (unsigned i = 0; i < st->fired.n && i < COBRA_FIRED_MAX; i++)
+            if (st->fired.e[i].channel == f.channel) {
+                before = st->fired.e[i].fired;
+                before_last = st->fired.e[i].last;
+            }
+        cobra_fired_merge(&st->fired, &f, now);
+        /* New cues in the remote's record: "script" while a script runs (or just ran), else "remote". */
+        bool show = st->show.count && now - st->show.t_ms < SCRIPT_SRC_MS;
+        cobra_shots_read(&st->shots, f.channel, f.fired, show ? COBRA_SHOT_SCRIPT : COBRA_SHOT_REMOTE, now);
         bridge_state_unlock();
-        /* Something fired: the raw reply goes to the event log too, to confirm the mask offsets (cobra_proto.h). */
-        if (f.fired || f.last) {
+        /* The remote's record changed: the raw reply goes to the event log too. */
+        if (f.fired != before || f.last != before_last) {
             char raw[3 * 16 + 1];
             hex(raw, sizeof(raw), m->data, m->len < 16 ? m->len : 16);
             bridge_log_event("0x42 channel %u fired 0x%05" PRIX32 " last 0x%05" PRIX32 ", data %s", f.channel,
                              f.fired, f.last, raw);
         }
     }
+    if (s->fp_waiting && (f.end || f.channel == s->fp_channel)) s->fp_waiting = false;
     if (!s->fw_running) return;
     s->fw_replies++;
     if (f.end) fired_walk_end(s, "end marker");
@@ -667,6 +708,67 @@ static void on_fired(session_t *s, const cobra_msg_t *m)
         s->fw_sent_ms = bridge_now_ms();
         enqueue(s, COBRA_TX_FIRED_NEXT, &ch, 1);
     }
+}
+
+/* ------------------------------------------------- fired-cue read rounds */
+
+/* Start a round now: the channels that have a module, then any other channel in the session's record. */
+static void fired_poll_start(session_t *s, uint32_t now)
+{
+    s->fp_due = false;
+    s->fp_round = true;
+    s->fp_round_ms = now;
+    s->fp_n = s->fp_i = 0;
+    s->fp_waiting = false;
+    bridge_state_t *st = bridge_state_lock();
+    for (unsigned i = 0; i < st->modules.n && i < COBRA_TABLE_MAX; i++) {
+        uint16_t ch = st->modules.e[i].rec.channel;
+        bool seen = ch > COBRA_SET_CHANNEL_MAX;
+        for (unsigned k = 0; k < s->fp_n && !seen; k++) seen = s->fp_ch[k] == ch;
+        if (!seen && s->fp_n < FIRED_POLL_CH) s->fp_ch[s->fp_n++] = ch;
+    }
+    for (unsigned i = 0; i < st->shots.n && i < COBRA_SHOT_CHANNELS; i++) {
+        uint16_t ch = st->shots.ch[i].channel;
+        bool seen = ch > COBRA_SET_CHANNEL_MAX;
+        for (unsigned k = 0; k < s->fp_n && !seen; k++) seen = s->fp_ch[k] == ch;
+        if (!seen && s->fp_n < FIRED_POLL_CH) s->fp_ch[s->fp_n++] = ch;
+    }
+    bridge_state_unlock();
+    if (!s->fp_n) s->fp_round = false;
+}
+
+/* Called every loop: start rounds when due, send one 0x6B at a time. Holds off while anything else talks. */
+static void fired_poll(session_t *s, uint32_t now, bool busy)
+{
+    if (!s->devinfo_ok || !s->first_walk_done) return;
+    if (s->fp_waiting) {
+        if (!queued(s, COBRA_TX_FIRED) && now - s->fp_sent_ms >= FIRED_READ_MS) s->fp_waiting = false;   /* no reply */
+        return;
+    }
+    if (busy) return;
+    if (!s->fp_round) {
+        bridge_state_t *st = bridge_state_lock();
+        bool show = show_running(&st->show, now);
+        bridge_state_unlock();
+        if (s->fp_due || now - s->fp_round_ms >= (show ? FIRED_POLL_SHOW_MS : FIRED_POLL_MS))
+            fired_poll_start(s, now);
+        if (!s->fp_round) return;
+    }
+    if (s->fp_i >= s->fp_n) {
+        s->fp_round = false;
+        return;
+    }
+    bridge_state_t *st = bridge_state_lock();
+    cobra_devinfo_t d = st->devinfo;
+    bool have = st->have_devinfo;
+    st->fired_reads++;
+    bridge_state_unlock();
+    uint8_t p[2];
+    s->fp_channel = s->fp_ch[s->fp_i++];
+    size_t n = cobra_fired_request(s->fp_channel, have ? &d : NULL, p);
+    s->fp_waiting = true;
+    s->fp_sent_ms = now;
+    enqueue(s, COBRA_TX_FIRED, p, (uint8_t)n);
 }
 
 /* --------------------------------------------------------- script read */
@@ -701,6 +803,8 @@ static void script_read_start(session_t *s, const char *why, bool already_sent)
     s->sc_phase = SC_INDEX;
     s->sc_index_replies = 0;
     s->sc_slot = 0;
+    script_store_clear(script_store_lock());
+    script_store_unlock();
     bridge_state_t *st = bridge_state_lock();
     cobra_scripts_clear(&st->scripts);
     st->scripts_running = true;
@@ -780,6 +884,8 @@ static void on_script_msg(session_t *s, const cobra_msg_t *m)
             script_next_slot(s);
             return;
         }
+        script_store_reserve(script_store_lock(), slot, h.events);   /* failure: counted, not kept (events_lost) */
+        script_store_unlock();
         script_ask(s, COBRA_TX_SCRIPT_NEXT, &h.id, 1);
         return;
     }
@@ -901,9 +1007,9 @@ static void on_notice(session_t *s, const cobra_notice_t *n)
     if (n->module && s->first_walk_done && !walking(s) && !s->refresh_waiting &&
         now - s->walk_started_ms >= WALK_MIN_INTERVAL_MS)
         start_walk(s, "heartbeat module byte set");
-    /* Fired-cue flag set: walk the fired cues (0x6D), rate-limited. */
-    if (n->fired && !s->fw_running && now - s->fw_started_ms >= FIRED_NOTICE_MS)
-        fired_walk_start(s, "heartbeat fired byte set", false);
+    /* Fired-cue flag set (never seen so far): read the fired cues now, rate-limited. The 0x6D walk only ever
+       returns its end marker on 6.1.9, so the per-channel reads are used instead. */
+    if (n->fired && !s->fp_round && now - s->fp_round_ms >= FIRED_NOTICE_MS) s->fp_due = true;
 }
 
 static void on_module(session_t *s, const uint8_t *f, size_t len)
@@ -930,6 +1036,55 @@ static void progress_started(session_t *s)
                          sh.p.next_event == COBRA_PROGRESS_NONE ? -1 : (int)sh.p.next_event);
     else
         bridge_log_event("script progress (0x46) started, %u bytes, not decoded", sh.raw_n);
+}
+
+/*
+ * Script events the run has passed are marked in "fired this session" (source "script", pending until a read
+ * of the remote lists them). Needs the script's events (read from the remote) and its id: the one the bridge
+ * sent play for, or the only script on the remote. A run's first frame sets the baseline: the play's row if
+ * the bridge sent play just before, row 0 if the run is under a second old, else the frame's own next event.
+ */
+static void progress_mark(session_t *s, uint32_t now, bool first)
+{
+    bridge_state_t *st = bridge_state_lock();
+    bool ok = st->show.decoded;
+    uint32_t elapsed = st->show.p.elapsed_cs;
+    uint16_t next = st->show.p.next_event;
+    int slot = -1;
+    if (st->show.have_script) slot = cobra_scripts_find(&st->scripts, st->show.script);
+    else if (st->scripts.n == 1) slot = 0;
+    uint16_t count = slot >= 0 ? st->scripts.s[slot].hdr.events : 0;
+    bridge_state_unlock();
+    if (!ok || slot < 0) return;
+    uint16_t to = next == COBRA_PROGRESS_NONE ? count : next;   /* finished: every event */
+    if (first || !s->prog_have_next) {
+        s->prog_have_next = true;
+        if (s->play_ms && now - s->play_ms < PLAY_BASELINE_MS) s->prog_next = s->play_row;
+        else if (elapsed < 100) s->prog_next = 0;
+        else s->prog_next = to;
+    }
+    if (to < s->prog_next) s->prog_next = to;   /* jumped back */
+    if (to == s->prog_next) return;
+    uint16_t from = s->prog_next;
+    s->prog_next = to;
+    /* Copy the passed events' channel and cues under the store lock, mark them under the state lock. */
+    struct { uint16_t channel; uint32_t cues; } hit[32];
+    unsigned nh = 0;
+    cobra_script_events_t *ev = script_store_lock();
+    if (ev->e[slot])
+        for (unsigned i = 0; i < ev->n[slot] && nh < 32; i++) {
+            const cobra_script_event_t *e = &ev->e[slot][i];
+            if (e->index >= from && e->index < to) {
+                hit[nh].channel = e->channel;
+                hit[nh].cues = e->cues;
+                nh++;
+            }
+        }
+    script_store_unlock();
+    if (!nh) return;
+    st = bridge_state_lock();
+    for (unsigned i = 0; i < nh; i++) cobra_shots_mark(&st->shots, hit[i].channel, hit[i].cues, COBRA_SHOT_SCRIPT, now);
+    bridge_state_unlock();
 }
 
 /* No 0x46 for SHOW_RUNNING_MS: the run ended (finished, stopped or paused). */
@@ -1051,7 +1206,11 @@ static void on_frame(const uint8_t *f, size_t len, void *ctx)
         break;
     case 7:
         s->prog_ms = now;
-        if (!s->prog_running) progress_started(s);
+        {
+            bool first = !s->prog_running;
+            if (first) progress_started(s);
+            progress_mark(s, now, first);
+        }
         break;
     case 6: {
         if (f[0] == COBRA_RX_FIRED) {   /* layout partly inferred: the raw frame, whole (also in the frame log) */
@@ -1215,7 +1374,13 @@ static void control_poll(session_t *s, uint32_t now)
         s->post_walk = true;
         s->post_fired = ctl_cmd_fires(kind);
         snprintf(res->detail, sizeof(res->detail), "status read at 0.3 s and 1.5 s, module walk at 0.6 s%s",
-                 s->post_fired ? ", fired-cue walk at 1 s" : "");
+                 s->post_fired ? ", fired-cue reads at 1 s" : "");
+    }
+    /* Fired this session: a fire command marks its cues at once (pending until a read of the remote lists them). */
+    if (kind == CTL_CMD_FIRE) {
+        bridge_state_t *st = bridge_state_lock();
+        cobra_shots_mark(&st->shots, s->ctl_req.cmd.channel, s->ctl_req.cmd.cues, COBRA_SHOT_APP, s->last_tx_ms);
+        bridge_state_unlock();
     }
     /* The script id for the show line: the one the bridge asked to play, until stop or the run finishes. */
     if (kind == CTL_CMD_PLAY || kind == CTL_CMD_PLAY_LEGACY || kind == CTL_CMD_STOP) {
@@ -1223,7 +1388,10 @@ static void control_poll(session_t *s, uint32_t now)
         st->show.have_script = kind != CTL_CMD_STOP;
         st->show.script = s->ctl_req.cmd.script;
         bridge_state_unlock();
-        if (kind != CTL_CMD_STOP) s->play_ms = s->last_tx_ms;
+        if (kind != CTL_CMD_STOP) {
+            s->play_ms = s->last_tx_ms;
+            s->play_row = kind == CTL_CMD_PLAY ? s->ctl_req.cmd.row : 0;
+        }
     }
     bool reads_only = kind == CTL_CMD_REFRESH || kind == CTL_CMD_FIRED || kind == CTL_CMD_FIRED_WALK ||
                       kind == CTL_CMD_SCRIPTS;
@@ -1239,6 +1407,7 @@ static void control_poll(session_t *s, uint32_t now)
     }
     if (kind == CTL_CMD_REBOOT) {
         s_reboot_ms = s->last_tx_ms ? s->last_tx_ms : 1;
+        shots_clear("reboot_remote");   /* the remote's lights and fired record reset with the restart */
         snprintf(res->detail, sizeof(res->detail), "remote restarts; the bridge reconnects when it is back");
     }
     if (kind == CTL_CMD_CLEAR_SCRIPTS) {
@@ -1300,10 +1469,11 @@ static void timers(session_t *s, uint32_t now)
     }
     if (s->post_fired && now - s->post_t0_ms >= POST_FIRED_MS) {
         s->post_fired = false;
-        fired_walk_start(s, "after fire / step / play / alternate", false);
+        s->fp_due = true;   /* the fired-cue reads, at once (the 0x6D walk returns nothing on 6.1.9) */
     }
     if (s->fw_running && !queued(s, COBRA_TX_FIRED_NEXT) && now - s->fw_sent_ms >= FIRED_REPLY_MS)
         fired_walk_end(s, "no reply");
+    fired_poll(s, now, s->ctl_active || s->sc_phase != SC_IDLE || walking(s) || s->fw_running || s->qn > 1);
     if (s->prog_running && now - s->prog_ms >= SHOW_RUNNING_MS) progress_stopped(s);
     if (cobra_asm_expire(&s->asm_, now)) {
         cobra_reader_break_chain(&s->reader);
@@ -1362,6 +1532,8 @@ static void reset_modules(void)
     st->scripts_end[0] = 0;
     memset(&st->show, 0, sizeof(st->show));
     bridge_state_unlock();
+    script_store_clear(script_store_lock());
+    script_store_unlock();
 }
 
 typedef enum { END_DISCONNECTED, END_WATCHDOG, END_TX_FAILED, END_SHUTDOWN } session_end_t;
@@ -1591,6 +1763,10 @@ static void cobra_task(void *arg)
         setup_line(&s);
 
         reset_modules();
+        if (s_remote_gone) {
+            s_remote_gone = false;
+            shots_clear("remote reconnected");
+        }
         bridge_state_t *st = bridge_state_lock();
         st->usb = USB_OPEN;
         st->vid = COBRA_VID;
@@ -1620,6 +1796,7 @@ static void cobra_task(void *arg)
            Either way that is the reboot, not a fault: reconnect without a power cycle. */
         bool rebooting = s_reboot_ms && bridge_now_ms() - s_reboot_ms < REBOOT_GRACE_MS;
         if (end == END_DISCONNECTED || rebooting) {
+            s_remote_gone = true;
             if (rebooting)
                 bridge_log_event("remote rebooting (0x24 sent %" PRIu32 " s ago): %s, reconnecting",
                                  (bridge_now_ms() - s_reboot_ms) / 1000,

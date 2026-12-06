@@ -6,6 +6,7 @@
  * (lib/safety.ts).
  */
 import type { BridgeStatus } from "../api/status";
+import { firedOnChannel } from "../api/status";
 
 /** How long a newly reported fired cue flashes before it shows solid. */
 export const FLASH_MS = 3000;
@@ -52,9 +53,13 @@ export function bridgeReducer(state: BridgeState, action: BridgeAction): BridgeS
       for (const [k, until] of Object.entries(state.flashUntil)) if (until > now) flashUntil[k] = until;
       // cues that are fired now and were not before start flashing (skip the very first status)
       if (state.status) {
-        for (const f of Object.values(action.status.fired)) {
-          const before = new Set(state.status.fired[f.channel]?.fired ?? []);
-          for (const cue of f.fired) if (!before.has(cue)) flashUntil[cueKey(f.channel, cue)] = now + FLASH_MS;
+        const channels = new Set([
+          ...Object.keys(action.status.fired),
+          ...Object.keys(action.status.firedCues),
+        ].map(Number));
+        for (const ch of channels) {
+          const before = firedOnChannel(state.status, ch);
+          for (const cue of firedOnChannel(action.status, ch)) if (!before.has(cue)) flashUntil[cueKey(ch, cue)] = now + FLASH_MS;
         }
       }
       return {

@@ -545,6 +545,24 @@ void page_render(const bridge_state_t *s, uint32_t now, page_write_fn write, voi
              (now - e->heard_ms) / 1000);
     }
     if (!s->fired.n) outf(o, "<tr><td colspan=4>none read yet</td></tr>");
+    outf(o, "</table><small>The remote's record, read with 0x6B per channel (%" PRIu32 " reads since boot).</small>",
+         s->fired_reads);
+
+    /* Fired this session: the bridge's record (marks + the remote's record). */
+    fmt_time(t, sizeof(t), now - s->shots_cleared_ms);
+    outf(o, "<h2>Fired this session</h2>%u cue(s) &middot; cleared %s s ago (", cobra_shots_count(&s->shots), t);
+    out_attr(o, s->shots_cleared, sizeof(s->shots_cleared));
+    outf(o, ")<table><tr><th>channel</th><th>cue</th><th>source</th><th>since</th><th>read back</th></tr>");
+    for (unsigned i = 0; i < s->shots.n && i < COBRA_SHOT_CHANNELS; i++) {
+        const cobra_shot_ch_t *c = &s->shots.ch[i];
+        for (unsigned k = 0; k < COBRA_SHOT_CUES; k++) {
+            if (!(c->mask & (1u << k))) continue;
+            outf(o, "<tr><td>%u</td><td>%u</td><td>%s</td><td>%" PRIu32 " s ago</td><td>%s</td></tr>", c->channel,
+                 k + 1, cobra_shot_src_name(c->src[k]), (now - c->t_ms[k]) / 1000,
+                 (c->confirmed & (1u << k)) ? "yes" : "pending");
+        }
+    }
+    if (!s->shots.n) outf(o, "<tr><td colspan=5>none</td></tr>");
     outf(o, "</table>");
 
     /* Scripts: headers only here; events at GET /api/scripts. */
@@ -573,7 +591,9 @@ void page_render(const bridge_state_t *s, uint32_t now, page_write_fn write, voi
             out_attr(o, si->group[g], COBRA_GROUP_NAME_MAX);
         }
         if (!si->n_groups) outf(o, "%u", h->groups);
-        outf(o, "</td><td>%u%s</td></tr>", si->stored, si->events_truncated ? " <span class=w>(truncated)</span>" : "");
+        outf(o, "</td><td>%u%s</td></tr>", si->stored,
+             si->events_lost ? " <span class=w>(not kept: no memory)</span>"
+                             : si->events_truncated ? " <span class=w>(truncated)</span>" : "");
     }
     if (!s->scripts.n) outf(o, "<tr><td colspan=7>none read</td></tr>");
     outf(o, "</table><small>Events: <a href=/api/scripts>/api/scripts</a>.</small>");

@@ -214,9 +214,12 @@ export function ConfirmButton({
   loading,
   accessibilityHint,
   style,
+  onArmedChange,
 }: {
   label: string;
   confirmLabel: string;
+  /** Called when the first tap arms the button and when it disarms (second tap or 4 s timeout). */
+  onArmedChange?: (armed: boolean) => void;
   icon?: AnyIcon;
   onConfirm: () => void;
   disabled?: boolean;
@@ -236,10 +239,15 @@ export function ConfirmButton({
     if (timer.current) clearTimeout(timer.current);
     if (!armed) {
       setArmed(true);
-      timer.current = setTimeout(() => setArmed(false), 4000);
+      onArmedChange?.(true);
+      timer.current = setTimeout(() => {
+        setArmed(false);
+        onArmedChange?.(false);
+      }, 4000);
       return;
     }
     setArmed(false);
+    onArmedChange?.(false);
     onConfirm();
   };
   return (

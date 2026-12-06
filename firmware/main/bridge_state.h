@@ -172,6 +172,13 @@ typedef struct {
     uint8_t fired_walk_replies;     /* 0x42 replies it got */
     char fired_walk_end[16];        /* "end marker", "no reply", "20 replies", "repeat" */
 
+    /* Fired this session (cobra_shots_t): NOT cleared on every open/close, only when the remote comes back
+       after dropping off USB (it restarted or was power-cycled), when reboot_remote is sent, and at boot. */
+    cobra_shots_t shots;
+    uint32_t shots_cleared_ms;      /* when it was last cleared */
+    char shots_cleared[24];         /* why: "boot", "remote reconnected", "reboot_remote" */
+    uint32_t fired_reads;           /* 0x6B fired-cue reads sent by the poll, since boot */
+
     /* Scripts (0x44 / 0x50; events live in script_store, see bridge_state.c). Cleared on open/close. */
     cobra_script_index_t scripts;
     bool scripts_running;           /* a script read is in progress */
@@ -268,11 +275,15 @@ void bridge_set_usb(usb_state_t s, uint16_t vid, uint16_t pid);
 uint32_t bridge_now_ms(void);
 
 /*
- * Script events (8 x 200, about 70 KB): kept outside bridge_state_t so the
- * page snapshot stays small. Allocated on first use; script_store_lock()
- * returns NULL if that failed. Only usb_bridge.c writes.
+ * Script events: kept outside bridge_state_t so the page snapshot stays
+ * small, one heap block per script sized from its header's event count
+ * (one 8 x 200 block, about 70 KB, never fitted on the bridge's heap).
+ * script_store_lock() never returns NULL. Only usb_bridge.c writes; call
+ * reserve/clear with the store lock held.
  */
 cobra_script_events_t *script_store_lock(void);
+bool script_store_reserve(cobra_script_events_t *ev, int slot, uint16_t events);
+void script_store_clear(cobra_script_events_t *ev);
 void script_store_unlock(void);
 
 static inline const char *usb_state_name(usb_state_t s)

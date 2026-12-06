@@ -67,7 +67,7 @@ status session sends by itself:
 | 0x49 | script id, event index BE16 (0xFFFF = first) | request the next pyro event (0x65 reply) |
 | 0x50 | script id, group number | request a group name (0x50 reply) |
 | 0x6B | channel 0-199: 1 byte below remote firmware 7.0 (verified on 6.1.9), BE16 from 7.0 (assumed) | request the fired cues of one channel (0x42 reply) |
-| 0x6D | channel (0xFF = first) | request the next channel's fired cues (0x42 reply) |
+| 0x6D | channel (0xFF = first) | request the next channel's fired cues (0x42 reply; always the empty end marker on 6.1.9) |
 
 The settings class, sent only on request through "Control" below,
 and only in a build with `BRIDGE_CONTROL_SETTINGS` (payloads for remote
@@ -382,7 +382,7 @@ authentication:
 
 | Request | Reply |
 |---|---|
-| `GET /api/status` | newline-delimited JSON (`application/x-ndjson`): `hello`, `net`, `bridge`, `remote`, `show`, one `module` per module, `modules_end`, one `fired` per channel with fired cues read, one `usbdev` per USB device |
+| `GET /api/status` | newline-delimited JSON (`application/x-ndjson`): `hello`, `net`, `bridge`, `remote`, `show`, one `module` per module, `modules_end`, one `fired` per channel with fired cues read, `fired_session`, one `fired_cues` per channel in it, one `usbdev` per USB device |
 | `GET /api/scripts` | the scripts read from the remote: per script a `script` line and its `event` lines, then `scripts_end` |
 | `GET /api/frames` | the raw frame log, oldest first: `frame` lines, then `frames_end` |
 | `GET /api/version` | one JSON object, see below |
@@ -417,7 +417,7 @@ made by the same code (`ble_json.c`), so `tools/ble_status.py`'s parsing
 applies. `hello.fw_ver` is the build version, `hello.device` the device id
 (below). Line order: `hello`, `net`,
 `control`, `bridge`, `remote`, `show`, `module`..., `modules_end`, `fired`...,
-`usbdev`... Two extra line types, only here:
+`fired_session`, `fired_cues`..., `usbdev`... Two extra line types, only here:
 
 ```
 {"t":"net","sta":"connected","ssid":"Home","ip":"192.168.1.50","rssi":-61,
@@ -449,11 +449,40 @@ Fired cues (one line per channel read, cues 1-based; `last` is the 0x42's
 {"t":"fired","channel":2,"fired":[1,18],"last":[1],"heard_ms":1200}
 ```
 
+Fired this session: the bridge's own record of what has fired since the
+remote last (re)started, with where each fire came from. One summary line,
+always sent, then one line per channel with cues in it:
+
+```
+{"t":"fired_session","channels":1,"cues":3,"refused":0,"cleared":"remote reconnected","cleared_ago_ms":95000}
+{"t":"fired_cues","channel":2,"cues":[10,11,15],"ago_ms":[600000,540000,535000],"app":[10],"remote":[11,15],
+ "script":[],"pending":[],"read_ms":1800}
+```
+
+- `cleared` says why the record was last emptied: `boot`, `reboot_remote`
+  (the 0x24 was sent) or `remote reconnected` (the remote came back on USB
+  after dropping off it, which is when it has forgotten its own record).
+  The drive-route restart (`/api/drive/start?reboot_remote=1`) restarts the
+  bridge too, so afterwards it reads `boot`.
+  `refused` counts marks dropped because the table was full (16 channels).
+- `ago_ms` is per cue, in the order of `cues`: when the bridge first saw
+  it fired.
+- Source, one of `app` (a fire command through the bridge), `script` (the
+  remote listed it while, or within 5 s after, a script was playing: the
+  0x46 progress frames; the bridge also marks each script event as its time
+  passes) or `remote` (listed by the remote with no command or script to
+  explain it: pressed on the remote while it was armed). After a bridge
+  restart everything the remote still lists comes back as `remote`.
+- `pending`: marked by the bridge on a fire command but not yet listed by
+  the remote. A pending cue the remote does not list within 3 s is dropped;
+  the remote's record is the truth.
+- `read_ms`: when this channel was last read with 0x6B (null if not yet).
+
 `/api/scripts` (not in `/api/status`):
 
 ```
 {"t":"script","id":0,"name":"BridgeTest","trigger_channel":0,"button":null,"button2_raw":-1,"events":5,
- "length_cs":500,"step":false,"timecode":0,"stored":5,"events_truncated":false,"groups":[]}
+ "length_cs":500,"step":false,"timecode":0,"stored":5,"events_truncated":false,"events_lost":false,"groups":[]}
 {"t":"event","script":0,"index":0,"time_cs":100,"step":false,"channel":0,"cues":[1],"group":0,"row":2,
  "desc":"test A1"}
 {"t":"scripts_end","n":1,"truncated":false,"reading":false,"end":"done"}
@@ -461,7 +490,9 @@ Fired cues (one line per channel read, cues 1-based; `last` is the 0x42's
 
 Times and lengths are hundredths of a second. Up to 8 scripts and 200
 events per script are kept; beyond that `truncated` / `events_truncated` is
-set. `trigger_channel` (bytes 7-8 as BE16) and `button` are decoded but not
+set. Each script's events get their own heap block, sized from its header;
+if that allocation fails the events are counted in `stored` but not kept
+and `events_lost` is true. Event descriptions are kept up to 47 characters. `trigger_channel` (bytes 7-8 as BE16) and `button` are decoded but not
 verified on hardware. The `remote` line has a `script` object when the last
 0x41 shows a started or running script (mode bits 0x10/0x20), otherwise
 null: `{"started":true,"running":true,"awaiting_timecode":false,
@@ -600,33 +631,45 @@ waiting or running gets `busy` (409). Afterwards:
 - settings: one status request (0x66), so a channel change shows sooner;
 - firing class: status requests at 0.3 s and 1.5 s, so the remote's mode
   shows promptly, and a module walk at 0.6 s; after fire, step, play,
-  play_legacy and alternate also a fired-cue walk at 1 s;
+  play_legacy and alternate also a fired-cue read (0x6B per channel) at
+  once;
 - refresh: the 0x63 is the frame sent; the module walk follows after
   `BRIDGE_REFRESH_WAIT_MS`, as at connect;
 - fired: the 0x42 reply goes into the fired table; fired_walk: the walk
   continues (below);
 - scripts: the script read continues (below);
-- reboot_remote: the remote restarts and drops off USB. The bridge treats
-  that as a normal disconnect and reopens it when it is back; a silent link
-  or failed write within 30 s of the 0x24 is treated the same way (no root
-  port power cycle);
+- reboot_remote: the fired-this-session record is cleared. The remote
+  restarts and drops off USB. The bridge treats that as a normal disconnect
+  and reopens it when it is back; a silent link or failed write within 30 s
+  of the 0x24 is treated the same way (no root port power cycle). **The
+  remote does not always come back by itself:** see
+  `docs/protocol/verified.md`;
 - clear_scripts: the scripts are read again 10 s later.
 
-**Fired cues.** A fired-cue walk sends 0x6D FF, then 0x6D with each returned
-channel, until a 0xFF channel comes back, 20 replies, a repeated channel or
-no reply for 1.5 s. It runs on `{"cmd":"fired_walk"}`, when a 0x30 arrives
-with the fired byte non-zero (at most every 3 s), and 1 s after a fire,
-step, play or alternate command. Every 0x42 is merged into a per-channel
-table (32 channels; `fired` lines, the page's "Fired cues" table) and logged
-raw on the UART; a reply with any cue set also goes to the event log with
-its data bytes (to confirm the mask offsets after a real fire). 0x42 layouts,
-told apart by length: 14 bytes = 1-byte channel (what remote firmware 6.1.9
-sends, to 0x6B and 0x6D alike), 13 or 15+ bytes = 2-byte channel (documented,
-not seen), 12 bytes = 1-byte channel. In the 14-byte form the masks are taken
-at the documented offsets shifted for the 1-byte channel (fired bytes 5-7,
-last fired 8-10; bytes 11-12 unknown): **not yet confirmed after a real
-fire**. A first channel byte of 0xFF is the walk's end marker in every
-layout and is never stored (`42 0e 01 01 ff 00 .. 51` on 6.1.9).
+**Fired cues.** The remote keeps a per-channel record of fired cues, read
+with 0x6B. The bridge reads it one channel at a time (the channels of the
+module table plus those in the fired-this-session table): every 5 s when
+idle, every 2 s while a script plays, at once after a fire, step, play or
+alternate command, and when a 0x30 arrives with the fired byte set. A read
+is held while a control command, script read, module walk or walk is
+running, and waits up to 1.5 s for its reply. Every 0x42 is merged into a
+per-channel table (32 channels; `fired` lines, the page's "Fired cues"
+table) and into the fired-this-session table (above); a reply that changes
+the record goes to the event log with its data bytes.
+
+0x42 layout (VERIFIED on 6.1.9, 2026-12-05, after real fires): 14 bytes,
+`42 0e 01 01`, channel BE16 (bytes 4-5), fired cues bytes 6-8, last fired
+bytes 9-11 (each 3 bytes x six cues in the low bits, lowest cue first),
+byte 12 unknown (seen 00 and 01), checksum. Real frame, channel 2, cues 10,
+11 and 15 fired, 15 last: `42 0e 01 01 00 02 00 18 04 00 00 04 00 74`.
+"Last fired" is one cue for the whole remote: it moves to the newest
+channel. A channel byte of 0xFF (or channel 0x00FF) is the end marker and
+is never stored (`42 0e 01 01 ff 00 .. 51`).
+
+The 0x6D walk (`{"cmd":"fired_walk"}`, on command only) sends 0x6D FF,
+then 0x6D with each returned channel, until an end marker, 20 replies, a
+repeated channel or no reply for 1.5 s. On 6.1.9 it always returns the end
+marker at once, even with cues recorded, so it is useless there.
 
 **0x6B channel width.** Remote firmware 6.1.9 reads one channel byte: it
 answered `6b 00 02` with the record for channel 0. The bridge sends 0x6B
@@ -717,7 +760,8 @@ python3 tools/bridge_ctl.py stop
 python3 tools/bridge_ctl.py fire-disable on            # or off
 python3 tools/bridge_ctl.py --wait 8 refresh           # walk comes after the 5 s refresh wait
 python3 tools/bridge_ctl.py fired 2                    # 0x6B, fired lines in the diff
-python3 tools/bridge_ctl.py fired-walk                 # 0x6D walk
+python3 tools/bridge_ctl.py fired-walk                 # 0x6D walk (always empty on 6.1.9)
+python3 tools/bridge_ctl.py watch 120                  # read-only: new frames, mode and fired changes, 2 min
 python3 tools/bridge_ctl.py play 0 --row 3 --paused    # 0x78
 python3 tools/bridge_ctl.py pause                      # also resume, step
 python3 tools/bridge_ctl.py jump-time 600              # 0x72 (raw value)
@@ -727,7 +771,7 @@ python3 tools/bridge_ctl.py group 0 1 on               # 0x28
 python3 tools/bridge_ctl.py deadman 0 3                # 0x29
 python3 tools/bridge_ctl.py timecode 0 1               # 0x2A
 python3 tools/bridge_ctl.py module-disable 2 on        # 0x32
-python3 tools/bridge_ctl.py --wait 15 reboot-remote    # 0x24
+python3 tools/bridge_ctl.py --wait 15 reboot-remote    # plain 0x24: can leave the remote off USB; use drive.py start --reboot-remote
 python3 tools/bridge_ctl.py clear-scripts --erase      # 0x77, erases every script
 python3 tools/bridge_ctl.py --wait 8 scripts           # re-read, then prints /api/scripts
 python3 tools/bridge_ctl.py --confirm --host 192.168.1.50 remote-channel 5
@@ -1149,7 +1193,9 @@ heard; modules not heard for 30 s are dimmed), the remote's script state
 when one is started or running, a "Script progress" table (from the 0x46
 frames: running, script, elapsed time, next event, the last frame), a
 "Fired cues" table (per channel: cues
-fired, last fired, when read), a "Scripts" table (one row per script: id,
+fired, last fired, when read, and the number of reads since boot), a
+"Fired this session" table (channel, cue, source, since, whether the
+remote has listed it yet, and why it was last cleared), a "Scripts" table (one row per script: id,
 name, trigger, events, length, groups, events read), frame counters,
 watchdog and connection events, and the last 50 frames in hex with direction
 and time since boot.
@@ -1254,7 +1300,7 @@ are ignored; blank lines are ignored). Lines over 32 bytes are rejected.
 
 | Command | Reply |
 |---|---|
-| `snapshot` | `bridge`, `remote`, `show`, one `usbdev` per USB device, one `fired` per channel read, one `module` per module, `modules_end` |
+| `snapshot` | `bridge`, `remote`, `show`, one `usbdev` per USB device, one `fired` per channel read, `fired_session`, one `fired_cues` per channel in it, one `module` per module, `modules_end` |
 | `frames` | one `frame` per logged frame (up to 50, oldest first), then `frames_end` |
 | `ping` | `pong` |
 | anything else | `{"t":"error","msg":"unknown command","cmd":"..."}` (or `"command too long"`) |

@@ -304,6 +304,9 @@ void api_status_lines(const bridge_state_t *s, uint32_t now_ms, const char *fw_n
     emit(write, ctx, line, blej_modules_end(line, cap, &s->modules));
     for (unsigned i = 0; i < s->fired.n && i < COBRA_FIRED_MAX; i++)
         emit(write, ctx, line, blej_fired(line, cap, &s->fired.e[i], now_ms, false));
+    emit(write, ctx, line, blej_fired_session(line, cap, s, now_ms, false));
+    for (unsigned i = 0; i < s->shots.n && i < COBRA_SHOT_CHANNELS; i++)
+        emit(write, ctx, line, blej_fired_cues(line, cap, &s->shots.ch[i], now_ms, false));
     for (unsigned i = 0; i < s->usb_dev_n && i < USB_DEVS_MAX; i++)
         emit(write, ctx, line, blej_usbdev(line, cap, &s->usb_devs[i]));
 }

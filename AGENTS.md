@@ -40,12 +40,17 @@ Pairing and authentication belong in the final phone control channel.
 
 ## Never do
 
-- Send the remote reboot opcode **0x24** on its own. With no drive there,
-  the remote restarts and stays off USB until someone power-cycles it at
-  its own power button. The one way it is safe: `tools/drive.py start
-  --reboot-remote`, which sends 0x24 and switches the bridge into drive
-  mode at once; the remote then loads `cobra.csv` and comes back by itself
-  (verified 2026-12-05, bridge cabled straight to the remote).
+- Send the remote reboot opcode **0x24** on its own, behind the hub or
+  cabled straight. With no drive there, the remote can stay off USB until
+  someone power-cycles it at its own power button: always behind the hub,
+  and in two of three tries on the Y cable too (2026-12-05). The one safe
+  way: `tools/drive.py start --reboot-remote`
+  (`POST /api/drive/start?reboot_remote=1`), which sends 0x24 and switches
+  the bridge into drive mode at once; the remote then loads `cobra.csv`
+  and comes back by itself in about 30 s (verified three times, bridge
+  cabled straight). That reload **replaces the remote's scripts** with the
+  stored CSV, so check the stored CSV holds what the remote has (the app's
+  Restart remote button refuses otherwise).
 - Send unknown or random bytes to the remote.
 - Send clear-scripts (**0x77**) unless the owner asks.
 - Flash or probe the wrong serial port. The ESP32 is USB `303A:1001`, the
@@ -149,8 +154,12 @@ hard way:
 - 0x67 fires when armed by hand; 0x22 (arm) is ignored.
 - Script play (0x78) and stop (0x71) work; the remote sends 0x46 progress
   frames about 10 times a second.
-- Fired-cue reads use a 1-byte channel on 6.1.9; the layout of a non-empty
-  0x42 reply is still unconfirmed.
+- Fired cues: read each channel with 0x6B (1-byte channel on 6.1.9). The
+  14-byte 0x42 reply has channel BE16 in bytes 4-5, fired cues in bytes 6-8
+  and the last fired cue (one for the whole remote) in 9-11, six cues per
+  byte. The 0x6D walk always returns empty on 6.1.9, and no frame announces
+  a fire: poll. The remote records command fires in any mode, but presses
+  on the remote only while it is armed; the record clears when it restarts.
 - Scripts reach the remote only as a CSV on a USB drive at the remote's
   power-on (`docs/script-format.md`). The bridge can be that drive
   (`tools/drive.py`, verified on 6.1.9), but only cabled straight to the

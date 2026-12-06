@@ -9,7 +9,10 @@
  * Drive mode (firmware/README.md, "Drive mode"):
  *   POST /api/drive/csv      raw file body
  *   POST /api/drive/start    {"restart":false}: be a USB drive at the next power-up
+ *   POST /api/drive/start?reboot_remote=1  {}: send the remote reboot (0x24), restart into drive mode
+ *                            at once; the remote reloads the CSV and is back in about 30 s
  *   POST /api/drive/stop     clears a pending arm
+ *   GET  /api/drive/csv      the stored file; 404 if none
  *   GET  /api/drive          `drive` line, then `drive_session` or `drive_last`
  */
 import { Library, parseLibrary } from "../library/model";
@@ -160,6 +163,32 @@ export class LibraryClient {
     const v = safeJson(await res.text());
     const ok = res.status === 200 && v.ok === true;
     return { ok, error: ok ? null : errorText(v, res.status) };
+  }
+
+  /** The stored cobra.csv, or null if none (404). */
+  async getCsv(): Promise<string | null> {
+    const res = await this.req("/api/drive/csv", { method: "GET" }, READ_MS);
+    if (res.status === 404) return null;
+    const text = await res.text();
+    if (res.status !== 200) throw new TransportError(`/api/drive/csv: HTTP ${res.status}`, "http", res.status);
+    return text;
+  }
+
+  /**
+   * Restart the remote through drive mode (lib/remoteRestart.ts): 0x24, then the bridge restarts into
+   * drive mode and the remote reloads the stored CSV. Check the CSV matches the remote's scripts first.
+   */
+  async restartRemoteViaDrive(): Promise<{ ok: boolean; error: string | null }> {
+    const res = await this.req(
+      "/api/drive/start?reboot_remote=1",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" },
+      WRITE_MS,
+    );
+    if (res.status === 404) throw LibraryClient.notSupported("/api/drive/start");
+    const v = safeJson(await res.text());
+    // Firmware that ignores ?reboot_remote=1 answers without "reboot_remote": true.
+    const ok = res.status === 200 && v.ok === true && v.reboot_remote === true;
+    return { ok, error: ok ? null : res.status === 200 && v.ok === true ? "this bridge firmware cannot reboot the remote into drive mode" : errorText(v, res.status) };
   }
 
   async stopDrive(): Promise<{ ok: boolean; error: string | null }> {

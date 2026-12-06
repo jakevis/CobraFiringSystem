@@ -583,15 +583,9 @@ bool cobra_decode_fired(const cobra_msg_t *m, cobra_fired_t *o)
     memset(o, 0, sizeof(*o));
     if (!m || m->type != COBRA_RX_FIRED) return false;
     const uint8_t *d = m->data;
-    if (m->len == 9) {            /* frame == 14 (fw 6.1.9): 1-byte channel; raw[11-12] unknown */
-        o->width = 1;
-        o->channel = d[0];
-        o->end = d[0] == 0xFF;
-        o->fired = six_bits(d + 1);
-        o->last = six_bits(d + 4);
-        return true;
-    }
-    if (m->len >= 8) {            /* frame 13 or >= 15: 2-byte channel (documented, not seen) */
+    /* frame >= 13: 2-byte channel. The 14-byte form is what fw 6.1.9 sends (verified 2026-12-05 after real
+       fires: `42 0e 01 01 00 02 00 18 04 00 00 04 00 74` = channel 2, fired 10, 11, 15, last 15); raw[12] unknown. */
+    if (m->len >= 8) {
         o->width = 2;
         o->channel = be16(d);
         o->end = d[0] == 0xFF || o->channel == 0x00FF;
@@ -641,6 +635,115 @@ bool cobra_fired_merge(cobra_fired_table_t *t, const cobra_fired_t *f, uint32_t 
     t->e[i].last = f->last;
     t->e[i].heard_ms = now_ms;
     return true;
+}
+
+/* ---------------------------------------------------- fired this session */
+
+#define SHOT_CUE_MASK ((1u << COBRA_SHOT_CUES) - 1u)
+
+void cobra_shots_clear(cobra_shots_t *t)
+{
+    memset(t, 0, sizeof(*t));
+}
+
+/* The channel's entry, created (sorted) if `create`; NULL if absent or no room. */
+static cobra_shot_ch_t *shot_ch(cobra_shots_t *t, uint16_t channel, bool create)
+{
+    size_t i = 0;
+    while (i < t->n && t->ch[i].channel < channel) i++;
+    if (i < t->n && t->ch[i].channel == channel) return &t->ch[i];
+    if (!create || t->n >= COBRA_SHOT_CHANNELS) return NULL;
+    memmove(&t->ch[i + 1], &t->ch[i], sizeof(t->ch[0]) * (t->n - i));
+    t->n++;
+    memset(&t->ch[i], 0, sizeof(t->ch[i]));
+    t->ch[i].channel = channel;
+    return &t->ch[i];
+}
+
+static void shot_drop_empty(cobra_shots_t *t)
+{
+    size_t k = 0;
+    for (size_t i = 0; i < t->n; i++)
+        if (t->ch[i].mask) t->ch[k++] = t->ch[i];
+    t->n = (uint8_t)k;
+}
+
+static unsigned popcount32(uint32_t v)
+{
+    unsigned n = 0;
+    for (; v; v &= v - 1) n++;
+    return n;
+}
+
+unsigned cobra_shots_mark(cobra_shots_t *t, uint16_t channel, uint32_t mask, cobra_shot_src_t src, uint32_t now_ms)
+{
+    mask &= SHOT_CUE_MASK;
+    if (!mask) return 0;
+    cobra_shot_ch_t *c = shot_ch(t, channel, true);
+    if (!c) {
+        t->refused += popcount32(mask);
+        return 0;
+    }
+    uint32_t add = mask & ~c->mask;
+    for (unsigned k = 0; k < COBRA_SHOT_CUES; k++) {
+        if (!(add & (1u << k))) continue;
+        c->t_ms[k] = now_ms;
+        c->src[k] = (uint8_t)src;
+    }
+    c->mask |= add;
+    return popcount32(add);
+}
+
+bool cobra_shots_read(cobra_shots_t *t, uint16_t channel, uint32_t mask, cobra_shot_src_t new_src, uint32_t now_ms)
+{
+    mask &= SHOT_CUE_MASK;
+    cobra_shot_ch_t *c = shot_ch(t, channel, mask != 0);
+    if (!c) {
+        if (mask) t->refused += popcount32(mask);
+        return false;
+    }
+    bool changed = false;
+    c->read_ms = now_ms ? now_ms : 1;
+    for (unsigned k = 0; k < COBRA_SHOT_CUES; k++) {
+        uint32_t bit = 1u << k;
+        if (mask & bit) {
+            if (!(c->mask & bit)) {
+                c->t_ms[k] = now_ms;
+                c->src[k] = (uint8_t)new_src;
+                c->mask |= bit;
+                changed = true;
+            }
+            if (!(c->confirmed & bit)) changed = true;
+            c->confirmed |= bit;
+        } else if (c->mask & bit) {
+            bool pending = !(c->confirmed & bit) && now_ms - c->t_ms[k] < COBRA_SHOT_PENDING_MS;
+            if (pending) continue;
+            c->mask &= ~bit;
+            c->confirmed &= ~bit;
+            c->src[k] = 0;
+            c->t_ms[k] = 0;
+            changed = true;
+        }
+    }
+    if (!c->mask) shot_drop_empty(t);
+    return changed;
+}
+
+unsigned cobra_shots_count(const cobra_shots_t *t)
+{
+    unsigned n = 0;
+    for (size_t i = 0; i < t->n && i < COBRA_SHOT_CHANNELS; i++) n += popcount32(t->ch[i].mask);
+    return n;
+}
+
+const char *cobra_shot_src_name(uint8_t src)
+{
+    switch (src) {
+    case COBRA_SHOT_APP:    return "app";
+    case COBRA_SHOT_REMOTE: return "remote";
+    case COBRA_SHOT_SCRIPT: return "script";
+    default:                return "?";
+    }
 }
 
 /* NUL-terminated string from data[at] (bounded by len), printable ASCII kept, others '?'.
@@ -750,9 +853,18 @@ bool cobra_scripts_add_event(cobra_script_index_t *ix, cobra_script_events_t *ev
         si->events_truncated = true;
         return false;
     }
-    if (ev) ev->e[slot][si->stored] = *e;
+    if (ev) {
+        if (ev->e[slot] && ev->n[slot] < ev->cap[slot]) ev->e[slot][ev->n[slot]++] = *e;
+        else si->events_lost = true;
+    }
     si->stored++;
     return true;
+}
+
+uint16_t cobra_script_events_cap(uint16_t events)
+{
+    if (events < 1) return 1;
+    return events > COBRA_SCRIPT_EVENTS_MAX ? COBRA_SCRIPT_EVENTS_MAX : events;
 }
 
 /* ---------------------------------------------------------- acknowledgement */

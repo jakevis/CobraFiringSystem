@@ -7,15 +7,16 @@ import { useState } from "react";
 import { RefreshControl, ScrollView, StyleSheet, View } from "react-native";
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 
-import { firedOnChannel, moduleTitle } from "../api/status";
+import { firedOnChannel, lastFiredOnChannel, moduleTitle } from "../api/status";
 import { bridgeProblem } from "../components/BridgeBits";
-import { CueLegend } from "../components/Cues";
+import { CueLegend, FiredSummary } from "../components/Cues";
 import { ModuleIcon } from "../components/icons";
 import { ModuleRow } from "../components/ModuleBits";
 import { Screen, useOpenSettings } from "../components/Screen";
 import { EmptyState, Section, Tap } from "../components/ui";
 import { useBridge } from "../hooks/useBridge";
 import { useLayout } from "../hooks/useLayout";
+import { useNeededCues } from "../hooks/useNeededCues";
 import { useNow } from "../hooks/useNow";
 import { flashingCues } from "../lib/bridgeState";
 import type { ModulesStackParamList } from "../navigation/ModulesStack";
@@ -32,11 +33,13 @@ export default function ModulesScreen({ navigation }: Props) {
   const { state, refreshNow } = useBridge();
   const { tablet, contentWidth } = useLayout();
   const now = useNow(250);
+  const neededOn = useNeededCues();
   const openSettings = useOpenSettings();
   const [pulling, setPulling] = useState(false);
   const [selected, setSelected] = useState<number | null>(null);
   const status = state.status;
   const mods = status?.modules ?? [];
+  const anyNeeded = mods.some((m) => m.channel !== null && [...neededOn(m.channel)].some((c) => !m.cont.includes(c)));
   const split = tablet && contentWidth >= 680;
   const selectedId = selected !== null && mods.some((m) => m.id === selected) ? selected : (mods[0]?.id ?? null);
 
@@ -88,6 +91,8 @@ export default function ModulesScreen({ navigation }: Props) {
               m={m}
               fired={m.channel === null ? NONE : firedOnChannel(status, m.channel)}
               flashing={m.channel === null ? NONE : flashingCues(state, m.channel, now)}
+              last={m.channel === null ? NONE : lastFiredOnChannel(status, m.channel)}
+              needed={m.channel === null ? NONE : neededOn(m.channel)}
             />
           </Tap>
         );
@@ -99,7 +104,8 @@ export default function ModulesScreen({ navigation }: Props) {
     return (
       <Screen title="Modules" refreshControl={refresh} dimWhenStale>
         {list}
-        <CueLegend />
+        <CueLegend showNeeded={anyNeeded} />
+        <FiredSummary status={status} channel={null} now={now} />
       </Screen>
     );
   }
@@ -109,7 +115,8 @@ export default function ModulesScreen({ navigation }: Props) {
       <View style={styles.split}>
         <ScrollView style={styles.listCol} contentContainerStyle={styles.colContent} refreshControl={refresh}>
           {list}
-          <CueLegend />
+          <CueLegend showNeeded={anyNeeded} />
+          <FiredSummary status={status} channel={null} now={now} />
         </ScrollView>
         <ScrollView style={styles.detailCol} contentContainerStyle={styles.colContent}>
           {selectedId !== null ? <ModuleDetailPanel key={selectedId} id={selectedId} /> : null}

@@ -333,7 +333,11 @@ static void test_fired_and_scripts(void)
     n = blej_script(line, sizeof(line), &si);
     CHECK(valid_line(line, n) && n < BLEJ_LINE_MAX);
     CHECK(has(line, "{\"t\":\"script\",\"id\":254,") && has(line, "\"button\":18,") &&
-          has(line, "\"stored\":200,\"events_truncated\":true"));
+          has(line, "\"stored\":200,\"events_truncated\":true,\"events_lost\":false"));
+    si.events_lost = true;
+    n = blej_script(line, sizeof(line), &si);
+    CHECK(valid_line(line, n) && n < BLEJ_LINE_MAX && has(line, "\"events_lost\":true"));
+    si.events_lost = false;
     si.hdr.button1 = -1;
     si.n_groups = 0;
     n = blej_script(line, sizeof(line), &si);
@@ -363,6 +367,46 @@ static void test_fired_and_scripts(void)
 }
 
 /* Every line of a full snapshot with 40 modules, as ble_link.c sends it, stays under 512. */
+/* fired_session / fired_cues: content, cmp form, and the worst case stays under the line limit. */
+static void test_fired_session(void)
+{
+    static bridge_state_t s;
+    char line[BLEJ_LINE_MAX + 1];
+    memset(&s, 0, sizeof(s));
+    snprintf(s.shots_cleared, sizeof(s.shots_cleared), "remote reconnected");
+    size_t n = blej_fired_session(line, sizeof(line), &s, 500, false);
+    CHECK(valid_line(line, n) && has(line, "{\"t\":\"fired_session\",\"channels\":0,\"cues\":0,\"refused\":0,"
+                                          "\"cleared\":\"remote reconnected\",\"cleared_ago_ms\":500}"));
+    n = blej_fired_session(line, sizeof(line), &s, 500, true);
+    CHECK(valid_line(line, n) && !has(line, "cleared_ago_ms"));
+    /* Worst case: channel 65535, all 18 cues, the longest ages, mixed sources, all pending, uint32 limits. */
+    cobra_shot_ch_t c;
+    memset(&c, 0, sizeof(c));
+    c.channel = 65535;
+    c.mask = (1u << 18) - 1;
+    c.read_ms = 1;
+    for (unsigned k = 0; k < 18; k++) {
+        c.t_ms[k] = 1;
+        c.src[k] = (uint8_t)(1 + k % 3);
+    }
+    n = blej_fired_cues(line, sizeof(line), &c, 0, false);   /* ages wrap to 4294967295 */
+    CHECK(valid_line(line, n) && n < BLEJ_LINE_MAX && has(line, "\"pending\":[1,2,3,") && has(line, "4294967295"));
+    s.shots.n = 1;
+    s.shots.refused = 4294967295u;
+    s.shots.ch[0] = c;
+    snprintf(s.shots_cleared, sizeof(s.shots_cleared), "%s", "xxxxxxxxxxxxxxxxxxxxxxx");
+    n = blej_fired_session(line, sizeof(line), &s, 0, false);
+    CHECK(valid_line(line, n) && n < BLEJ_LINE_MAX && has(line, "\"cues\":18"));
+    /* cmp: no ages; a confirmed cue is not pending. */
+    c.channel = 2;
+    c.mask = 1u << 9;
+    c.confirmed = 1u << 9;
+    c.src[9] = COBRA_SHOT_APP;
+    n = blej_fired_cues(line, sizeof(line), &c, 0, true);
+    CHECK(valid_line(line, n) && !strcmp(line, "{\"t\":\"fired_cues\",\"channel\":2,\"cues\":[10],\"app\":[10],"
+                                              "\"remote\":[],\"script\":[],\"pending\":[]}\n"));
+}
+
 static void test_full_snapshot_sizes(void)
 {
     full_state();
@@ -595,6 +639,7 @@ int main(void)
     test_messages();
     test_full_snapshot_sizes();
     test_fired_and_scripts();
+    test_fired_session();
     test_show();
     test_chunks();
     test_commands();

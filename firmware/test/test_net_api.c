@@ -232,7 +232,7 @@ static void test_status_lines(void)
     memset(&out, 0, sizeof(out));
     api_status_lines(&st, 5000, "cobra_bridge", "d8d8ed6-dirty+20261204.153012", "0123456789ab", line, sizeof(line), sink, &out);
     CHECK(lines_ok(&out, types, sizeof(types)));
-    CHECK(!strcmp(types, "hello,net,control,bridge,remote,show,modules_end"));
+    CHECK(!strcmp(types, "hello,net,control,bridge,remote,show,modules_end,fired_session"));
     CHECK(strstr(out.text, "\"read_only\":true,\"control\":\"none\"") != NULL);
     CHECK(strstr(out.text, "{\"t\":\"control\",\"enabled\":false,\"settings\":false,\"firing\":false,\"maint\":false,\"auth\":\"none\",\"accepted\":0,\"refused\":0,"
                            "\"last\":null}\n") != NULL);
@@ -257,7 +257,7 @@ static void test_status_lines(void)
     memset(&out, 0, sizeof(out));
     api_status_lines(&st, 5000, "cobra_bridge", "v1", NULL, line, sizeof(line), sink, &out);
     CHECK(lines_ok(&out, types, sizeof(types)));
-    CHECK(!strcmp(types, "hello,net,control,bridge,remote,show,module,module,modules_end,usbdev,usbdev"));
+    CHECK(!strcmp(types, "hello,net,control,bridge,remote,show,module,module,modules_end,fired_session,usbdev,usbdev"));
     CHECK(strstr(out.text, "\"device\":null,") != NULL);   /* no id given */
     /* Fired-cue lines after modules_end; script lines never in /api/status. */
     cobra_fired_t f = { .channel = 2, .width = 2, .fired = 1u | 1u << 17, .last = 1u };
@@ -267,9 +267,26 @@ static void test_status_lines(void)
     memset(&out, 0, sizeof(out));
     api_status_lines(&st, 5000, "cobra_bridge", "v1", NULL, line, sizeof(line), sink, &out);
     CHECK(lines_ok(&out, types, sizeof(types)));
-    CHECK(!strcmp(types, "hello,net,control,bridge,remote,show,module,module,modules_end,fired,usbdev,usbdev"));
+    CHECK(!strcmp(types, "hello,net,control,bridge,remote,show,module,module,modules_end,fired,fired_session,usbdev,usbdev"));
     CHECK(strstr(out.text, "{\"t\":\"fired\",\"channel\":2,\"fired\":[1,18],\"last\":[1],\"heard_ms\":1000}\n") != NULL);
     cobra_fired_clear(&st.fired);
+    /* Fired this session: the header always, then one fired_cues line per channel. */
+    snprintf(st.shots_cleared, sizeof(st.shots_cleared), "reboot_remote");
+    st.shots_cleared_ms = 1000;
+    CHECK(cobra_shots_mark(&st.shots, 2, 1u << 9, COBRA_SHOT_APP, 2000) == 1);
+    CHECK(cobra_shots_read(&st.shots, 2, 1u << 9 | 1u << 14, COBRA_SHOT_REMOTE, 4000));
+    CHECK(cobra_shots_mark(&st.shots, 3, 1u, COBRA_SHOT_SCRIPT, 4500) == 1);
+    memset(&out, 0, sizeof(out));
+    api_status_lines(&st, 5000, "cobra_bridge", "v1", NULL, line, sizeof(line), sink, &out);
+    CHECK(lines_ok(&out, types, sizeof(types)));
+    CHECK(!strcmp(types, "hello,net,control,bridge,remote,show,module,module,modules_end,fired_session,fired_cues,fired_cues,usbdev,usbdev"));
+    CHECK(strstr(out.text, "{\"t\":\"fired_session\",\"channels\":2,\"cues\":3,\"refused\":0,\"cleared\":\"reboot_remote\","
+                           "\"cleared_ago_ms\":4000}\n") != NULL);
+    CHECK(strstr(out.text, "{\"t\":\"fired_cues\",\"channel\":2,\"cues\":[10,15],\"ago_ms\":[3000,1000],\"app\":[10],"
+                           "\"remote\":[15],\"script\":[],\"pending\":[],\"read_ms\":1000}\n") != NULL);
+    CHECK(strstr(out.text, "{\"t\":\"fired_cues\",\"channel\":3,\"cues\":[1],\"ago_ms\":[500],\"app\":[],"
+                           "\"remote\":[],\"script\":[1],\"pending\":[1],\"read_ms\":null}\n") != NULL);
+    cobra_shots_clear(&st.shots);
     st.scripts.n = 0;
     CHECK(strstr(out.text, "\"bssid\":null,\"channel\":null") != NULL);   /* connected, AP not read yet */
     CHECK(strstr(out.text, "\"ssid\":\"Home \\\"5G\\\"\\\\\"") != NULL);
@@ -347,6 +364,74 @@ static void test_scripts_lines(void)
     CHECK(strstr(out.text, "{\"t\":\"event\",\"script\":4,\"index\":1,\"time_cs\":200,\"step\":false,\"channel\":0,"
                            "\"cues\":[1],\"group\":0,\"row\":3,\"desc\":\"test A2\"}\n") != NULL);
     CHECK(strstr(out.text, "\"n\":2,\"truncated\":true,\"reading\":false,\"end\":\"done\"") != NULL);
+    memset(&st, 0, sizeof(st));
+}
+
+/* The store as the USB task fills it (cobra_scripts_add_event into per-script blocks) and web.c reads it. */
+static cobra_script_events_t store;
+
+static size_t store_fetch(void *ctx, int slot, cobra_script_event_t *out, size_t max)
+{
+    (void)ctx;
+    if (slot < 0 || slot >= COBRA_SCRIPTS_MAX || !store.e[slot]) return 0;
+    size_t n = store.n[slot] < max ? store.n[slot] : max;
+    memcpy(out, store.e[slot], n * sizeof(*out));
+    return n;
+}
+
+/* Regression: the bench remote's "Opener" (6 events) read into the store must come out as 6 event lines.
+   Before, the store was one 70 KB block that the bridge could not allocate: `stored` said 6, no lines. */
+static void test_scripts_store_end_to_end(void)
+{
+    static sink_t out;
+    static cobra_script_event_t buf[COBRA_SCRIPT_EVENTS_MAX];
+    static const uint32_t T[6] = { 0, 250, 500, 700, 900, 2900 };
+    static const uint16_t CH[6] = { 0, 0, 0, 0, 1, 0 };
+    static const uint32_t CUE[6] = { 1u << 0, 1u << 1, 1u << 2, 1u << 3, 1u << 0, 1u << 5 };
+    char types[512];
+    memset(&st, 0, sizeof(st));
+    memset(&store, 0, sizeof(store));
+    cobra_script_hdr_t h = { 0 };
+    h.id = 0;
+    h.events = 6;
+    h.length_cs = 2900;
+    snprintf(h.name, sizeof(h.name), "Opener");
+    int slot = cobra_scripts_add(&st.scripts, &h);
+    CHECK(slot == 0);
+    static cobra_script_event_t block[6];
+    store.e[0] = block;
+    store.cap[0] = cobra_script_events_cap(h.events);
+    for (unsigned i = 0; i < 6; i++) {
+        cobra_script_event_t e;
+        memset(&e, 0, sizeof(e));
+        e.script = 0;
+        e.index = (uint16_t)i;
+        e.time_cs = T[i];
+        e.channel = CH[i];
+        e.cues = CUE[i];
+        e.row = (uint16_t)(i + 2);
+        snprintf(e.desc, sizeof(e.desc), "Opener %u", i + 1);
+        CHECK(cobra_scripts_add_event(&st.scripts, &store, slot, &e));
+    }
+    memset(&out, 0, sizeof(out));
+    api_scripts_lines(&st, store_fetch, NULL, buf, COBRA_SCRIPT_EVENTS_MAX, line, sizeof(line), sink, &out);
+    CHECK(lines_ok(&out, types, sizeof(types)) && !strcmp(types, "script,event,event,event,event,event,event,scripts_end"));
+    CHECK(strstr(out.text, "\"stored\":6,\"events_truncated\":false,\"events_lost\":false") != NULL);
+    CHECK(strstr(out.text, "{\"t\":\"event\",\"script\":0,\"index\":4,\"time_cs\":900,\"step\":false,\"channel\":1,"
+                           "\"cues\":[1],\"group\":0,\"row\":6,\"desc\":\"Opener 5\"}\n") != NULL);
+    CHECK(strstr(out.text, "\"index\":5,\"time_cs\":2900,\"step\":false,\"channel\":0,\"cues\":[6]") != NULL);
+
+    /* No block (allocation failed): the script line says the events were lost instead of claiming them. */
+    memset(&st, 0, sizeof(st));
+    memset(&store, 0, sizeof(store));
+    CHECK(cobra_scripts_add(&st.scripts, &h) == 0);
+    cobra_script_event_t e;
+    memset(&e, 0, sizeof(e));
+    CHECK(cobra_scripts_add_event(&st.scripts, &store, 0, &e));
+    memset(&out, 0, sizeof(out));
+    api_scripts_lines(&st, store_fetch, NULL, buf, COBRA_SCRIPT_EVENTS_MAX, line, sizeof(line), sink, &out);
+    CHECK(lines_ok(&out, types, sizeof(types)) && !strcmp(types, "script,scripts_end"));
+    CHECK(strstr(out.text, "\"stored\":1,\"events_truncated\":false,\"events_lost\":true") != NULL);
     memset(&st, 0, sizeof(st));
 }
 
@@ -496,6 +581,7 @@ int main(void)
     test_status_lines();
     test_control_json();
     test_scripts_lines();
+    test_scripts_store_end_to_end();
     test_frames_lines();
     test_version_json();
     test_sig_hex();
