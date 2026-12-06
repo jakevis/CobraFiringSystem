@@ -1,8 +1,10 @@
 /**
- * The library: scenes, shows, stock, the cue inventory and the wiring list, kept
- * on the bridge (and on this device), not on the remote. A show reaches
- * the remote only when it is sent (Show screen). Phone: a list per tab, tap
- * to edit. iPad: scenes and shows show the list beside the editor.
+ * The library: stock, shows, each show's cue map and scenes, kept on the
+ * bridge (and on this device), not on the remote. Tabs in workflow order:
+ * buy stock, make a show, put the stock on its cues, write the scenes. A
+ * show reaches the remote only when it is sent (Show screen). Phone: a list
+ * per tab, tap to edit. iPad: scenes and shows show the list beside the
+ * editor. The wiring list (Wire up) is field work and lives under Modules.
  */
 import Ionicons from "@expo/vector-icons/Ionicons";
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
@@ -25,9 +27,8 @@ import CuesPanel from "./CuesPanel";
 import { SceneEditorPanel } from "./SceneEditor";
 import { ShowEditorPanel } from "./ShowEditor";
 import StockPanel from "./StockPanel";
-import WireUpPanel from "./WireUpPanel";
 
-export const LIBRARY_TABS = ["Scenes", "Shows", "Stock", "Cues", "Wire up"] as const;
+export const LIBRARY_TABS = ["Stock", "Shows", "Cues", "Scenes"] as const;
 export type LibraryTab = (typeof LIBRARY_TABS)[number];
 
 type Props = NativeStackScreenProps<LibraryStackParamList, "LibraryHome">;
@@ -216,7 +217,7 @@ function ShowList({ selected, onOpen }: { selected: string | null; onOpen: (id: 
 }
 
 export default function LibraryScreen({ navigation, route }: Props) {
-  const tab: LibraryTab = route.params?.tab && LIBRARY_TABS.includes(route.params.tab) ? route.params.tab : "Scenes";
+  const tab: LibraryTab = route.params?.tab && LIBRARY_TABS.includes(route.params.tab) ? route.params.tab : "Stock";
   const { tablet, contentWidth } = useLayout();
   const { lib } = useLibrary();
   const split = tablet && contentWidth >= 900 && (tab === "Scenes" || tab === "Shows");
@@ -266,11 +267,10 @@ export default function LibraryScreen({ navigation, route }: Props) {
   return (
     <Screen title="Library" maxWidth={tablet ? LIBRARY_WIDTH : undefined}>
       {head}
-      {tab === "Scenes" ? <SceneList selected={null} onOpen={openScene} /> : null}
-      {tab === "Shows" ? <ShowList selected={null} onOpen={openShow} /> : null}
       {tab === "Stock" ? <StockPanel /> : null}
+      {tab === "Shows" ? <ShowList selected={null} onOpen={openShow} /> : null}
       {tab === "Cues" ? <CuesPanel /> : null}
-      {tab === "Wire up" ? <WireUpPanel onOpenScene={(id) => navigation.navigate("SceneEdit", { id })} /> : null}
+      {tab === "Scenes" ? <SceneList selected={null} onOpen={openScene} /> : null}
       {note}
     </Screen>
   );

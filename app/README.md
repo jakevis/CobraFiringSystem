@@ -73,6 +73,16 @@ bottom; on a phone, on the Fire and script screens).
   strip. Tap a module for its cue grid and to set its igniter (eMatch /
   clip-on) and voltage (9, 12, 14.8, 18, 24 V): the reply appears as a toast,
   then the new value once the module reports it.
+  **Wire up**, the other view at the top of Modules (`/Modules?view=Wire up`),
+  is the wiring checklist for the field: a show picker (the same picked show
+  as Library Cues), then per channel the cues in order with the firework for
+  each, a tick box per cue (stored as `"wired": true`), and with the module
+  live its continuity per cue, calling out "No continuity" on a planned cue
+  and "Continuity, but nothing planned here". Runs of empty cues fold into
+  one line. Below: cues of this show that none of its scenes use, and its
+  scenes' events on an empty cue (tap one to open the scene in the Library).
+  It works from the library, so it shows with no bridge too; continuity
+  needs the module live.
 - **Fire**: a banner that says which state it is in: LOCKED (and why),
   TEST FIRE ("Remote is in TEST: cues are sent but nothing fires.") or LIVE
   ("ARMED: holding a cue fires it."); a channel picker (a key icon marks a
@@ -96,30 +106,25 @@ bottom; on a phone, on the Fire and script screens).
   Status is polled every 250 ms while a script runs. Past / next comes from
   the bridge's `next_event`; only the clock is advanced locally between polls
   (at most 1 s past the last report).
-- **Library**: scenes, shows, stock, each show's cue map and a wiring list.
-  Stock, planned modules and scenes are shared; each show has its own cue
-  map (which firework is on which cue, the firing positions, where each
-  module stands). The Cues and Wire up parts work on one show, picked at
-  their top (remembered on this device; with one show it is that show).
-  These live on the bridge (`/api/library`, one JSON document) and on this
-  device, **not on the remote**: the Scripts tab shows what the remote holds
-  now. Five parts, picked at the top (Scenes, Shows, Stock, Cues, Wire up),
-  and **Paste import** beside the saved-state line on every part:
-  - *Scenes*: a scene is one script for the remote: name, trigger button
-    (1-18, STEP, AUTO-FIRE), optional trigger and return channel, and timed
-    events (time, channel, cue, optional note). New, duplicate (gets the next
-    free trigger button), delete (tap twice; also takes it out of its shows).
-    An event is picked from the channels of the planned modules, merged with
-    the modules the bridge sees now (with their continuity), and shows the
-    firework on each cue from the cue map of the scene's show (in several
-    shows: a pick at the top of its events; in none: the only show, else
-    none). The editor shows the length and flags a cue used twice, a cue
-    with nothing in that cue map and events
-    out of time order (with "Sort by time"). Names and notes cannot hold
-    commas, quote marks or line breaks (the remote's file is CSV).
-    **Preview** (on a scene, and on a show) plays it full screen as a rough
-    fireworks picture from the library, with play/pause, scrub and names on
-    or off ([../docs/simulation.md](../docs/simulation.md)).
+- **Library**: stock, shows, each show's cue map and scenes. Stock,
+  planned modules and scenes are shared; each show has its own cue map
+  (which firework is on which cue, the firing positions, where each module
+  stands). The Cues part (and Wire up under Modules) works on one show,
+  picked at its top (remembered on this device; with one show it is that
+  show). These live on the bridge (`/api/library`, one JSON document) and
+  on this device, **not on the remote**: the Scripts tab shows what the
+  remote holds now. Four parts, picked at the top in the order the work is
+  done (Stock, Shows, Cues, Scenes; Stock when none is given), and **Paste
+  import** beside the saved-state line on every part:
+  - *Stock*: the fireworks owned before they are on a cue (`stock`
+    section), grouped by category, each with how many are owned and how
+    many each show's cue map uses ("used by Bench: 3, Evening: 2 · you own
+    10"; cues whose `stock_id` is its id); "left" is what the busiest show
+    leaves, a show needing more than owned is flagged "N short" and named,
+    and a line lists what is used across shows (not consumed). Add, edit (name, category with suggestions,
+    how many, seconds, shots, calibre, supplier, product code, notes) and
+    delete (tap twice); deleting an item that cues use keeps the firework
+    name on those cues and removes only their `stock_id`.
   - *Shows*: a named, ordered set of scenes, each with its own cue map.
     **New show**, when there are shows already, asks whether to start with
     an empty cue map or a copy of another show's (optionally its scenes too). Sending is blocked when two
@@ -138,15 +143,6 @@ bottom; on a phone, on the Fire and script screens).
     when the bridge sends the events, each event; it lists what differs, so
     an older script with the same name is not taken as loaded. "Cancel the
     load" clears the arm (`POST /api/drive/stop`).
-  - *Stock*: the fireworks owned before they are on a cue (`stock`
-    section), grouped by category, each with how many are owned and how
-    many each show's cue map uses ("used by Bench: 3, Evening: 2 · you own
-    10"; cues whose `stock_id` is its id); "left" is what the busiest show
-    leaves, a show needing more than owned is flagged "N short" and named,
-    and a line lists what is used across shows (not consumed). Add, edit (name, category with suggestions,
-    how many, seconds, shots, calibre, supplier, product code, notes) and
-    delete (tap twice); deleting an item that cues use keeps the firework
-    name on those cues and removes only their `stock_id`.
   - *Cues*: planned modules, one `modules` entry per physical module: an
     18M covers its channel; `{"channel":N,"type":"36M"}` covers N (bank A)
     and N+1 (bank B), and every channel list names them "36M <name> bank
@@ -158,6 +154,21 @@ bottom; on a phone, on the Fire and script screens).
     firework can be picked from stock (search; each shows how many are
     left): that sets `stock_id` and copies the name and the duration; a
     free name still works, and "Not from stock" removes the link.
+  - *Scenes*: a scene is one script for the remote: name, trigger button
+    (1-18, STEP, AUTO-FIRE), optional trigger and return channel, and timed
+    events (time, channel, cue, optional note). New, duplicate (gets the next
+    free trigger button), delete (tap twice; also takes it out of its shows).
+    An event is picked from the channels of the planned modules, merged with
+    the modules the bridge sees now (with their continuity), and shows the
+    firework on each cue from the cue map of the scene's show (in several
+    shows: a pick at the top of its events; in none: the only show, else
+    none). The editor shows the length and flags a cue used twice, a cue
+    with nothing in that cue map and events
+    out of time order (with "Sort by time"). Names and notes cannot hold
+    commas, quote marks or line breaks (the remote's file is CSV).
+    **Preview** (on a scene, and on a show) plays it full screen as a rough
+    fireworks picture from the library, with play/pause, scrub and names on
+    or off ([../docs/simulation.md](../docs/simulation.md)).
   - **Paste import** (`/Library/import`): paste an AI assistant's answer
     (prose and a ```` ```json ```` fence are fine; on the web a "Paste from
     clipboard" button too). The app takes the first JSON object with
@@ -173,12 +184,6 @@ bottom; on a phone, on the Fire and script screens).
     through the sync engine like any edit. Code: `src/library/importDoc.ts`,
     `src/library/validate.ts` (the same checks as `tools/scenes.py
     validate`), `src/screens/ImportScreen.tsx`.
-  - *Wire up*: per channel, the cues in order with the firework for each, a
-    tick box per cue (stored as `"wired": true`), and with the module live
-    its continuity per cue, calling out "No continuity" on a planned cue and
-    "Continuity, but nothing planned here". Runs of empty cues fold into one
-    line. Below: cues of this show that none of its scenes use, and its
-    scenes' events on an empty cue.
 - **Settings**: bridge address (`cobra-bridge.local` by default; quick picks
   `192.168.4.1` for the bridge's own WiFi and, in development builds,
   `localhost:8787` for the mock), fallback IP, status polling interval,
@@ -352,7 +357,7 @@ npm run serve:web      # serves dist/ on port 8090 on all interfaces (--port N f
 ```
 
 Each tab has its own URL: `/Status`, `/Modules`, `/Modules/2`, `/Fire`,
-`/Scripts`, `/Scripts/0`, `/Library` (`?tab=Shows`, `Stock`, `Cues`, `Wire up`),
+`/Scripts`, `/Scripts/0`, `/Modules?view=Wire up`, `/Library` (`?tab=Shows`, `Cues`, `Scenes`; Stock by default),
 `/Library/scene/<id>`, `/Library/show/<id>`, `/Library/import`, `/Settings`, and the browser tab title follows the
 screen. `?bridge=<address>` on any URL sets the bridge address, e.g.
 `http://localhost:8090/Fire?bridge=localhost:8787` for the mock.
@@ -593,8 +598,8 @@ src/components/           ui.tsx (Tap, Chip, Button, Section, Row, Tile, EmptySt
                           Cues, ModuleBits, HoldButton, Toast, Screen
 src/components/icons/     custom SVG icons (24 pt grid, rounded strokes, currentColor)
 src/lib/haptics.ts        haptics (no-op on web)
-src/screens/              Status, Modules, Module detail, Fire, Scripts, Script detail, Settings,
-                          Library (Scenes / Shows / Stock / Cues / Wire up), Scene editor, Show editor,
+src/screens/              Status, Modules (Modules / Wire up), Module detail, Fire, Scripts, Script detail, Settings,
+                          Library (Stock / Shows / Cues / Scenes), Scene editor, Show editor,
                           Paste import,
                           IconGallery (/Icons, not in the tabs)
 src/navigation/           custom tab bar / sidebar (TabBar.tsx), Modules, Scripts and Library stacks,

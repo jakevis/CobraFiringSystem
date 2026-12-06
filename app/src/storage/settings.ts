@@ -18,7 +18,7 @@ export interface AppSettings {
   fallbackFor: string | null;
   /** How lengths are shown and typed (the library always stores metres). */
   units: Units;
-  /** The show last picked on the Cues, Wire up and Stock tabs (whose cue map they show). */
+  /** The show last picked on Library Cues and Stock and on Modules Wire up (whose cue map they show). */
   cueShowId: string | null;
 }
 

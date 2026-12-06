@@ -17,7 +17,7 @@ export interface CueShow {
 }
 
 /**
- * The show the Cues, Wire up and Stock tabs work on. Each show has its own
+ * The show Library Cues and Stock and Modules Wire up work on. Each show has its own
  * cue map; the pick is remembered on this device. With one show it is that
  * show.
  */

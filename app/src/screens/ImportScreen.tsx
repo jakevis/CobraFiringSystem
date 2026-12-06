@@ -291,7 +291,7 @@ export default function ImportScreen({ navigation }: Props) {
   return (
     <Screen title="Paste import" subtitle="From an AI assistant's answer" onBack={back} maxWidth={tablet ? 900 : undefined}>
       <ConflictBanner />
-      <ImportPanel onDone={(stock) => navigation.navigate("LibraryHome", stock ? { tab: "Stock" } : undefined)} />
+      <ImportPanel onDone={(stock) => navigation.navigate("LibraryHome", { tab: stock ? "Stock" : "Scenes" })} />
     </Screen>
   );
 }

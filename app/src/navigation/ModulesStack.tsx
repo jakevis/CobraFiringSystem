@@ -1,10 +1,10 @@
 import { createNativeStackNavigator } from "@react-navigation/native-stack";
 
 import ModuleDetailScreen from "../screens/ModuleDetailScreen";
-import ModulesScreen from "../screens/ModulesScreen";
+import ModulesScreen, { ModulesView } from "../screens/ModulesScreen";
 
 export type ModulesStackParamList = {
-  ModuleList: undefined;
+  ModuleList: { view?: ModulesView } | undefined;
   ModuleDetail: { id: number };
 };
 
