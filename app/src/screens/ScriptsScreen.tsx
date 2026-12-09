@@ -2,6 +2,7 @@
  * Scripts stored on the remote. Phone: list, tap for the script. iPad:
  * master-detail. Re-read asks the bridge to read the list from the remote.
  */
+import Ionicons from "@expo/vector-icons/Ionicons";
 import { useEffect, useState } from "react";
 import { RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
@@ -16,7 +17,12 @@ import { Chip, ConfirmButton, EmptyState, IconButton, Section, SectionBlock, Tap
 import { useBridge } from "../hooks/useBridge";
 import { useCommand } from "../hooks/useCommand";
 import { useLayout } from "../hooks/useLayout";
+import { useLibrary } from "../hooks/useLibrary";
+import { useNow } from "../hooks/useNow";
 import { useScripts } from "../hooks/useScripts";
+import { showScenes } from "../library/csv";
+import { matchingShow } from "../library/remoteCheck";
+import { STALE_MS } from "../lib/safety";
 import type { ScriptsStackParamList } from "../navigation/ScriptsStack";
 import { COLORS, RADIUS, SPACE, TYPE } from "../theme";
 import { ScriptDetailPanel } from "./ScriptDetailScreen";
@@ -28,12 +34,15 @@ export default function ScriptsScreen({ navigation }: Props) {
   const { state } = useBridge();
   const { run } = useCommand();
   const { tablet, contentWidth } = useLayout();
+  const { lib } = useLibrary();
   const openSettings = useOpenSettings();
   const [rereading, setRereading] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [selected, setSelected] = useState<number | null>(null);
   const detailScroll = useScrollHost();
   const status = state.status;
+  const now = useNow(1000);
+  const stale = status !== null && now - status.receivedAt > STALE_MS;
   const show = status?.show ?? null;
   const runningId = show?.running ? show.script : null;
   const mode = status?.remote?.mode ?? null;
@@ -108,6 +117,18 @@ export default function ScriptsScreen({ navigation }: Props) {
     );
   }
 
+  // Which library show the remote holds, if any (the same check as "Check the remote" after a send).
+  const candidates = lib.shows.map((show) => ({ show, scenes: showScenes(lib, show) })).filter((c) => c.scenes.length > 0);
+  const matched = candidates.length ? matchingShow(candidates, list) : null;
+  const libraryLine = candidates.length ? (
+    <View style={styles.match} accessible accessibilityLabel={matched ? `Matches the show ${matched.show.name}` : "Differs from every show in the library"}>
+      <Ionicons name={matched ? "checkmark-circle" : "alert-circle-outline"} size={20} color={matched ? COLORS.continuityText : COLORS.text2} />
+      <Text style={[styles.matchText, matched && { color: COLORS.continuityText }]} numberOfLines={2}>
+        {matched ? `Matches ${matched.show.name}` : "Differs from every show in the library"}
+      </Text>
+    </View>
+  ) : null;
+
   const listSection = (
     <Section title={`${list.length} on the remote`} footer="What the remote holds now. Build new scenes and shows in Library, then send a show to load it here. Pull down to reload; the refresh button asks the bridge to read them from the remote again.">
       {list.map((s) => {
@@ -176,6 +197,7 @@ export default function ScriptsScreen({ navigation }: Props) {
   if (!split) {
     return (
       <Screen title="Scripts" right={right} refreshControl={refresh} dimWhenStale>
+        {libraryLine}
         {listSection}
         {removeSection}
       </Screen>
@@ -183,9 +205,11 @@ export default function ScriptsScreen({ navigation }: Props) {
   }
 
   return (
-    <Screen title="Scripts" right={right} scroll={false} maxWidth={1400} dimWhenStale contentStyle={styles.bounded}>
+    <Screen title="Scripts" right={right} scroll={false} maxWidth={1400} contentStyle={styles.bounded}>
       <View style={styles.split}>
-        <ScrollView style={styles.listCol} contentContainerStyle={styles.colContent} refreshControl={refresh}>
+        {/* Not dimmed as a whole: the script panel keeps STOP at full colour and dims the rest itself. */}
+        <ScrollView style={[styles.listCol, stale && styles.dim]} contentContainerStyle={styles.colContent} refreshControl={refresh}>
+          {libraryLine}
           {listSection}
           {removeSection}
         </ScrollView>
@@ -222,4 +246,7 @@ const styles = StyleSheet.create({
   listCol: { flex: 4, minWidth: 0 },
   detailCol: { flex: 7, minWidth: 0 },
   colContent: { gap: SPACE.lg, paddingBottom: SPACE.xl },
+  dim: { opacity: 0.45 },
+  match: { flexDirection: "row", alignItems: "center", gap: SPACE.sm, paddingHorizontal: SPACE.xs },
+  matchText: { ...TYPE.headline, color: COLORS.text2, flex: 1 },
 });

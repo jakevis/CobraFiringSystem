@@ -8,7 +8,7 @@ import { join } from "node:path";
 
 import { revFromEtag, driveStateFrom, PutResult } from "../src/api/library";
 import { TransportError } from "../src/api/transport";
-import { eventsOnEmptyCues, parseTimeInput, sceneIssues, showCheck, textProblem, unusedInventory } from "../src/library/checks";
+import { cueNote, eventsOnEmptyCues, parseTimeInput, sceneIssues, showCheck, textProblem, unusedInventory } from "../src/library/checks";
 import { csvTime, sceneHeader, scenesCsv, showCsv } from "../src/library/csv";
 import { LibraryEngine } from "../src/library/engine";
 import type { BridgeStatus } from "../src/api/status";
@@ -27,7 +27,7 @@ import {
   stockUsage,
 } from "../src/library/model";
 import { applyView, editShow, isCompound, emptyLibrary, Library, moduleAt, moduleOverlaps, newShow, parseLibrary, plannedModules, removedChannels, removeModule, removeScene, removeStockItem, Scene, setScene, setShow, showView, sortedEvents, stockUsageByShow } from "../src/library/model";
-import { compareWithRemote } from "../src/library/remoteCheck";
+import { compareWithRemote, matchingShow, remoteHolds, remoteHoldsText } from "../src/library/remoteCheck";
 import { describeKey, differingKeys, invKey, mergeStored, mposKey, posKey, posOrderKey, rebase, resolve, sceneKey, showKey, stableStringify } from "../src/library/sync";
 import { emptyStored, StoredLibrary } from "../src/storage/library";
 
@@ -462,6 +462,38 @@ async function engineChecks() {
     ],
   };
   check("event differs", compareWithRemote([a], [withTimeline]).diffs, ['Scene 1 "Opener", event 2: 00:02.00 ch 0 cue 3 on the remote, 00:02.00 ch 0 cue 2 in the show.']);
+
+  // Wire up: what each cue says.
+  check("wire: unknown continuity says nothing", cueNote(true, true, null), null);
+  check("wire: not wired, no continuity is quiet", cueNote(true, false, false), { text: "Not wired", tone: "quiet" });
+  check("wire: wired, no continuity is the problem", cueNote(true, true, false), { text: "Wired, but no continuity", tone: "danger" });
+  check("wire: wired with continuity is fine", cueNote(true, true, true), null);
+  check("wire: continuity on an empty cue", cueNote(false, false, true), { text: "Continuity, but nothing planned here", tone: "warning" });
+  check("wire: empty and open is fine", cueNote(false, false, false), null);
+
+  // At a glance, on the show page and the Scripts list.
+  const exact = [rs(0, "Opener", 2, 200, 1), rs(1, "Finale", 1, 0, 2)];
+  check("holds: match", remoteHolds([a, b], exact), { kind: "match" });
+  check("holds: match text", remoteHoldsText(remoteHolds([a, b], exact)), "On the remote");
+  const older = remoteHolds([a, b], [rs(0, "Opener", 3, 450, 1), rs(1, "Finale", 1, 0, 2)]);
+  check("holds: one scene differs", older, { kind: "differs", scenes: 1, extra: 0 });
+  check("holds: differs text", remoteHoldsText(older), "Remote has a different version (1 scene differs)");
+  check("holds: a scene missing counts", remoteHolds([a, b], [rs(0, "Opener", 2, 200, 1)]), { kind: "differs", scenes: 1, extra: 0 });
+  const extra = remoteHolds([a], exact);
+  check("holds: extra scripts", extra, { kind: "differs", scenes: 0, extra: 1 });
+  check("holds: extra text", remoteHoldsText(extra), "Remote has a different version (1 more script on the remote)");
+  check("holds: two differ", remoteHoldsText(remoteHolds([a, b], [rs(0, "Opener", 1, 200, 1), rs(1, "Finale", 3, 0, 2)])), "Remote has a different version (2 scenes differ)");
+  check("holds: absent", remoteHolds([a, b], [rs(0, "Other", 2, 200, 1)]), { kind: "absent" });
+  check("holds: absent text", remoteHoldsText({ kind: "absent" }), "Not on the remote");
+  check("holds: empty remote", remoteHolds([a], []), { kind: "absent" });
+  const shows = [
+    { name: "Empty", scenes: [] as Scene[] },
+    { name: "Just opener", scenes: [a] },
+    { name: "Both", scenes: [a, b] },
+  ];
+  check("matching show", matchingShow(shows, exact)?.name, "Both");
+  check("no matching show", matchingShow(shows, [rs(0, "Other", 2, 200, 1)]), null);
+  check("an empty show never matches", matchingShow(shows, []), null);
 }
 
 // ---------------------------------------------------------------- device id: migration and a wiped store

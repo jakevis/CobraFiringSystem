@@ -5,7 +5,7 @@
  * screen readers.
  */
 import Ionicons from "@expo/vector-icons/Ionicons";
-import { createContext, PropsWithChildren, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, PropsWithChildren, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { AccessibilityInfo, Animated, Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -46,6 +46,19 @@ const TINT: Record<ToastKind, string> = {
 /** Height of the phone tab bar above the bottom inset (see navigation/TabBar.tsx). */
 export const TAB_BAR_HEIGHT = 60;
 
+/** Height of the phone's run bar above the tab bar (0 when hidden), so a toast never covers its STOP. */
+let runBarHeight = 0;
+const runBarListeners = new Set<() => void>();
+export function setRunBarHeight(h: number) {
+  if (h === runBarHeight) return;
+  runBarHeight = h;
+  runBarListeners.forEach((l) => l());
+}
+const subscribeRunBar = (l: () => void) => {
+  runBarListeners.add(l);
+  return () => runBarListeners.delete(l);
+};
+
 export function ToastProvider({ children }: PropsWithChildren) {
   const [toast, setToast] = useState<(ToastSpec & { id: number }) | null>(null);
   const [anim] = useState(() => new Animated.Value(0));
@@ -54,6 +67,7 @@ export function ToastProvider({ children }: PropsWithChildren) {
   const reduced = useReducedMotion();
   const insets = useSafeAreaInsets();
   const { nav } = useLayout();
+  const runBar = useSyncExternalStore(subscribeRunBar, () => runBarHeight);
 
   const hide = useCallback(() => {
     if (timer.current) clearTimeout(timer.current);
@@ -83,7 +97,7 @@ export function ToastProvider({ children }: PropsWithChildren) {
   );
 
   const value = useMemo(() => ({ show, hide }), [show, hide]);
-  const bottom = (nav === "tabs" ? TAB_BAR_HEIGHT + insets.bottom : insets.bottom) + SPACE.md;
+  const bottom = (nav === "tabs" ? TAB_BAR_HEIGHT + runBar + insets.bottom : insets.bottom) + SPACE.md;
 
   return (
     <ToastContext.Provider value={value}>

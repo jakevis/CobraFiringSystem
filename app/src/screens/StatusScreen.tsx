@@ -1,6 +1,6 @@
 /**
- * Status: the remote's mode, big, then the remote, bridge, network and
- * modules, and the tools. Phone: one column of grouped sections. iPad: a
+ * Status: the remote's mode, big, a show load waiting for the remote (if
+ * any), then the remote, bridge, network and modules, and the tools. Phone: one column of grouped sections. iPad: a
  * dashboard of tiles.
  */
 import { ReactNode, useState } from "react";
@@ -8,6 +8,7 @@ import { RefreshControl, StyleSheet, Text, View } from "react-native";
 
 import { refreshCommand } from "../api/commands";
 import { bridgeProblem, ModeHero } from "../components/BridgeBits";
+import { PendingLoadCard } from "../components/DriveLoad";
 import { RestartRemoteButton, RestartRemoteLine, useRemoteRestart } from "../components/RemoteRestart";
 import { BridgeIcon, ContinuityIcon, KeyArmIcon, ModuleIcon, RefreshModulesIcon, RemoteIcon, RestartIcon, SignalIcon } from "../components/icons";
 import { Screen, useOpenSettings } from "../components/Screen";
@@ -87,6 +88,7 @@ export default function StatusScreen() {
     return (
       <Screen title="Status" refreshControl={refresh}>
         {bridgeProblem({ status: s, state, onOpenSettings: openSettings, needRemote: false })}
+        <PendingLoadCard />
       </Screen>
     );
   }
@@ -162,6 +164,7 @@ export default function StatusScreen() {
     return (
       <Screen title="Status" refreshControl={refresh} dimWhenStale>
         <ModeHero status={s} stale={stale} />
+        <PendingLoadCard />
         <Section title="Modules" footer={mods.length === 0 && usbOk ? "No modules yet: turn them on, on the remote's channel, then Refresh modules." : undefined}>
           <SectionBlock>{modStats}</SectionBlock>
         </Section>
@@ -200,6 +203,7 @@ export default function StatusScreen() {
             ))
           : null}
       </View>
+      <PendingLoadCard />
       {wide ? null : (
         <View style={styles.tileRow}>
           {tile("Modules", ModuleIcon, modStats)}

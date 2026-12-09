@@ -29,6 +29,7 @@ import {
   SceneEvent,
   sceneLengthCs,
   setScene,
+  setShow,
   sortedEvents,
   TRIGGER_BUTTONS,
 } from "../library/model";
@@ -168,6 +169,8 @@ export function SceneEditorPanel({
   // with no show nothing is known about the fireworks, so nothing is "missing"
   if (!ss.show) issues.notInInventory.clear();
   const inShows = lib.shows.filter((s) => s.scene_ids.includes(scene.id));
+  // In no show: "Add to" the show picked above (with one show, that show; with several, the person picks it first).
+  const addTo = ss.inShow ? null : (lib.shows.find((s) => s.id === ss.show?.id) ?? null);
 
   const addEvent = () => {
     const last = scene.events[scene.events.length - 1];
@@ -199,12 +202,6 @@ export function SceneEditorPanel({
         {embedded ? <View style={{ flex: 1 }} /> : <SaveState style={{ flexGrow: 1, flexBasis: 200 }} />}
         <Button label="Preview" icon="sparkles-outline" size="sm" variant="plain" onPress={() => setPreview(true)} accessibilityHint="Plays this scene as a rough fireworks picture" />
         <Button label="Duplicate" icon="copy-outline" size="sm" onPress={duplicate} />
-        <ConfirmButton
-          label="Delete"
-          confirmLabel={inShows.length ? `Delete, and remove from ${inShows.length} show${inShows.length > 1 ? "s" : ""}` : "Tap to delete"}
-          icon="trash-outline"
-          onConfirm={del}
-        />
       </View>
       {embedded ? null : <ConflictBanner />}
 
@@ -259,6 +256,18 @@ export function SceneEditorPanel({
       >
         <SectionBlock>
           <SceneShowPicker ss={ss} />
+          {!ss.inShow && addTo ? (
+            <Button
+              label={`Add to ${addTo.name}`}
+              icon="add-circle-outline"
+              size="sm"
+              onPress={() => mutate([showKey(addTo.id)], (l) => setShow(l, { ...addTo, scene_ids: [...addTo.scene_ids, scene.id] }))}
+              style={styles.addTo}
+              accessibilityHint="Adds this scene at the end of the show"
+            />
+          ) : null}
+          {!ss.inShow && !addTo && lib.shows.length > 1 ? <Text style={styles.hint}>Pick a show above to add this scene to it.</Text> : null}
+          {!lib.shows.length ? <Text style={styles.hint}>Make a show in Library, Shows to send this scene to the remote.</Text> : null}
         </SectionBlock>
         {issues.outOfOrder.size ? (
           <SectionBlock style={styles.flagBlock}>
@@ -309,6 +318,20 @@ export function SceneEditorPanel({
           );
         })}
       </Section>
+      <Section
+        title="Delete"
+        footer={`Deletes the scene from the library${inShows.length ? ` and takes it out of ${inShows.map((s) => `"${s.name}"`).join(", ")}` : ""}. Tap, then tap again within 4 s.`}
+      >
+        <SectionBlock>
+          <ConfirmButton
+            label="Delete scene"
+            confirmLabel={inShows.length ? `Delete, and remove from ${inShows.length} show${inShows.length > 1 ? "s" : ""}` : "Tap to delete"}
+            icon="trash-outline"
+            onConfirm={del}
+            style={{ alignSelf: "flex-start" }}
+          />
+        </SectionBlock>
+      </Section>
       <EventSheet scene={scene} cueLib={cueLib} draft={draft} setDraft={setDraft} onClose={() => setDraft(null)} />
       <SimPreviewModal target={preview ? { kind: "scene", id: scene.id, showId: ss.show?.id ?? null } : null} onClose={() => setPreview(false)} />
     </>
@@ -347,4 +370,6 @@ const styles = StyleSheet.create({
   descInv: { color: COLORS.text2 },
   flags: { flexDirection: "row", flexWrap: "wrap", gap: 4, justifyContent: "flex-end", maxWidth: "45%" },
   flagsBelow: { flexDirection: "row", flexWrap: "wrap", gap: 4, marginTop: 2 },
+  addTo: { alignSelf: "flex-start" },
+  hint: { ...TYPE.caption, color: COLORS.text3 },
 });

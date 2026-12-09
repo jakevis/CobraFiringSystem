@@ -62,13 +62,14 @@ function SceneList({ selected, onOpen }: { selected: string | null; onOpen: (id:
         <Section title={`${lib.scenes.length} scene${lib.scenes.length > 1 ? "s" : ""} in the library`}>
           {lib.scenes.map((s) => {
             const issues = sceneIssueCount(s, lib);
+            const shows = showsWithScene(lib, s.id);
             const active = s.id === selected;
             return (
               <Tap
                 key={s.id}
                 onPress={() => onOpen(s.id)}
                 accessibilityRole="button"
-                accessibilityLabel={`${s.name}, ${s.events.length} events${issues ? `, ${issues} to check` : ""}`}
+                accessibilityLabel={`${s.name}, ${s.events.length} events, ${shows.length ? `in ${shows.map((x) => x.name).join(", ")}` : "not in any show"}${issues ? `, ${issues} to check` : ""}`}
                 style={[styles.item, active && styles.itemActive]}
                 pressedStyle={styles.itemPressed}
               >
@@ -85,6 +86,9 @@ function SceneList({ selected, onOpen }: { selected: string | null; onOpen: (id:
                   </Text>
                   <Text style={styles.line} numberOfLines={1}>
                     {s.events.length} event{s.events.length === 1 ? "" : "s"} · {formatScriptTime(sceneLengthCs(s))}
+                  </Text>
+                  <Text style={[styles.line, !shows.length && styles.lineQuiet]} numberOfLines={1}>
+                    {shows.length ? `In ${shows.map((x) => x.name).join(", ")}` : "Not in any show"}
                   </Text>
                 </View>
                 {issues ? <Chip text={`${issues} to check`} icon="alert-circle" tone="warning" size="sm" /> : null}
@@ -306,6 +310,7 @@ const styles = StyleSheet.create({
   texts: { flex: 1, minWidth: 0, gap: 2 },
   title: { ...TYPE.headline, color: COLORS.text, fontWeight: "700" },
   line: { ...TYPE.caption, color: COLORS.text2, ...TYPE.num },
+  lineQuiet: { color: COLORS.text3 },
   split: { flex: 1, flexDirection: "row", gap: SPACE.xl, marginTop: SPACE.md },
   listCol: { flex: 4, minWidth: 0 },
   detailCol: { flex: 7, minWidth: 0 },

@@ -2,29 +2,30 @@
  * One show: a name and an ordered set of scenes, the checks, and "Send to
  * remote": upload the file to the bridge, arm drive mode for the next
  * power-up, then the person moves the cable and switches the remote off and
- * on (numbered steps), and the app checks what the remote now holds.
+ * on (numbered steps), and the app checks what the remote now holds. The
+ * page is the show's hub: whether the remote holds it, a load still waiting
+ * for the remote, its cue map, its wiring and a new scene in it.
  */
 import Ionicons from "@expo/vector-icons/Ionicons";
+import { NavigationProp, useNavigation } from "@react-navigation/native";
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 
-import { readScriptsCommand } from "../api/commands";
-import type { DriveState } from "../api/library";
 import { formatScriptTime } from "../api/scripts";
+import { DriveSteps, LoadCheck, LoadCheckResult, PendingLoadCard, RemoteHoldsLine, useDrive, useLoadCheck } from "../components/DriveLoad";
 import { asText, ConflictBanner, Field, SaveState, Sheet } from "../components/LibraryBits";
 import { Screen } from "../components/Screen";
-import { Button, Chip, ConfirmButton, EmptyState, IconButton, Section, SectionBlock, Tap } from "../components/ui";
+import { AnyIcon, Button, Chip, ConfirmButton, EmptyState, Glyph, IconButton, Section, SectionBlock, Tap } from "../components/ui";
 import { useBridge } from "../hooks/useBridge";
 import { useLayout } from "../hooks/useLayout";
 import { useLibrary } from "../hooks/useLibrary";
-import { useScripts } from "../hooks/useScripts";
 import { showCheck, textProblem, triggerKey } from "../library/checks";
 import { showCsv, showScenes } from "../library/csv";
-import { compareWithRemote } from "../library/remoteCheck";
-import { removeShow, sceneLengthCs, setShow, Show, triggerLabel } from "../library/model";
-import { showKey } from "../library/sync";
+import { freeTriggerButton, newId, removeShow, Scene, sceneLengthCs, setScene, setShow, Show, showView, triggerLabel } from "../library/model";
+import { sceneKey, showKey } from "../library/sync";
 import type { LibraryStackParamList } from "../navigation/LibraryStack";
+import type { RootTabParamList } from "../navigation/RootTabs";
 import { SimPreviewModal } from "./SimPreview";
 import { COLORS, RADIUS, SPACE, TYPE } from "../theme";
 
@@ -35,21 +36,14 @@ type Stage =
   | { kind: "working"; what: string }
   | { kind: "failed"; error: string }
   | { kind: "steps"; bytes: number | null; warnings: string[] }
-  | { kind: "checked"; drive: DriveState | null; driveError: string | null; names: string[] | null; error: string | null }
+  | { kind: "checked"; result: LoadCheck }
   | { kind: "cancelled" };
-
-const STEPS = [
-  "Switch the remote off.",
-  "Take the bridge's USB cable off the hub and plug it straight into the remote.",
-  "Switch the remote on. The bridge starts as a USB drive and the cue lights circle while the remote loads the file.",
-  "All 18 cue lights green: loaded. All red: it failed, and the displays show the line number.",
-  "Switch the remote off, put the cable back on the hub, and switch the remote on again.",
-];
 
 function SendSheet({ show, onClose }: { show: Show; onClose: () => void }) {
   const { lib, client } = useLibrary();
-  const { send } = useBridge();
-  const scripts = useScripts();
+  const { updateSettings } = useBridge();
+  const drive = useDrive(false);
+  const checkLoad = useLoadCheck();
   const [stage, setStage] = useState<Stage>({ kind: "confirm" });
   const scenes = showScenes(lib, show);
   const csv = showCsv(lib, show);
@@ -59,9 +53,13 @@ function SendSheet({ show, onClose }: { show: Show; onClose: () => void }) {
       setStage({ kind: "working", what: "Uploading the file to the bridge" });
       const up = await client.uploadCsv(csv);
       if (!up.ok) return setStage({ kind: "failed", error: `The bridge refused the file: ${up.error ?? "error"}` });
+      // The file on the bridge is this show's now, armed or not.
+      updateSettings({ driveShowId: show.id });
       setStage({ kind: "working", what: "Getting the bridge ready to be a USB drive" });
       const arm = await client.armDrive();
       if (!arm.ok) return setStage({ kind: "failed", error: `The file is on the bridge, but drive mode could not be armed: ${arm.error ?? "error"}` });
+      drive.markArmed();
+      void drive.refresh(true);
       setStage({ kind: "steps", bytes: up.bytes, warnings: up.warnings });
     } catch (e) {
       setStage({ kind: "failed", error: e instanceof Error ? e.message : String(e) });
@@ -70,7 +68,10 @@ function SendSheet({ show, onClose }: { show: Show; onClose: () => void }) {
 
   const cancel = async () => {
     try {
-      await client.stopDrive();
+      const r = await client.stopDrive();
+      if (!r.ok) return setStage({ kind: "failed", error: `Could not cancel: ${r.error ?? "error"}` });
+      drive.markCancelled();
+      void drive.refresh(true);
       setStage({ kind: "cancelled" });
     } catch (e) {
       setStage({ kind: "failed", error: `Could not cancel: ${e instanceof Error ? e.message : String(e)}` });
@@ -78,20 +79,8 @@ function SendSheet({ show, onClose }: { show: Show; onClose: () => void }) {
   };
 
   const checkRemote = async () => {
-    setStage({ kind: "working", what: "Asking the bridge what the remote read" });
-    let drive: DriveState | null = null;
-    let driveError: string | null = null;
-    try {
-      drive = await client.drive();
-    } catch (e) {
-      driveError = e instanceof Error ? e.message : String(e);
-    }
-    setStage({ kind: "working", what: "Reading the scripts on the remote" });
-    // Same as "re-read" on the Scripts tab: the bridge reads the list from the remote, then the app loads it.
-    const reply = await send(readScriptsCommand());
-    await new Promise((r) => setTimeout(r, reply.ok ? 2000 : 0));
-    await scripts.load();
-    setStage({ kind: "checked", drive, driveError, names: null, error: reply.ok ? null : `Re-read failed: ${reply.error ?? "error"}` });
+    const result = await checkLoad((what) => setStage({ kind: "working", what }));
+    setStage({ kind: "checked", result });
   };
 
   let body: React.ReactNode;
@@ -140,15 +129,8 @@ function SendSheet({ show, onClose }: { show: Show; onClose: () => void }) {
           <Text style={styles.okText}>The file is on the bridge{stage.bytes !== null ? ` (${stage.bytes} bytes)` : ""}. Now, at the remote:</Text>
         </View>
         {stage.warnings.length ? <Text style={styles.small}>Bridge notes: {stage.warnings.join("; ")}</Text> : null}
-        {STEPS.map((s, i) => (
-          <View key={i} style={styles.step}>
-            <View style={styles.stepNum}>
-              <Text style={styles.stepNumText}>{i + 1}</Text>
-            </View>
-            <Text style={styles.stepText}>{s}</Text>
-          </View>
-        ))}
-        <Text style={styles.small}>The app cannot reach the bridge while it is cabled to the remote. Come back here once the cable is back on the hub.</Text>
+        <DriveSteps />
+        <Text style={styles.small}>Closing this keeps the load waiting: the show page and Status show it until the remote has loaded it or it is cancelled.</Text>
       </>
     );
     footer = (
@@ -159,48 +141,7 @@ function SendSheet({ show, onClose }: { show: Show; onClose: () => void }) {
       </View>
     );
   } else {
-    const onRemote = scripts.scripts;
-    const check = onRemote ? compareWithRemote(scenes, onRemote) : null;
-    const match = check?.match ?? false;
-    const read = stage.drive?.session?.fileRead;
-    body = (
-      <>
-        <View style={match ? styles.okBox : styles.warnBox}>
-          <Ionicons name={match ? "checkmark-circle" : "alert-circle"} size={22} color={match ? COLORS.continuityText : COLORS.warningText} />
-          <Text style={match ? styles.okText : styles.warnText}>
-            {check === null
-              ? "Could not read the scripts on the remote."
-              : match
-                ? `Loaded: the remote has the ${scenes.length} scene${scenes.length === 1 ? "" : "s"} of this show: names, event counts and lengths match.`
-                : "What the remote holds does not match this show."}
-          </Text>
-        </View>
-        <Text style={styles.p}>
-          {stage.driveError
-            ? `Drive record: ${stage.driveError}`
-            : read === true
-              ? "The bridge saw the remote read the whole file."
-              : read === false
-                ? "The bridge did not see the remote read the file."
-                : "The bridge did not say whether the file was read."}
-          {stage.drive?.armed ? " Drive mode is still armed for the next power-up." : ""}
-        </Text>
-        {stage.error ? <Text style={styles.err}>{stage.error}</Text> : null}
-        {check && !match ? (
-          <View style={styles.compare}>
-            {check.diffs.map((d, i) => (
-              <Text key={i} style={styles.small}>
-                {"\u2022 "}
-                {d}
-              </Text>
-            ))}
-            <Text style={styles.small}>
-              Changed the show since sending? Send it again. Otherwise the remote did not load the file (cue lights red, or not switched off and on with the cable on it): do the steps again.
-            </Text>
-          </View>
-        ) : null}
-      </>
-    );
+    body = <LoadCheckResult scenes={scenes} result={stage.result} />;
     footer = (
       <View style={styles.footRow}>
         <Button label="Steps again" variant="plain" onPress={() => setStage({ kind: "steps", bytes: null, warnings: [] })} />
@@ -218,6 +159,28 @@ function SendSheet({ show, onClose }: { show: Show; onClose: () => void }) {
   );
 }
 
+/** A row on the show page that opens another place (cue map, wire up) or does one thing (new scene). */
+function HubRow({ icon, title, line, onPress, hint }: { icon: AnyIcon; title: string; line?: string; onPress: () => void; hint?: string }) {
+  return (
+    <Tap onPress={onPress} accessibilityRole="button" accessibilityLabel={line ? `${title}, ${line}` : title} accessibilityHint={hint} style={styles.hubRow} pressedStyle={{ opacity: 0.6 }}>
+      <View style={styles.hubIcon}>
+        <Glyph icon={icon} size={22} color={COLORS.accent} />
+      </View>
+      <View style={styles.sceneText}>
+        <Text style={styles.sceneName} numberOfLines={1}>
+          {title}
+        </Text>
+        {line ? (
+          <Text style={styles.sceneLine} numberOfLines={1}>
+            {line}
+          </Text>
+        ) : null}
+      </View>
+      <Ionicons name="chevron-forward" size={18} color={COLORS.text3} />
+    </Tap>
+  );
+}
+
 export function ShowEditorPanel({
   id,
   onGone,
@@ -231,6 +194,8 @@ export function ShowEditorPanel({
   embedded?: boolean;
 }) {
   const { lib, mutate } = useLibrary();
+  const { updateSettings } = useBridge();
+  const navigation = useNavigation<NavigationProp<RootTabParamList>>();
   const [sending, setSending] = useState(false);
   const [showFile, setShowFile] = useState(false);
   const [preview, setPreview] = useState(false);
@@ -257,27 +222,60 @@ export function ShowEditorPanel({
   const triggerCount = new Map<string, number>();
   for (const s of showScenes(lib, show)) triggerCount.set(triggerKey(s), (triggerCount.get(triggerKey(s)) ?? 0) + 1);
   const notIn = lib.scenes.filter((s) => !show.scene_ids.includes(s.id));
+  const cueMap = showView(lib, show.id).inventory;
+  const wiredCount = cueMap.filter((i) => i.wired === true).length;
+  // The cue map and Wire up work on the picked show: pick this one, then go there.
+  const openCues = () => {
+    updateSettings({ cueShowId: show.id });
+    navigation.navigate("Library", { screen: "LibraryHome", params: { tab: "Cues" } });
+  };
+  const openWireUp = () => {
+    updateSettings({ cueShowId: show.id });
+    navigation.navigate("Modules", { screen: "ModuleList", params: { view: "Wire up" } });
+  };
+  const newSceneHere = () => {
+    const scene: Scene = {
+      id: newId("sc"),
+      name: `Scene ${lib.scenes.length + 1}`,
+      trigger_channel: 0,
+      trigger_button: freeTriggerButton(lib, 0) ?? 1,
+      return_channel: 0,
+      events: [],
+    };
+    mutate([sceneKey(scene.id), showKey(show.id)], (l) => setShow(setScene(l, scene), { ...show, scene_ids: [...show.scene_ids, scene.id] }));
+    onOpenScene(scene.id);
+  };
 
   return (
     <>
       <View style={styles.topRow}>
         {embedded ? <View style={{ flex: 1 }} /> : <SaveState style={{ flexGrow: 1, flexBasis: 200 }} />}
         <Button label="Preview" icon="sparkles-outline" size="sm" variant="plain" onPress={() => setPreview(true)} accessibilityHint="Plays the show as a rough fireworks picture" />
-        <ConfirmButton
-          label="Delete show"
-          confirmLabel="Tap to delete"
-          icon="trash-outline"
-          onConfirm={() => {
-            mutate([showKey(show.id)], (l) => removeShow(l, show.id));
-            onGone();
-          }}
-        />
       </View>
       {embedded ? null : <ConflictBanner />}
       <Section>
         <SectionBlock>
           <Field label="Show name" value={show.name ?? ""} format={(v) => v} parse={asText(textProblem, true)} onCommit={(name) => update({ name })} />
+          <RemoteHoldsLine show={show} />
         </SectionBlock>
+      </Section>
+
+      <Section title="This show">
+        <HubRow
+          icon="grid-outline"
+          title={`Cue map: ${cueMap.length} cue${cueMap.length === 1 ? "" : "s"}`}
+          line="Which firework is on which cue"
+          onPress={openCues}
+          hint="Opens Library, Cues, with this show picked"
+        />
+        <HubRow
+          icon="git-network-outline"
+          title={`Wire up: ${wiredCount} of ${cueMap.length} wired`}
+          line="The wiring checklist, under Modules"
+          onPress={openWireUp}
+          hint="Opens Modules, Wire up, with this show picked"
+        />
+        <HubRow icon="add-circle-outline" title="New scene in this show" line="Empty, added at the end" onPress={newSceneHere} />
       </Section>
 
       <Section title={`Scenes in order · ${show.scene_ids.length}`} footer="This order is the script order on the remote.">
@@ -344,6 +342,8 @@ export function ShowEditorPanel({
         </Section>
       ) : null}
 
+      {/* Right above Send: where the person is when the send sheet closes. */}
+      <PendingLoadCard />
       <Section title="Send to the remote">
         <SectionBlock>
           {check.blockers.map((b) => (
@@ -373,6 +373,20 @@ export function ShowEditorPanel({
               {showCsv(lib, show).replace(/\r\n/g, "\n")}
             </Text>
           ) : null}
+        </SectionBlock>
+      </Section>
+      <Section title="Delete" footer="Deletes the show and its cue map. Its scenes stay in the library. Tap, then tap again within 4 s.">
+        <SectionBlock>
+          <ConfirmButton
+            label="Delete show"
+            confirmLabel="Tap to delete"
+            icon="trash-outline"
+            style={{ alignSelf: "flex-start" }}
+            onConfirm={() => {
+              mutate([showKey(show.id)], (l) => removeShow(l, show.id));
+              onGone();
+            }}
+          />
         </SectionBlock>
       </Section>
       {sending ? <SendSheet show={show} onClose={() => setSending(false)} /> : null}
@@ -418,4 +432,6 @@ const styles = StyleSheet.create({
   stepNumText: { ...TYPE.headline, color: COLORS.black, fontWeight: "800" },
   stepText: { ...TYPE.body, color: COLORS.text, flex: 1, paddingTop: 3 },
   compare: { gap: SPACE.xs },
+  hubRow: { flexDirection: "row", alignItems: "center", gap: SPACE.md, minHeight: 56, paddingVertical: SPACE.xs },
+  hubIcon: { width: 36, height: 36, borderRadius: RADIUS.sm, backgroundColor: COLORS.accentTint, alignItems: "center", justifyContent: "center" },
 });

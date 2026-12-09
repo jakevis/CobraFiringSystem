@@ -20,6 +20,8 @@ export interface AppSettings {
   units: Units;
   /** The show last picked on Library Cues and Stock and on Modules Wire up (whose cue map they show). */
   cueShowId: string | null;
+  /** The show last uploaded with "Send to remote" (named on the "Load waiting for the remote" card). */
+  driveShowId: string | null;
 }
 
 export const POLL_OPTIONS = [500, 1000, 2000, 5000] as const;
@@ -31,6 +33,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   fallbackFor: null,
   units: "m",
   cueShowId: null,
+  driveShowId: null,
 };
 
 const KEY = "cobra-bridge.settings.v1";
@@ -65,6 +68,7 @@ export async function loadSettings(): Promise<AppSettings> {
         fallbackFor: typeof v.fallbackFor === "string" ? v.fallbackFor : null,
         units: UNIT_OPTIONS.includes(v.units as Units) ? (v.units as Units) : DEFAULT_SETTINGS.units,
         cueShowId: typeof v.cueShowId === "string" ? v.cueShowId : null,
+        driveShowId: typeof v.driveShowId === "string" ? v.driveShowId : null,
       };
     }
   } catch {

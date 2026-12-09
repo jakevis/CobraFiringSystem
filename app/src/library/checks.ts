@@ -149,3 +149,19 @@ export function parseTimeInput(text: string): number | null {
   }
   return Math.round(total * 100);
 }
+
+/** Wire up: what to say about one cue (`text` and how loud). */
+export type CueNote = { text: string; tone: "danger" | "warning" | "quiet" } | null;
+
+/**
+ * Wire up, one cue: planned (a firework in the cue map), ticked as wired,
+ * and the live continuity (`has` null: not known, no bridge or the module
+ * not live, so nothing is said). Ticked with no continuity is the problem;
+ * unticked with no continuity is only "Not wired".
+ */
+export function cueNote(planned: boolean, wired: boolean, has: boolean | null): CueNote {
+  if (has === null) return null;
+  if (planned && !has) return wired ? { text: "Wired, but no continuity", tone: "danger" } : { text: "Not wired", tone: "quiet" };
+  if (!planned && has) return { text: "Continuity, but nothing planned here", tone: "warning" };
+  return null;
+}

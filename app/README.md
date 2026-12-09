@@ -43,7 +43,9 @@ a show is already running (stop it first). Pause, Resume and STOP work
 whenever a show is running, in TEST or ARMED.
 
 STOP is always available and is a plain tap (in the iPad sidebar, at the
-bottom; on a phone, on the Fire and script screens).
+bottom; on a phone, on the Fire and script screens, and in the run bar
+above the tabs on every other tab while a script runs or the remote is
+ARMED). STOP is never dimmed, including when the status is out of date.
 
 ## Screens
 
@@ -54,7 +56,9 @@ bottom; on a phone, on the Fire and script screens).
   bridge USB state and IP. A Tools card with "Refresh modules" (one
   tap), "Restart bridge" (`POST /api/restart`) and "Restart remote" (both:
   tap, then tap again within 4 s to confirm); the reply appears as a toast.
-  Pull to refresh. **Restart remote** resets the remote's cue lights and
+  Pull to refresh. While a show load is waiting for the remote, the
+  "Load waiting for the remote" card (see Shows, Send to remote) is shown
+  under the mode. **Restart remote** resets the remote's cue lights and
   fired record. It uses the drive route only
   (`POST /api/drive/start?reboot_remote=1`): the bridge sends 0x24 and
   restarts into drive mode, the remote reloads the bridge's stored
@@ -76,11 +80,18 @@ bottom; on a phone, on the Fire and script screens).
   **Wire up**, the other view at the top of Modules (`/Modules?view=Wire up`),
   is the wiring checklist for the field: a show picker (the same picked show
   as Library Cues), then per channel the cues in order with the firework for
-  each, a tick box per cue (stored as `"wired": true`), and with the module
-  live its continuity per cue, calling out "No continuity" on a planned cue
-  and "Continuity, but nothing planned here". Runs of empty cues fold into
-  one line. Below: cues of this show that none of its scenes use, and its
-  scenes' events on an empty cue (tap one to open the scene in the Library).
+  each (two lines on a phone), and a tick per cue (stored as
+  `"wired": true`): the whole row is the tick target. With the module live,
+  a continuity dot per cue ("cont."/"open" beside it on an iPad):
+  ticked with no continuity is called out in red, "Wired, but no
+  continuity", and counted under the total ("12 of 40 wired", then "2 wired
+  with no continuity"); unticked with no continuity is a quiet "Not wired";
+  "Continuity, but nothing planned here" is flagged; with continuity
+  unknown (no bridge, module not live) nothing is said. Runs of empty cues
+  fold into one line. Below: cues of this show that none of its scenes use,
+  and its scenes' events on an empty cue, as "Ch 0 · cue 12" (tap one to
+  open the scene in the Library). With no shows it says to make one in
+  Library > Shows, with a button that goes there (the same in Library Cues).
   It works from the library, so it shows with no bridge too; continuity
   needs the module live.
 - **Fire**: a banner that says which state it is in: LOCKED (and why),
@@ -95,7 +106,10 @@ bottom; on a phone, on the Fire and script screens).
   a cue about 0.6 s (the cell fills blue in TEST, red when LIVE), then
   release on it, to send one fire command. The result appears as a toast.
 - **Scripts**: the scripts stored on the remote (`GET /api/scripts`) and
-  each one's events (time mm:ss.cc, channel, cues, description). "Hold to
+  each one's events (time mm:ss.cc, channel, cues, description). Above the
+  list, which library show the remote holds: "Matches Show 1" (the same
+  comparison as "Check the remote" after a send) or "Differs from every
+  show in the library". "Hold to
   rehearse" in TEST, "Hold to play" when ARMED; Pause and Resume whenever a
   show is running. STOP always. "Remove all scripts" erases every script on
   the remote (tap twice; off while a script runs); the library is not touched.
@@ -105,7 +119,11 @@ bottom; on a phone, on the Fire and script screens).
   (`{"t":"show","running":true,"script":0,"elapsed_cs":483,"next_event":3,"age_ms":40}`).
   Status is polled every 250 ms while a script runs. Past / next comes from
   the bridge's `next_event`; only the clock is advanced locally between polls
-  (at most 1 s past the last report).
+  (at most 1 s past the last report). If the status goes out of date while a
+  script runs, a line says "Connection lost: the remote keeps running the
+  script", the wording keeps the last known mode (a rehearsal stays
+  REHEARSING and "Just passed", never "fired"), the clock and timeline dim,
+  and STOP stays at full colour.
 - **Library**: stock, shows, each show's cue map and scenes. Stock,
   planned modules and scenes are shared; each show has its own cue map
   (which firework is on which cue, the firing positions, where each module
@@ -126,6 +144,14 @@ bottom; on a phone, on the Fire and script screens).
     delete (tap twice); deleting an item that cues use keeps the firework
     name on those cues and removes only their `stock_id`.
   - *Shows*: a named, ordered set of scenes, each with its own cue map.
+    The show page is the show's hub: with a bridge there, whether the
+    remote holds it ("On the remote", "Remote has a different version (N
+    scenes differ)", "Not on the remote", from the remote's script list,
+    read when the page opens; `src/library/remoteCheck.ts`); "Cue map: N
+    cues" (opens Library Cues with this show picked), "Wire up: X of N
+    wired" (opens Modules Wire up with this show picked) and "New scene in
+    this show" (creates one, adds it at the end, opens it). Delete show is
+    at the bottom.
     **New show**, when there are shows already, asks whether to start with
     an empty cue map or a copy of another show's (optionally its scenes too). Sending is blocked when two
     scenes share a trigger channel and button, the show is empty, it has
@@ -142,7 +168,13 @@ bottom; on a phone, on the Fire and script screens).
     name, event count, length, trigger (when the bridge reports it) and,
     when the bridge sends the events, each event; it lists what differs, so
     an older script with the same name is not taken as loaded. "Cancel the
-    load" clears the arm (`POST /api/drive/stop`).
+    load" clears the arm (`POST /api/drive/stop`). Closing the sheet leaves
+    the load waiting: while `GET /api/drive` says `armed` (read when the
+    show page or Status comes to the front, then every 15 s while it stays
+    there; the last answer is kept while the bridge is out of reach), a
+    "Load waiting for the remote" card on the show page (above Send) and on
+    Status names the show last uploaded from this device and has the steps,
+    "Check the remote" and "Cancel the load" (`src/components/DriveLoad.tsx`).
   - *Cues*: planned modules, one `modules` entry per physical module: an
     18M covers its channel; `{"channel":N,"type":"36M"}` covers N (bank A)
     and N+1 (bank B), and every channel list names them "36M <name> bank
@@ -157,7 +189,10 @@ bottom; on a phone, on the Fire and script screens).
   - *Scenes*: a scene is one script for the remote: name, trigger button
     (1-18, STEP, AUTO-FIRE), optional trigger and return channel, and timed
     events (time, channel, cue, optional note). New, duplicate (gets the next
-    free trigger button), delete (tap twice; also takes it out of its shows).
+    free trigger button), delete (at the bottom; tap twice; also takes it
+    out of its shows). The list says which show(s) each scene is in. A scene
+    in no show has "Add to <show>" under the show pick in its editor (with
+    several shows, pick the show first).
     An event is picked from the channels of the planned modules, merged with
     the modules the bridge sees now (with their continuity), and shows the
     firework on each cue from the cue map of the scene's show (in several
@@ -219,7 +254,12 @@ hairlines, coloured chips with icons, a custom icon set for this domain
 (`src/components/icons/`, gallery at `/Icons` on the web build), press
 states, toasts for command results, and haptics on native (hold complete,
 success, error). The header (phone) or sidebar (iPad) has a connection pill;
-tap it for details and Retry. Data dims when status is stale. Reduced
+tap it for details and Retry. Data dims when status is stale (never STOP).
+On a phone, while a script runs or the remote is ARMED, a slim run bar sits
+above the tabs on every tab: the mode, the running script and its time,
+and STOP (the same stop as everywhere). Tap the bar to open the running
+script. It is not shown on Fire or on a script's page, which pin their own
+STOP and mode. Reduced
 motion turns off pulsing and slides.
 
 On an iPad (768 pt and wider) a left sidebar replaces the tabs, with the

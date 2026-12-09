@@ -2,15 +2,24 @@
  * Navigation chrome: a bottom tab bar on phones; on iPad a narrow rail
  * (portrait, Split View) or a full sidebar (landscape), each with the
  * remote's mode and the connection at the top and STOP always at the bottom.
+ *
+ * Phones: a slim run bar sits above the tabs, on every tab, while a script
+ * runs or the remote is ARMED: the mode, the running script and its time,
+ * and STOP. Tap it (not STOP) to open the running script. Not shown on Fire
+ * and on a script's page, which pin their own STOP and mode.
  */
 import Ionicons from "@expo/vector-icons/Ionicons";
 import type { BottomTabBarProps } from "@react-navigation/bottom-tabs";
+import { useEffect } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { ConnectionPill, ModeChip, StopButton } from "../components/BridgeBits";
 import { FireworkIcon, ModuleIcon, ScriptIcon } from "../components/icons";
-import { TAB_BAR_HEIGHT } from "../components/Toast";
+import { setRunBarHeight, TAB_BAR_HEIGHT } from "../components/Toast";
+import { formatScriptTime, scriptLengthCs, showView } from "../api/scripts";
+import type { BridgeStatus } from "../api/status";
+import { useScripts } from "../hooks/useScripts";
 import { AnyIcon, Glyph, Tap } from "../components/ui";
 import { useBridge } from "../hooks/useBridge";
 import { RAIL_WIDTH, SIDEBAR_WIDTH, useLayout } from "../hooks/useLayout";
@@ -42,6 +51,57 @@ function TabIcon({ name, focused, color, size }: { name: string; focused: boolea
   );
 }
 
+/** "01:23" (whole seconds) for the run bar. */
+const mmss = (cs: number | null) => formatScriptTime(cs === null ? null : Math.floor(cs / 100) * 100).slice(0, 5);
+
+/** Phones: mode, the running script and its time, and STOP, above the tabs. */
+function RunBar({ status, stale, now, onOpenScript }: { status: BridgeStatus; stale: boolean; now: number; onOpenScript: (id: number) => void }) {
+  const scripts = useScripts();
+  const show = status.show;
+  const running = show?.running === true;
+  const id = running ? (show?.script ?? null) : null;
+  const script = id !== null ? (scripts.scripts?.find((x) => x.id === id) ?? null) : null;
+  const { load } = scripts;
+  const needNames = running && scripts.scripts === null && !scripts.loading && scripts.error === null && !scripts.unsupported;
+  useEffect(() => {
+    if (needNames) void load();
+  }, [needNames, load]);
+  useEffect(() => () => setRunBarHeight(0), []);
+
+  const view = script ? showView(script, show, status.receivedAt, now) : null;
+  const elapsed = view ? view.elapsedCs : (show?.elapsed_cs ?? null);
+  const name = script ? script.name || `Script ${script.id}` : id !== null ? `Script #${id}` : null;
+  const title = running ? name : "Nothing running";
+  const line = running
+    ? `${show?.paused ? "Paused · " : ""}${mmss(elapsed)}${script ? ` of ${mmss(scriptLengthCs(script))}` : ""}`
+    : "Armed at the remote";
+  return (
+    <View style={styles.runBar} onLayout={(e) => setRunBarHeight(e.nativeEvent.layout.height)}>
+      <Tap
+        style={styles.runMain}
+        disabled={id === null}
+        onPress={() => id !== null && onOpenScript(id)}
+        accessibilityRole={id !== null ? "button" : undefined}
+        accessibilityLabel={`${title}, ${line}`}
+        accessibilityHint={id !== null ? "Opens the running script" : undefined}
+        pressedStyle={{ opacity: 0.6 }}
+      >
+        <ModeChip status={status} stale={stale} size="sm" />
+        <View style={styles.runTexts}>
+          <Text style={styles.runTitle} numberOfLines={1}>
+            {title}
+          </Text>
+          <Text style={[styles.runLine, show?.paused && running && { color: COLORS.warningText }]} numberOfLines={1}>
+            {line}
+          </Text>
+        </View>
+        {id !== null ? <Ionicons name="chevron-forward" size={18} color={COLORS.text3} /> : null}
+      </Tap>
+      <StopButton />
+    </View>
+  );
+}
+
 export default function TabBar({ state, navigation }: BottomTabBarProps) {
   const { nav } = useLayout();
   const insets = useSafeAreaInsets();
@@ -62,8 +122,17 @@ export default function TabBar({ state, navigation }: BottomTabBarProps) {
   const openSettings = () => navigation.navigate("Settings");
 
   if (nav === "tabs") {
+    // Fire and a script's page pin their own STOP and mode; elsewhere the run bar carries them.
+    const focusedRoute = state.routes[state.index];
+    const inner = focusedRoute?.state as { index?: number; routes: { name: string }[] } | undefined;
+    const innerName = inner ? inner.routes[inner.index ?? inner.routes.length - 1]?.name : undefined;
+    const ownStop = focusedRoute?.name === "Fire" || (focusedRoute?.name === "Scripts" && innerName === "ScriptDetail");
+    const barShown = status !== null && (status.show?.running === true || status.remote?.mode === "ARMED") && !ownStop;
+    const openScript = (id: number) => navigation.navigate("Scripts", { screen: "ScriptDetail", params: { id }, initial: false });
     return (
-      <View style={[styles.bottom, { paddingBottom: insets.bottom, paddingLeft: insets.left, paddingRight: insets.right }]}>
+      <View style={[styles.bottomWrap, { paddingBottom: insets.bottom, paddingLeft: insets.left, paddingRight: insets.right }]}>
+        {barShown && status ? <RunBar status={status} stale={stale} now={now} onOpenScript={openScript} /> : null}
+        <View style={styles.bottom}>
         {routes.map((r) => {
           const focused = r.name === focusedName;
           const color = focused ? COLORS.accent : COLORS.text3;
@@ -81,6 +150,7 @@ export default function TabBar({ state, navigation }: BottomTabBarProps) {
             </Tap>
           );
         })}
+        </View>
       </View>
     );
   }
@@ -137,12 +207,26 @@ export default function TabBar({ state, navigation }: BottomTabBarProps) {
 }
 
 const styles = StyleSheet.create({
-  bottom: {
-    flexDirection: "row",
+  bottomWrap: {
     backgroundColor: COLORS.surface1,
     borderTopWidth: HAIRLINE,
     borderTopColor: COLORS.hairlineStrong,
   },
+  bottom: { flexDirection: "row" },
+  runBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: SPACE.sm,
+    paddingHorizontal: SPACE.md,
+    paddingVertical: SPACE.xs + 2,
+    backgroundColor: COLORS.surface2,
+    borderBottomWidth: HAIRLINE,
+    borderBottomColor: COLORS.hairlineStrong,
+  },
+  runMain: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: SPACE.sm, minHeight: 44 },
+  runTexts: { flex: 1, minWidth: 0 },
+  runTitle: { ...TYPE.callout, color: COLORS.text, fontWeight: "700" },
+  runLine: { ...TYPE.caption, color: COLORS.text2, ...TYPE.num },
   bottomItem: { flex: 1, height: TAB_BAR_HEIGHT, alignItems: "center", justifyContent: "center", gap: 3 },
   bottomLabel: { fontSize: 11, lineHeight: 13, fontWeight: "600" },
   side: {

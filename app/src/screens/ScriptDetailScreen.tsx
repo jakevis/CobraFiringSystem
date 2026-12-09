@@ -36,7 +36,7 @@ import { useNow } from "../hooks/useNow";
 import { useScripts } from "../hooks/useScripts";
 import type { InventoryItem } from "../library/model";
 import type { FireMode } from "../lib/safety";
-import { remoteGate, showControlsGate } from "../lib/safety";
+import { remoteGate, showControlsGate, STALE_MS } from "../lib/safety";
 import type { CueGroup, GroupPhase, ShowProgress } from "../lib/showProgress";
 import {
   eventName,
@@ -226,7 +226,7 @@ function Transport({
             )
           : null}
       </View>
-      {view && prog && groups.length ? <NowNext prog={prog} test={mode === "test"} inventory={inventory} compact={compact} /> : null}
+      {view && prog && groups.length ? <NowNext prog={prog} test={mode !== "live"} inventory={inventory} compact={compact} /> : null}
       {status ? (
         <Text style={styles.nextLine} numberOfLines={2}>
           {status}
@@ -326,6 +326,12 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
 
   const gate = remoteGate(status, now);
   const showGate = showControlsGate(status, now);
+  // With the connection lost the gate locks and has no mode, but the remote keeps running the
+  // script in the mode it had: the wording keeps the last known mode (a rehearsal stays a rehearsal).
+  const stale = status !== null && now - status.receivedAt > STALE_MS;
+  const lastMode: FireMode | null = status?.remote?.mode === "TEST" ? "test" : status?.remote?.mode === "ARMED" ? "live" : null;
+  const wordMode: FireMode | null = gate.ok ? gate.mode : lastMode;
+  const lost = stale && running;
 
   const needsLoad = scripts === null && !loading && error === null;
   useEffect(() => {
@@ -407,6 +413,7 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
 
   const timeline = (
     <Section
+      style={stale ? styles.dim : undefined}
       title={
         source === "none"
           ? "Timeline"
@@ -438,7 +445,7 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
             group={g}
             phase={phase}
             dueLabel={dueLabel}
-            firedIcon={!test && view !== null}
+            firedIcon={wordMode === "live" && view !== null}
             tablet={tablet}
             inventory={inventory}
             rowRef={(v) => {
@@ -464,10 +471,17 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
   const header = (
     <>
       <FireBanner gate={gate} kind="script" compact slim={pinned} />
+      {lost ? (
+        <View style={styles.lost} accessible accessibilityRole="alert" accessibilityLabel="Connection lost: the remote keeps running the script.">
+          <Ionicons name="cloud-offline-outline" size={20} color={COLORS.warningText} />
+          <Text style={styles.lostText}>Connection lost: the remote keeps running the script.{wordMode === "test" ? " Nothing fires in TEST." : ""}</Text>
+        </View>
+      ) : null}
+      <View style={stale && styles.dim}>
       <Transport
         script={script}
         view={view}
-        mode={gate.mode}
+        mode={wordMode}
         otherRunning={otherRunning}
         supported={!status || status.show !== null}
         groups={groups}
@@ -476,6 +490,7 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
         inventory={inventory}
         compact={pinned}
       />
+      </View>
 
       <View style={[styles.controls, pinned && styles.controlsCompact]}>
         <HoldButton
@@ -512,6 +527,7 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
             disabled={!showGate.ok || !paused || busy}
             style={styles.flex}
           />
+          {/* Never dimmed or disabled: STOP is sent even with the status out of date. */}
           <Button label="STOP" icon={StopIcon} variant="danger" onPress={() => send("Stop", stopCommand())} style={styles.flex} />
         </View>
       </View>
@@ -551,13 +567,13 @@ export default function ScriptDetailScreen({ route, navigation }: Props) {
   if (!tablet) {
     // Phones: the transport stays put, only the timeline scrolls.
     return (
-      <Screen title={title} subtitle={`Script #${id}`} onBack={back} dimWhenStale scroll={false} contentStyle={styles.pinScreen}>
+      <Screen title={title} subtitle={`Script #${id}`} onBack={back} scroll={false} contentStyle={styles.pinScreen}>
         <ScriptDetailPanel id={id} pinned />
       </Screen>
     );
   }
   return (
-    <Screen title={title} subtitle={`Script #${id}`} onBack={back} dimWhenStale maxWidth={900}>
+    <Screen title={title} subtitle={`Script #${id}`} onBack={back} maxWidth={900}>
       <ScriptDetailPanel id={id} />
     </Screen>
   );
@@ -630,6 +646,18 @@ const styles = StyleSheet.create({
   playPressed: { transform: [{ scale: 0.985 }] },
   playText: { color: COLORS.onColor, fontSize: 21, fontWeight: "800", letterSpacing: 0.5 },
   dim: { opacity: 0.55 },
+  lost: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: SPACE.sm,
+    paddingVertical: SPACE.sm,
+    paddingHorizontal: SPACE.md,
+    borderRadius: RADIUS.md,
+    backgroundColor: COLORS.warningTint,
+    borderWidth: 1,
+    borderColor: COLORS.warning,
+  },
+  lostText: { ...TYPE.callout, color: COLORS.warningText, fontWeight: "600", flex: 1 },
   row: { flexDirection: "row", gap: SPACE.sm },
   flex: { flex: 1, paddingHorizontal: SPACE.sm },
   event: { flexDirection: "row", alignItems: "center", gap: SPACE.md, minHeight: 48, paddingVertical: SPACE.xs },

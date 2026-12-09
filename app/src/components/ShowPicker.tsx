@@ -3,15 +3,17 @@
  * (inventory, firing positions, module positions); planned modules and
  * stock are shared. The pick is remembered on this device.
  */
+import { NavigationProp, useNavigation } from "@react-navigation/native";
 import { StyleSheet, Text, View } from "react-native";
 
 import { ChipGrid } from "./LibraryBits";
 import type { CueShow, SceneShow } from "../hooks/useCueShow";
+import type { RootTabParamList } from "../navigation/RootTabs";
+import { Button } from "./ui";
 import { COLORS, SPACE, TYPE } from "../theme";
 
 export function ShowPicker({ cs, what = "cue map" }: { cs: CueShow; what?: string }) {
-  if (!cs.shows.length)
-    return <Text style={styles.hint}>No shows yet. Each show has its own {what}: make a show in the Shows tab first.</Text>;
+  if (!cs.shows.length) return <NoShows what={what} />;
   if (cs.shows.length === 1)
     return (
       <Text style={styles.one} accessibilityRole="header">
@@ -24,6 +26,23 @@ export function ShowPicker({ cs, what = "cue map" }: { cs: CueShow; what?: strin
       <Text style={styles.label}>Show</Text>
       <ChipGrid options={cs.shows.map((s) => s.id)} value={cs.show?.id ?? null} onChange={cs.pick} label={(id) => names.get(id) ?? id} accessibilityLabel="Show whose cue map is shown" />
       <Text style={styles.hint}>Each show has its own {what}; modules and stock are shared.</Text>
+    </View>
+  );
+}
+
+/** No shows yet: say where shows are made, with a button that goes there (from Modules Wire up too). */
+function NoShows({ what }: { what: string }) {
+  const navigation = useNavigation<NavigationProp<RootTabParamList>>();
+  return (
+    <View style={styles.none}>
+      <Text style={styles.noneText}>No shows yet. Each show has its own {what}. Make a show in Library &gt; Shows first.</Text>
+      <Button
+        label="Go to Library > Shows"
+        icon="albums-outline"
+        size="sm"
+        onPress={() => navigation.navigate("Library", { screen: "LibraryHome", params: { tab: "Shows" } })}
+        style={{ alignSelf: "flex-start" }}
+      />
     </View>
   );
 }
@@ -69,4 +88,6 @@ const styles = StyleSheet.create({
   hint: { ...TYPE.caption, color: COLORS.text3 },
   one: { ...TYPE.caption, color: COLORS.text2 },
   name: { color: COLORS.text, fontWeight: "600" },
+  none: { gap: SPACE.sm },
+  noneText: { ...TYPE.callout, color: COLORS.text2 },
 });
