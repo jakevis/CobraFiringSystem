@@ -104,7 +104,7 @@ check("validate: base is clean", validateLibrary(base), { errors: [], warnings: 
 }
 {
   const v = validateLibrary({ ...base, inventory: [...base.inventory, { id: "i4", channel: 2, cue: 2, name: "X", stock_id: "nope" }, { id: "i5", channel: 2, cue: 3, name: "Y", stock_id: "cake25" }] });
-  check("validate: unknown stock_id and over-used stock are warnings", [v.errors, v.warnings.length, v.warnings.some((w) => w.includes("3 cues use it but only 2"))], [[], 2, true]);
+  check("validate: unknown stock_id and over-used stock are warnings", [v.errors, v.warnings.length, v.warnings.some((w) => w.includes("3 are on cues but only 2"))], [[], 2, true]);
 }
 {
   const v = validateLibrary({ ...base, stock: "x" });

@@ -63,6 +63,12 @@ def stock_units(item):
     return stock_qty(item) * stock_per_pack(item)
 
 
+def cue_qty(entry):
+    """Pieces of its stock item on one cue-map entry: its qty, absent or invalid meaning 1."""
+    q = entry.get("qty", 1)
+    return q if is_int(q) and q >= 1 else 1
+
+
 DEFAULT_SHOW_ID = "main"
 DEFAULT_SHOW_NAME = "Main show"
 CUE_MAP_KEYS = ("inventory", "positions", "module_positions")
@@ -188,12 +194,13 @@ def stock_usage_by_show(lib):
 
 
 def stock_usage(lib):
-    """[(stock item, used, left)] in stock order: used = inventory entries whose stock_id is the item's id, over
-    one cue map (pass a show view, see show_view); left = qty x per_pack - used."""
+    """[(stock item, used, left)] in stock order: used = the sum of qty (absent = 1) over the inventory entries
+    whose stock_id is the item's id, over one cue map (pass a show view, see show_view); left = qty x per_pack -
+    used."""
     used = {}
     for e in lib.get("inventory") or []:
         if isinstance(e, dict) and isinstance(e.get("stock_id"), str):
-            used[e["stock_id"]] = used.get(e["stock_id"], 0) + 1
+            used[e["stock_id"]] = used.get(e["stock_id"], 0) + cue_qty(e)
     out = []
     for s in lib.get("stock") or []:
         if isinstance(s, dict):
@@ -509,6 +516,8 @@ def validate(lib, partial=False):
                 if isinstance(e["variant"], str) and check_stock_refs and \
                         e["variant"].strip().lower() not in variant_names.get(e.get("stock_id"), set()):
                     warns.append(f"{w}.variant: {e['variant']!r} is not one of its stock item's variants")
+            if "qty" in e and not (is_int(e["qty"]) and e["qty"] >= 1):
+                errs.append(f"{w}.qty: {e['qty']!r} is not a whole number >= 1")
             if "stock_id" in e:
                 if not isinstance(e["stock_id"], str) or not e["stock_id"]:
                     errs.append(f"{w}.stock_id: {e['stock_id']!r} is not a non-empty string")
@@ -519,7 +528,7 @@ def validate(lib, partial=False):
                 if left < 0 and stock_qty(s) >= 0 and isinstance(s.get("id"), str):
                     owned = f"qty is {stock_qty(s)}" if stock_per_pack(s) == 1 else \
                         f"qty x per_pack is {stock_qty(s)} x {stock_per_pack(s)} = {stock_units(s)}"
-                    warns.append(f"{scope}stock {s['id']!r}: {used} inventory entries use it but {owned}")
+                    warns.append(f"{scope}stock {s['id']!r}: the cue map uses {used} but {owned}")
         return inv
 
     inv = cue_map("", section("inventory"), pos_ids, check_pos_refs)

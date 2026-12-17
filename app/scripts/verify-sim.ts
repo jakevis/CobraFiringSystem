@@ -513,6 +513,25 @@ function fakeCtx(): { ctx: CanvasRenderingContext2D; log: Call[] } {
   }
 }
 
+// ---------------------------------------------------------------- pieces per cue (qty)
+
+{
+  const lib = (qty?: number, category = "shell"): Library =>
+    ({
+      ...exampleLib,
+      stock: [{ id: "s", name: "Red peony 50mm", category }],
+      inventory: [{ id: "c", channel: 0, cue: 1, name: "Red peony 50mm", stock_id: "s", ...(qty === undefined ? {} : { qty }) }],
+      modules: [],
+    }) as Library;
+  check("qty: describeCue reads the pieces", [describeCue(lib(), 0, 1).pieces, describeCue(lib(4), 0, 1).pieces, describeCue(lib(0), 0, 1).pieces], [1, 4, 1]);
+  const one = buildEffects([{ t: 0, channel: 0, cue: 1 }], lib())[0];
+  const four = buildEffects([{ t: 0, channel: 0, cue: 1 }], lib(4))[0];
+  check("qty: four shells on a cue fire four times", [one.shots.length, four.shots.length], [1, 4]);
+  ok("qty: the pieces are a little apart in time and place", new Set(four.shots.map((s) => s.bx.toFixed(3))).size === 4 && four.shots.every((s, i) => i === 0 || s.launchCs > four.shots[i - 1].launchCs - 5) && four.shots[3].launchCs <= 40, four.shots.map((s) => [s.launchCs, s.bx]));
+  check("qty: capped", buildEffects([{ t: 0, channel: 0, cue: 1 }], lib(50))[0].shots.length, 12);
+  check("qty: a cake with qty 2 is still drawn once", buildEffects([{ t: 0, channel: 0, cue: 1 }], lib(2, "cake"))[0].shots.length, buildEffects([{ t: 0, channel: 0, cue: 1 }], lib(1, "cake"))[0].shots.length);
+}
+
 // ---------------------------------------------------------------- native bundle
 
 check("bundle: src/sim/rendererBundle.generated.ts is up to date (run npm run build:sim)", readFileSync(SIM_BUNDLE_PATH, "utf8") === simBundleSource(), true);

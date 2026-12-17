@@ -265,6 +265,13 @@ channel, so they have no `id`.
   entry per channel and cue. Use ids like `c<channel>-<cue>` (`c0-1`).
 - `stock_id`: the id of the stock item on that cue, when known. Copy that
   item's `name` into `name` as well.
+- `qty`: how many pieces of that stock item are on this one cue, a whole
+  number 1 or more, when it is more than one (four shells wired to one
+  cue: `qty` 4; a mirrored pair of cakes on one cue: `qty` 2). Leave it
+  out for one. The app counts a stock item's use as the sum of `qty`, so
+  set it rather than putting the count in `name` ("4x Red Peony") or
+  making one entry per piece. A compound counts as one piece (`qty` 1)
+  however many cakes it chains.
 - `duration_s`, `wired` (true or false) and `notes` optional.
 - `variant`: for a shell assortment, the `name` of the shell on this cue,
   exactly as in the stock item's `variants`.
@@ -467,7 +474,8 @@ Run through this list every time:
    `qty` boxes with `per_pack` (and `variants` only when the contents are
    known).
 7. Channels 0-199, cues 1-18, nothing invented; no two inventory entries
-   on the same channel and cue; no channel covered by two modules (a 36M
+   on the same channel and cue (several pieces on one cue are one entry
+   with `qty`); no channel covered by two modules (a 36M
    takes two).
 8. Scene times in hundredths of a second, whole numbers.
 9. The summary after the block counts **items**, then **pieces** (shells

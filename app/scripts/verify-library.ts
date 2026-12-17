@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { revFromEtag, driveStateFrom, PutResult } from "../src/api/library";
 import { TransportError } from "../src/api/transport";
 import { cueNote, eventsOnEmptyCues, parseTimeInput, sceneIssues, showCheck, textProblem, unusedInventory } from "../src/library/checks";
+import { packingList, packingText, rowAmount, rowShort } from "../src/library/packing";
 import { csvTime, sceneHeader, scenesCsv, showCsv } from "../src/library/csv";
 import { LibraryEngine } from "../src/library/engine";
 import type { BridgeStatus } from "../src/api/status";
@@ -26,7 +27,7 @@ import {
   setModulePosition,
   stockUsage,
 } from "../src/library/model";
-import { applyView, editShow, isCompound, emptyLibrary, Library, moduleAt, moduleOverlaps, newShow, parseLibrary, plannedModules, removedChannels, removeModule, removeScene, removeStockItem, Scene, setScene, setShow, showView, sortedEvents, stockUsageByShow } from "../src/library/model";
+import { applyView, cueName, cueQty, editShow, setCueQty, isCompound, emptyLibrary, Library, moduleAt, moduleOverlaps, newShow, parseLibrary, plannedModules, removedChannels, removeModule, removeScene, removeStockItem, Scene, setScene, setShow, showView, sortedEvents, stockUsageByShow } from "../src/library/model";
 import { compareWithRemote, matchingShow, remoteHolds, remoteHoldsText } from "../src/library/remoteCheck";
 import { describeKey, differingKeys, invKey, mergeStored, mposKey, posKey, posOrderKey, rebase, resolve, sceneKey, showKey, stableStringify } from "../src/library/sync";
 import { emptyStored, StoredLibrary } from "../src/storage/library";
@@ -660,6 +661,116 @@ check("units: foot constant", M_PER_FT, 0.3048);
     ["Red peony", true],
   ]);
   check("variant: none on a plain item", pickVariant({ id: "s", name: "S" }, { name: "x" }), null);
+}
+
+// ---------------------------------------------------------------- pieces per cue (qty)
+{
+  const inv = (id: string, cue: number, extra: Record<string, unknown> = {}) => ({ id, channel: 0, cue, name: "Red peony", stock_id: "sh", ...extra });
+  const lib = {
+    v: 1,
+    stock: [{ id: "sh", name: "Red peony", qty: 2, per_pack: 6, category: "shell" }, { id: "ck", name: "Cake", qty: 1 }],
+    inventory: [],
+    scenes: [],
+    shows: [
+      { id: "a", name: "A", scene_ids: [], inventory: [inv("1", 1, { qty: 4 }), inv("2", 2), inv("3", 3, { qty: 4, shells: 9 }), { id: "4", channel: 0, cue: 4, name: "Cake", stock_id: "ck", qty: 2 }] },
+      { id: "b", name: "B", scene_ids: [], inventory: [inv("1", 1, { qty: 3 })] },
+    ],
+  } as unknown as Library;
+  check("qty: cueQty absent / valid / invalid", [cueQty({}), cueQty({ qty: 4 }), cueQty({ qty: 0 }), cueQty({ qty: 2.5 }), cueQty({ qty: "4" })], [1, 4, 1, 1, 1]);
+  const one = { id: "x", channel: 0, cue: 1, name: "X", qty: 4 };
+  check("qty: setCueQty keeps above 1, removes at 1", [setCueQty(one, 3).qty, "qty" in setCueQty(one, 1), setCueQty({ ...one, extra: 1 }, 2).extra], [3, false, 1]);
+  check("qty: cueName shows the count once", [cueName({ name: "Red peony", qty: 4 }), cueName({ name: "4x Red peony", qty: 4 }), cueName({ name: "4 × Red peony", qty: 4 }), cueName({ name: "4 inch shell", qty: 4 }), cueName({ name: "Red peony" }), cueName({ name: "2x Red", qty: 4 })], [
+    "4 × Red peony",
+    "4x Red peony",
+    "4 × Red peony",
+    "4 × 4 inch shell",
+    "Red peony",
+    "4 × 2x Red",
+  ]);
+  const a = stockUsage(showView(lib, "a"));
+  check("qty: used is the sum of qty, not the count of cues", a.map((u) => [u.item.id, u.cues.length, u.used, u.left]), [
+    ["sh", 3, 9, 3],
+    ["ck", 1, 2, -1],
+  ]);
+  const by = stockUsageByShow(lib);
+  check("qty: per show, busiest show, total", [by[0].shows.map((x) => [x.show.id, x.used]), by[0].maxUsed, by[0].left, by[0].total, by[1].over.map((x) => x.id)], [[["a", 9], ["b", 3]], 9, 3, 12, ["a"]]);
+  const v = validateLibrary(lib);
+  check("qty: valid, over-stock warning counts pieces", [v.errors, v.warnings.filter((w) => w.includes("Stock"))], [[], ['Show "A": Stock "Cake": 2 are on cues but only 1 is owned.']]);
+  const bad = validateLibrary(editShow(lib, "a", (x) => ({ ...x, inventory: [inv("1", 1, { qty: 0 }), inv("2", 2, { qty: 1.5 }), inv("3", 3, { qty: "4" })] })));
+  check("qty: 0, fractions and text are errors", bad.errors.filter((e) => e.includes(" qty: ")).length, 3);
+  check("qty: unknown fields kept (shells)", showView(lib, "a").inventory[2].shells, 9);
+}
+
+// ---------------------------------------------------------------- packing list
+{
+  const lib = {
+    v: 1,
+    stock: [
+      { id: "fan", name: "Fountain", category: "fountain", qty: 4 },
+      { id: "sh", name: "Assorted shells", category: "Shell", qty: 10, per_pack: 6, sku: "SH-6", supplier: "Acme" },
+      { id: "ck", name: "Gold cake", category: "cake", qty: 2 },
+      { id: "ck2", name: "Red cake", category: "cake", qty: 5 },
+      { id: "even", name: "Even shells", category: "shell", qty: 2, per_pack: 6 },
+      { id: "nocat", name: "Thing" },
+      { id: "unused", name: "Unused", category: "cake" },
+    ],
+    modules: [{ channel: 0, type: "36M" }, { channel: 2, type: "18M", name: "Front" }, { channel: 9, type: "18M" }],
+    inventory: [],
+    scenes: [],
+    shows: [
+      {
+        id: "ny",
+        name: "New Years",
+        scene_ids: [],
+        inventory: [
+          ...Array.from({ length: 13 }, (_, k) => ({ id: `s${k}`, channel: k < 9 ? 0 : 1, cue: (k % 9) + 1, name: "Assorted shells", stock_id: "sh", qty: 4 })),
+          { id: "c1", channel: 1, cue: 10, name: "Red cake", stock_id: "ck2", qty: 2 },
+          { id: "c2", channel: 1, cue: 11, name: "Gold cake", stock_id: "ck" },
+          { id: "c3", channel: 1, cue: 12, name: "Gold cake", stock_id: "ck", qty: 2 },
+          { id: "e1", channel: 2, cue: 1, name: "Even shells", stock_id: "even", qty: 6 },
+          { id: "f1", channel: 2, cue: 2, name: "Fountain", stock_id: "fan" },
+          { id: "n1", channel: 2, cue: 3, name: "Thing", stock_id: "nocat" },
+          { id: "x1", channel: 5, cue: 1, name: "Red flare", qty: 2 },
+          { id: "x2", channel: 5, cue: 2, name: "Red flare" },
+          { id: "x3", channel: 5, cue: 3, name: "Bengal" },
+        ],
+      },
+      { id: "other", name: "Other", scene_ids: [] },
+    ],
+  } as unknown as Library;
+  const p = packingList(lib, "ny")!;
+  check("packing: groups cakes, shells, the rest A-Z, no category last", p.groups.map((g) => [g.title, g.rows.map((r) => r.stockId)]), [
+    ["cake", ["ck", "ck2"]],
+    ["shell", ["sh", "even"]],
+    ["fountain", ["fan"]],
+    ["No category", ["nocat"]],
+  ]);
+  const sh = p.groups[1].rows[0];
+  check("packing: qty sums, packs rounded up, spare", [sh.pieces, sh.cues, sh.packs, sh.spare, rowAmount(sh), sh.sku, sh.supplier], [52, 13, 9, 2, "52 shells · pull 9 packs of 6 (2 spare)", "SH-6", "Acme"]);
+  check("packing: whole packs have no spare", rowAmount(p.groups[1].rows[1]), "6 shells · pull 1 pack of 6");
+  check("packing: not packed, short of stock", [rowAmount(p.groups[0].rows[0]), rowShort(p.groups[0].rows[0]), rowShort(p.groups[0].rows[1])], ["3 cakes", "only 2 owned", null]);
+  check("packing: entries without stock, by name with their count", p.notInStock.map((r) => [r.key, r.name, r.pieces, r.cues]), [
+    ["name:bengal", "Bengal", 1, 1],
+    ["name:red flare", "Red flare", 3, 2],
+  ]);
+  check("packing: also: cues per planned module, loose channels, igniters", [p.modules, p.cues, p.igniters], [
+    [
+      { label: "36M ch 0-1", cues: 16 },
+      { label: "Front (18M ch 2)", cues: 3 },
+      { label: "Channel 5 (no planned module)", cues: 3 },
+    ],
+    22,
+    52 + 2 + 3 + 6 + 1 + 1 + 3 + 1,
+  ]);
+  const t = packingText(p, new Set(["sh"]));
+  check("packing: text", [t.split("\n")[0], t.includes("[x] Assorted shells (SH-6, Acme): 52 shells · pull 9 packs of 6 (2 spare)"), t.includes("[ ] Gold cake: 3 cakes - only 2 owned"), t.trim().endsWith("igniters: 69 (one per piece)")], [
+    "Packing list: New Years",
+    true,
+    true,
+    true,
+  ]);
+  const empty = packingList(lib, "other")!;
+  check("packing: empty show, unknown show", [empty.groups.length, empty.notInStock.length, empty.igniters, packingList(lib, "nope")], [0, 0, 0, null]);
 }
 
 engineChecks().then(deviceChecks).then(() => {

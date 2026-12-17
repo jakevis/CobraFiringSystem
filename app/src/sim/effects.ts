@@ -4,7 +4,7 @@
  * same input always gives the same picture. Rules: docs/simulation.md.
  */
 import type { EventMsg } from "../api/types";
-import { cuePosition, inventoryAt, Library, pickVariant, sceneLengthCs, Scene, Show, showView, stockById } from "../library/model";
+import { cuePosition, cueQty, inventoryAt, Library, pickVariant, sceneLengthCs, Scene, Show, showView, stockById } from "../library/model";
 import {
   burstsFromField,
   burstFromText,
@@ -199,6 +199,8 @@ export interface CueDescription {
   variant: string | null;
   /** Height override in metres (stock or variant `height_m`), else null (from calibre). */
   heightM: number | null;
+  /** Pieces on the cue (the inventory entry's `qty`, 1 when absent); shells and rockets fire that many. */
+  pieces?: number;
   assumed: Assumed[];
 }
 
@@ -315,11 +317,17 @@ export function describeCue(lib: Library | null, channel: number, cue: number, n
     segments,
     variant: variant?.name ?? null,
     heightM,
+    pieces: inv ? cueQty(inv) : 1,
     assumed: [...new Set(assumed)],
   };
 }
 
 // ---------------------------------------------------------------- one event -> one effect
+
+/** Pieces on one cue (qty): drawn at most this many, PIECE_GAP_S apart, PIECE_SPREAD apart sideways (screen fraction). */
+const MAX_PIECES = 12;
+const PIECE_GAP_S = 0.08;
+const PIECE_SPREAD = 0.025;
 
 export function effectFor(ev: SimEvent, index: number, x: number, d: CueDescription): EffectSpec {
   const assumed = [...d.assumed];
@@ -406,11 +414,20 @@ export function effectFor(ev: SimEvent, index: number, x: number, d: CueDescript
       if (d.durationS !== null && last !== "report") life = clamp(Math.max(life, d.durationS - before), life, 7);
       const chain = breakShots(0, heightM, x, 0, 0, seg, 1, 1, false, life);
       shots.push(...chain);
+      // several pieces on one cue (4 shells wired together): the same shell again, a few hundredths later and a
+      // little to the side (at most MAX_PIECES drawn)
+      const pieces = Math.min(Math.max(1, d.pieces ?? 1), MAX_PIECES);
+      for (let p = 1; p < pieces; p++) {
+        const launchS = p * PIECE_GAP_S + r() * 0.02;
+        const bx = x + (p % 2 ? 1 : -1) * Math.ceil(p / 2) * PIECE_SPREAD + (r() - 0.5) * 0.01;
+        const hM = heightM * (0.95 + r() * 0.1);
+        shots.push(...breakShots(launchS, hM, bx, p, 0, seg, 1, 1, false, life));
+      }
       height = chain[0].height;
       size = chain[0].size;
       if (d.durationS === null) assumed.push("duration");
       durationS = before + life;
-      endS = Math.max(...chain.map((c) => c.endCs - ev.t)) / 100;
+      endS = Math.max(...shots.map((c) => c.endCs - ev.t)) / 100;
       break;
     }
     case "cake":

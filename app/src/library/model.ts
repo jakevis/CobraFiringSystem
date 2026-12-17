@@ -22,6 +22,8 @@ export interface InventoryItem {
   wired?: boolean;
   /** The stock item on this cue (its name is copied into `name`). */
   stock_id?: string;
+  /** Pieces of the stock item on this cue (four shells on one cue: 4). Absent means 1; omitted when 1. */
+  qty?: number;
   /** Firing position for this cue only, overriding its module's (a cable or breakout to another place). */
   position_id?: string;
   /** For a stock item with variants (a shell assortment): the name of the variant loaded on this cue. */
@@ -88,7 +90,7 @@ export interface StockVariant extends EffectFields {
 /**
  * A firework owned, before (or apart from) being put on a cue. `qty`
  * absent means 1. Used and left are derived from the inventory entries
- * whose `stock_id` is this id, never stored.
+ * whose `stock_id` is this id (the sum of their `qty`), never stored.
  */
 export interface StockItem extends EffectFields {
   id: string;
@@ -496,9 +498,35 @@ export interface StockUse {
   units: number;
   /** Inventory entries (cues) carrying this stock item. */
   cues: InventoryItem[];
+  /** Pieces on those cues: the sum of each cue's qty (cueQty). */
   used: number;
-  /** units - used; below 0 means more cues than owned. */
+  /** units - used; below 0 means more on cues than owned. */
   left: number;
+}
+
+/** Pieces of its stock item on one cue: the entry's `qty` when a whole number 1 or more, else 1. */
+export function cueQty(item: { qty?: unknown }): number {
+  return typeof item.qty === "number" && Number.isInteger(item.qty) && item.qty >= 1 ? item.qty : 1;
+}
+
+/** Sets a cue's piece count: 1 (or less) removes the field, so a single piece is stored as before. */
+export function setCueQty(item: InventoryItem, n: number): InventoryItem {
+  const next = { ...item };
+  if (Number.isInteger(n) && n > 1) next.qty = n;
+  else delete next.qty;
+  return next;
+}
+
+/**
+ * A cue's firework as shown in a cue row: "4 × Red peony" when the cue
+ * carries more than one piece, unless the name already starts with that
+ * count ("4x Red peony", "4 × Red peony"). One piece: the name as is.
+ */
+export function cueName(item: { name?: unknown; qty?: unknown }): string {
+  const name = typeof item.name === "string" ? item.name : "";
+  const n = cueQty(item);
+  if (n <= 1 || new RegExp(`^\\s*${n}\\s*[x×*](?![a-z])`, "i").test(name)) return name;
+  return `${n} × ${name}`;
 }
 
 /** Used and left for every stock item, in stock order. */
@@ -512,7 +540,8 @@ export function stockUsage(lib: Library): StockUse[] {
     const cues = byId.get(item.id) ?? [];
     const qty = stockQty(item);
     const perPack = stockPerPack(item);
-    return { item, qty, perPack, units: qty * perPack, cues, used: cues.length, left: qty * perPack - cues.length };
+    const used = cues.reduce((n, c) => n + cueQty(c), 0);
+    return { item, qty, perPack, units: qty * perPack, cues, used, left: qty * perPack - used };
   });
 }
 
@@ -530,7 +559,7 @@ export interface StockShowUse {
   left: number;
   /** Shows that need more than owned. */
   over: Show[];
-  /** Cues across all shows together (not consumed: a show reuses what another used). */
+  /** Pieces on cues across all shows together (not consumed: a show reuses what another used). */
   total: number;
 }
 

@@ -155,7 +155,7 @@ function StockSheet({ existing, use, onClose }: { existing: StockItem | null; us
     onClose();
   };
   const byShow = use?.shows ?? [];
-  const nCues = use?.total ?? 0;
+  const nCues = byShow.reduce((n, x) => n + x.cues.length, 0);
 
   return (
     <Sheet
@@ -311,13 +311,13 @@ export default function StockPanel() {
       {uses.length ? (
         <Text style={styles.note}>
           {several
-            ? "One pile for every show. Each show has its own cue map, so \"used by\" counts per show and \"left\" is what the busiest show leaves."
-            : "One pile for every show: \"used by\" counts the cues in the show's cue map (Cues tab) that use each firework."}
+            ? "One pile for every show. Each show has its own cue map, so \"used by\" counts the pieces on each show's cues and \"left\" is what the busiest show leaves."
+            : "One pile for every show: \"used by\" counts the pieces on the show's cues (Cues tab), so a cue with four shells counts four."}
         </Text>
       ) : null}
       {short.length ? (
         <Text style={styles.warn}>
-          <Ionicons name="alert-circle" size={14} color={COLORS.armedText} /> More cues than fireworks:{" "}
+          <Ionicons name="alert-circle" size={14} color={COLORS.armedText} /> More used than owned:{" "}
           {short.map((u) => `${u.item.name} (${u.over.map((s) => s.name).join(", ")})`).join("; ")}.
         </Text>
       ) : null}
@@ -371,7 +371,7 @@ export default function StockPanel() {
       ))}
       {across.length ? (
         <Text style={styles.note}>
-          Used across shows (not consumed, each show uses the same pile): {across.map((u) => `${u.item.name} ${u.total} cues`).join(", ")}.
+          Used across shows (not consumed, each show uses the same pile): {across.map((u) => `${u.item.name} ${u.total}`).join(", ")}.
         </Text>
       ) : null}
       {editing ? <StockSheet existing={editing.use?.item ?? null} use={editing.use} onClose={() => setEditing(null)} /> : null}

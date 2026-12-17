@@ -18,7 +18,7 @@ import { useLayout } from "../hooks/useLayout";
 import { useLibrary } from "../hooks/useLibrary";
 import { channelInfos, liveContinuity } from "../library/channels";
 import { cueNote, eventsOnEmptyCues, unusedInventory } from "../library/checks";
-import { CUES_PER_CHANNEL, InventoryItem, inventoryAt, setInventoryItem } from "../library/model";
+import { cueName, CUES_PER_CHANNEL, InventoryItem, inventoryAt, setInventoryItem } from "../library/model";
 import { showScenes } from "../library/csv";
 import { COLORS, SPACE, TOUCH, TYPE } from "../theme";
 
@@ -134,7 +134,7 @@ export default function WireUpPanel({ onOpenScene }: { onOpenScene: (id: string)
                   </View>
                   <View style={styles.texts}>
                     <Text style={[styles.name, isWired && styles.nameDone]} numberOfLines={2}>
-                      {item ? item.name : "Nothing in the inventory"}
+                      {item ? cueName(item) : "Nothing in the inventory"}
                       {item?.duration_s !== undefined ? <Text style={styles.meta}>  {item.duration_s} s</Text> : null}
                     </Text>
                     {item?.notes ? (
@@ -152,7 +152,7 @@ export default function WireUpPanel({ onOpenScene }: { onOpenScene: (id: string)
                   ) : null}
                 </>
               );
-              const a11y = `Cue ${n}${item ? `, ${item.name}` : ", nothing planned"}${has === null ? "" : has ? ", continuity" : ", no continuity"}${note ? `, ${note.text}` : ""}`;
+              const a11y = `Cue ${n}${item ? `, ${cueName(item)}` : ", nothing planned"}${has === null ? "" : has ? ", continuity" : ", no continuity"}${note ? `, ${note.text}` : ""}`;
               // The whole row is the tick box.
               return item ? (
                 <Tap

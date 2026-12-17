@@ -233,6 +233,7 @@ export function ShowEditorPanel({
     updateSettings({ cueShowId: show.id });
     navigation.navigate("Modules", { screen: "ModuleList", params: { view: "Wire up" } });
   };
+  const openPacking = () => navigation.navigate("Library", { screen: "PackingList", params: { id: show.id } });
   const newSceneHere = () => {
     const scene: Scene = {
       id: newId("sc"),
@@ -275,6 +276,7 @@ export function ShowEditorPanel({
           onPress={openWireUp}
           hint="Opens Modules, Wire up, with this show picked"
         />
+        <HubRow icon="bag-handle-outline" title="Packing list" line="What to pull from stock for this show" onPress={openPacking} />
         <HubRow icon="add-circle-outline" title="New scene in this show" line="Empty, added at the end" onPress={newSceneHere} />
       </Section>
 

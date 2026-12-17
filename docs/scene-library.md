@@ -62,7 +62,7 @@ Every response carries `Access-Control-Allow-Origin: *` and
            "positions":[{"id":"str","name":"str","x_m":15,"depth_m":3}],
            "module_positions":[{"channel":0,"position_id":"str"}],
            "inventory":[{"id":"str","channel":0,"cue":1,"name":"str","duration_s":3.5,"notes":"str","wired":true,
-                         "stock_id":"str","variant":"str","position_id":"str"}]}]}
+                         "stock_id":"str","qty":4,"variant":"str","position_id":"str"}]}]}
 ```
 
 **Shared and per show.** `stock`, `modules`, `scenes` and the show list
@@ -138,11 +138,15 @@ device.
   (true / false) are optional. `stock_id` (optional) is the id of the
   stock item on that cue; the entry still carries its own `name` (copied
   from the stock item when it is assigned), so the CSV and older readers
-  keep working. `variant` (optional) names which of the stock item's
+  keep working. `qty` (optional, a whole number 1 or more, absent means
+  1) is how many pieces of that stock item are on this cue: four shells
+  wired to one cue, or a mirrored pair of cakes, is one entry with `qty`
+  4 or 2. `variant` (optional) names which of the stock item's
   `variants` is on this cue. `position_id` (optional) moves just this cue
   to another position (a cable or breakout); otherwise the cue fires from
   its module's position. Not stored but worked out: a stock item's `used`
-  is the number of inventory entries whose `stock_id` is its id, and its
+  is the sum of `qty` over the inventory entries whose `stock_id` is its
+  id (an entry without `qty` counts 1), and its
   `left` is `qty x per_pack - used`, both **per show** (a show's cues
   that carry it). Stock is one pile: a show cannot use more than is owned
   (a warning), but two shows may reuse the same pieces, so the app shows

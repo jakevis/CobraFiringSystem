@@ -19,7 +19,9 @@ import { channelInfos, plannedFromLive } from "../library/channels";
 import { lengthText, lengthValue, parseLength, unitLabel } from "../lib/units";
 import { textProblem } from "../library/checks";
 import {
+  cueName,
   cuePosition,
+  cueQty,
   CUES_PER_CHANNEL,
   FiringPosition,
   InventoryItem,
@@ -40,6 +42,7 @@ import {
   removePosition,
   setInventoryItem,
   setModule,
+  setCueQty,
   setPosition,
   stockById,
   stockUsage,
@@ -49,15 +52,31 @@ import { COLORS, RADIUS, SPACE, TYPE } from "../theme";
 import { leftText, stockDetails } from "./StockPanel";
 
 /** Pick the firework for a cue from stock: search, each with how many are left. */
-function StockPick({ stockId, ownId, onPick, onClear }: { stockId: string | null; ownId: string | null; onPick: (id: string) => void; onClear: () => void }) {
+function StockPick({
+  stockId,
+  ownId,
+  ownQty,
+  qty,
+  onPick,
+  onClear,
+}: {
+  stockId: string | null;
+  /** The stock item and piece count this cue has saved now (counted in `left` already). */
+  ownId: string | null;
+  ownQty: number;
+  /** Pieces this cue will carry once saved. */
+  qty: number;
+  onPick: (id: string) => void;
+  onClear: () => void;
+}) {
   const { view: lib } = useCueShow();
   const uses = stockUsage(lib);
   const [q, setQ] = useState("");
   const [open, setOpen] = useState(stockId === null);
   if (!uses.length) return <Text style={styles.hint}>Fireworks listed under Stock can be picked here, with how many are left.</Text>;
   const chosen = uses.find((u) => u.item.id === stockId) ?? null;
-  // Left once this cue is saved: the cue counts against what it carries.
-  const leftAfter = (id: string, left: number) => left - (id === ownId ? 0 : 1);
+  // Left once this cue is saved: the cue counts its pieces against what it carries.
+  const leftAfter = (id: string, left: number) => left + (id === ownId ? ownQty : 0) - qty;
   const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const hits = uses.filter((u) => {
     const hay = [u.item.name, u.item.category, u.item.sku, u.item.supplier].filter((x) => typeof x === "string").join(" ").toLowerCase();
@@ -137,6 +156,7 @@ function ItemSheet({ channel, cue, onClose }: { channel: number; cue: number; on
   const [stockId, setStockId] = useState<string | null>(typeof existing?.stock_id === "string" ? existing.stock_id : null);
   const [posId, setPosId] = useState<string | null>(typeof existing?.position_id === "string" ? existing.position_id : null);
   const [variant, setVariant] = useState<string | null>(typeof existing?.variant === "string" ? existing.variant : null);
+  const [qty, setQty] = useState(existing ? cueQty(existing) : 1);
   const units = useUnits();
   const positions = lib.positions ?? [];
   const modPos = positionById(lib, moduleAt(lib, channel)?.module.position_id);
@@ -152,6 +172,8 @@ function ItemSheet({ channel, cue, onClose }: { channel: number; cue: number; on
     // The duration belongs to the firework: the stock's, or none (the old one was for another firework).
     setDurText(typeof s.duration_s === "number" ? String(s.duration_s) : "");
   };
+  // The piece count belongs to a stock item (shown too for a cue imported with one and no stock link).
+  const showQty = stockId !== null || qty > 1;
   const ok = name.trim() !== "" && !textProblem(name) && !textProblem(notes) && durOk;
   const save = () => {
     const item: InventoryItem = { ...(existing ?? { id: newId("cue") }), channel, cue, name: name.trim() } as InventoryItem;
@@ -165,7 +187,7 @@ function ItemSheet({ channel, cue, onClose }: { channel: number; cue: number; on
     else delete item.position_id;
     if (variant && variants.some((v) => v.name === variant)) item.variant = variant;
     else delete item.variant;
-    mutate([], (l) => setInventoryItem(l, item));
+    mutate([], (l) => setInventoryItem(l, setCueQty(item, showQty ? qty : 1)));
     onClose();
   };
   return (
@@ -192,7 +214,30 @@ function ItemSheet({ channel, cue, onClose }: { channel: number; cue: number; on
         </View>
       }
     >
-      <StockPick stockId={stockId} ownId={typeof existing?.stock_id === "string" ? existing.stock_id : null} onPick={pick} onClear={() => setStockId(null)} />
+      <StockPick
+        stockId={stockId}
+        ownId={typeof existing?.stock_id === "string" ? existing.stock_id : null}
+        ownQty={existing ? cueQty(existing) : 1}
+        qty={showQty ? qty : 1}
+        onPick={pick}
+        onClear={() => {
+          setStockId(null);
+          setQty(1);
+        }}
+      />
+      {showQty ? (
+        <View style={styles.qtyRow}>
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text style={styles.label}>How many on this cue</Text>
+            <Text style={styles.hint}>Pieces fired together, e.g. 4 shells on one cue.</Text>
+          </View>
+          <IconButton icon="remove" accessibilityLabel="One fewer" disabled={qty <= 1} onPress={() => setQty((n) => Math.max(1, n - 1))} />
+          <Text style={styles.qtyNum} accessibilityLabel={`${qty} on this cue`}>
+            {qty}
+          </Text>
+          <IconButton icon="add" accessibilityLabel="One more" disabled={qty >= 99} onPress={() => setQty((n) => Math.min(99, n + 1))} />
+        </View>
+      ) : null}
       <Field label="Firework" value={name} format={(v) => v} parse={raw} onCommit={setName} error={name.trim() ? textProblem(name) : null} placeholder="e.g. Red peony 3 in" autoFocus={!existing && !(lib.stock ?? []).length} />
       <Field
         label="Duration in seconds (optional)"
@@ -568,14 +613,14 @@ export default function CuesPanel() {
                 key={`${channel}-${n}`}
                 onPress={() => setEditing({ channel, cue: n })}
                 accessibilityRole="button"
-                accessibilityLabel={`Cue ${n}: ${item ? item.name : "empty"}`}
+                accessibilityLabel={`Cue ${n}: ${item ? cueName(item) : "empty"}`}
                 style={styles.cueRow}
                 pressedStyle={{ opacity: 0.6 }}
               >
                 <Text style={styles.cueNum}>{n}</Text>
                 <View style={styles.cueText}>
                   <Text style={[styles.cueName, !item && styles.empty]} numberOfLines={1}>
-                    {item ? item.name : "empty"}
+                    {item ? cueName(item) : "empty"}
                     {item?.duration_s !== undefined ? <Text style={styles.meta}>  {item.duration_s} s</Text> : null}
                   </Text>
                   {item?.notes ? (
@@ -607,6 +652,8 @@ export default function CuesPanel() {
 const styles = StyleSheet.create({
   footRow: { flexDirection: "row", alignItems: "center", gap: SPACE.sm, flexWrap: "wrap" },
   label: { ...TYPE.caption, color: COLORS.text2 },
+  qtyRow: { flexDirection: "row", alignItems: "center", gap: SPACE.sm },
+  qtyNum: { ...TYPE.headline, color: COLORS.text, minWidth: 32, textAlign: "center", ...TYPE.num },
   warn: { ...TYPE.callout, color: COLORS.warningText },
   modRow: { flexDirection: "row", alignItems: "center", gap: SPACE.md, minHeight: 52 },
   ch: { ...TYPE.headline, color: COLORS.text, minWidth: 56, ...TYPE.num },

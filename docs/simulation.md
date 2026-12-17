@@ -90,6 +90,11 @@ is guessed from the event's note, and the preview says so.
    - Single shells: the burst lives its style's time (peony 1.6 s, willow
      3.8 s, strobe 2.8 s, ...); a longer cue time lengthens it (up to 7 s),
      never shortens it.
+   - Several pieces on one cue (the inventory entry's `qty`, e.g. four
+     shells wired together): shells and rockets fire that many, 0.08 s
+     apart (`PIECE_GAP_S`), alternately left and right of the cue's place
+     by 2.5% of the width each (`PIECE_SPREAD`), at most 12 drawn. Other
+     kinds (a mirrored pair of cakes) are still drawn once.
 
 **Explicit fields come first.** A stock item's effect fields
 (docs/scene-library.md) override the word guessing above, field by field:

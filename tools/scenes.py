@@ -926,7 +926,7 @@ def selftest():
     lib["inventory"][0]["stock_id"] = "nope"
     errs, warns = validate(lib)
     check(not errs and any("'nope' is not in the stock" in w for w in warns) and
-          any("stock 'cake25': 1 inventory entries use it but qty is 0" in w for w in warns), f"stock warnings {warns}")
+          any("stock 'cake25': the cue map uses 1 but qty is 0" in w for w in warns), f"stock warnings {warns}")
     lines = stock_lines(lib)
     check(lines[1].split()[:4] == ["cake25", "0", "1", "-1"] and "more used than owned" in lines[1] and
           "'nope' is not in the stock" in lines[-1], f"stock listing {lines}")
@@ -951,8 +951,33 @@ def selftest():
     lines = stock_lines(per, "bench")
     check("on cues in show 'bench'" in lines[-1], f"stock --show {lines}")
     per["shows"][1]["inventory"][0]["stock_id"] = "cake25"
-    check(any("show 'evening': stock 'cake25': 2 inventory entries" in w for w in validate(per)[1]),
+    check(any("show 'evening': stock 'cake25': the cue map uses 2" in w for w in validate(per)[1]),
           f"over-use named per show {validate(per)[1]}")
+    # qty on a cue: several pieces of one stock item on one cue; used is the sum of qty, not the count of cues
+    multi = migrate_cue_maps(with_stock(json.loads(json.dumps(legacy))))
+    multi["stock"][1].update(qty=2, per_pack=6, category="shell")            # 12 shells
+    ev = multi["shows"][1]["inventory"]
+    ev[0].update(stock_id="salute", qty=4)
+    ev[1].update(stock_id="salute")                                           # qty absent = 1
+    ev[2].update(stock_id="salute", qty=4, shells=9)                          # a stray field is ignored
+    check([(s["id"], u, left) for s, u, left in stock_usage(show_view(multi, "evening"))][1] == ("salute", 9, 3),
+          "used = sum of qty (4 + 1 + 4)")
+    errs, warns = validate(multi)
+    check(not errs and not any("salute" in w for w in warns), f"qty on a cue valid {errs} {warns}")
+    lines = stock_lines(multi)
+    check(lines[2].split()[:4] == ["salute", "12", "9", "3"] and "{evening: 9}" in lines[2], f"stock listing qty {lines}")
+    check(stock_lines(multi, "evening")[2].split()[:4] == ["salute", "12", "9", "3"], "stock --show sums qty")
+    ev[2]["qty"] = 8                                                          # 13 > 12
+    check(any("show 'evening': stock 'salute': the cue map uses 13 but qty x per_pack is 2 x 6 = 12" in w
+              for w in validate(multi)[1]), f"over-stock warning sums qty {validate(multi)[1]}")
+    for v in (0, -1, 1.5, "4", True, None):
+        m2 = json.loads(json.dumps(multi))
+        m2["shows"][1]["inventory"][0]["qty"] = v
+        check(any(".qty: " in e and "is not a whole number >= 1" in e for e in validate(m2)[0]), f"cue qty {v!r} refused")
+    check(not validate({"v": 1, "inventory": [{"id": "i", "channel": 0, "cue": 1, "name": "x", "qty": 3}]},
+                       partial=True)[0], "cue qty in an import")
+    check(validate({"v": 1, "inventory": [{"id": "i", "channel": 0, "cue": 1, "name": "x", "qty": 0}]},
+                   partial=True)[0], "cue qty 0 in an import refused")
 
     # ---- import documents: finding one in pasted text, and partial validation
     doc = {"v": 1, "stock": [{"id": "a", "name": "A"}]}

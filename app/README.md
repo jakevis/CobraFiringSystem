@@ -137,7 +137,8 @@ ARMED). STOP is never dimmed, including when the status is out of date.
   - *Stock*: the fireworks owned before they are on a cue (`stock`
     section), grouped by category, each with how many are owned and how
     many each show's cue map uses ("used by Bench: 3, Evening: 2 · you own
-    10"; cues whose `stock_id` is its id); "left" is what the busiest show
+    10": the pieces on the cues whose `stock_id` is its id, each cue
+    counting its `qty`, so a cue with four shells counts four); "left" is what the busiest show
     leaves, a show needing more than owned is flagged "N short" and named,
     and a line lists what is used across shows (not consumed). Add, edit (name, category with suggestions,
     how many, seconds, shots, calibre, supplier, product code, notes) and
@@ -149,9 +150,20 @@ ARMED). STOP is never dimmed, including when the status is out of date.
     scenes differ)", "Not on the remote", from the remote's script list,
     read when the page opens; `src/library/remoteCheck.ts`); "Cue map: N
     cues" (opens Library Cues with this show picked), "Wire up: X of N
-    wired" (opens Modules Wire up with this show picked) and "New scene in
-    this show" (creates one, adds it at the end, opens it). Delete show is
-    at the bottom.
+    wired" (opens Modules Wire up with this show picked), "Packing list"
+    and "New scene in this show" (creates one, adds it at the end, opens
+    it). Delete show is at the bottom.
+    **Packing list** (`/Library/show/<id>/packing`): what to pull from
+    stock for the show, from its cue map (`src/library/packing.ts`). One
+    row per stock item, grouped by category (cakes, shells, then the rest),
+    with the pieces (sum of `qty`) and, for packs, "pull 9 packs of 6 (2
+    spare)"; product code and supplier small; "only N owned" when short.
+    Cues with no stock item are listed by name under "Not in stock list".
+    "Also": cues per planned module and igniters (one per piece). Each row
+    has a tick box for "pulled", kept on the device only
+    (`src/storage/packing.ts`, per show; "Clear ticks"), never written to
+    the bridge. Share (iOS share sheet) or Copy (web) gives the list as
+    plain text.
     **New show**, when there are shows already, asks whether to start with
     an empty cue map or a copy of another show's (optionally its scenes too). Sending is blocked when two
     scenes share a trigger channel and button, the show is empty, it has
@@ -185,7 +197,12 @@ ARMED). STOP is never dimmed, including when the status is out of date.
     firework on each (name, optional duration in seconds, notes). The
     firework can be picked from stock (search; each shows how many are
     left): that sets `stock_id` and copies the name and the duration; a
-    free name still works, and "Not from stock" removes the link.
+    free name still works, and "Not from stock" removes the link. With a
+    stock item picked, "How many on this cue" (default 1) sets the cue's
+    `qty` (several pieces fired together, e.g. four shells; left out when
+    1). A cue row then reads "4 × name" (also in Wire up and the cue
+    picker), unless the name already starts with the count. The preview
+    fires that many shells, a little apart.
   - *Scenes*: a scene is one script for the remote: name, trigger button
     (1-18, STEP, AUTO-FIRE), optional trigger and return channel, and timed
     events (time, channel, cue, optional note). New, duplicate (gets the next
@@ -398,7 +415,7 @@ npm run serve:web      # serves dist/ on port 8090 on all interfaces (--port N f
 
 Each tab has its own URL: `/Status`, `/Modules`, `/Modules/2`, `/Fire`,
 `/Scripts`, `/Scripts/0`, `/Modules?view=Wire up`, `/Library` (`?tab=Shows`, `Cues`, `Scenes`; Stock by default),
-`/Library/scene/<id>`, `/Library/show/<id>`, `/Library/import`, `/Settings`, and the browser tab title follows the
+`/Library/scene/<id>`, `/Library/show/<id>`, `/Library/show/<id>/packing`, `/Library/import`, `/Settings`, and the browser tab title follows the
 screen. `?bridge=<address>` on any URL sets the bridge address, e.g.
 `http://localhost:8090/Fire?bridge=localhost:8787` for the mock.
 
@@ -639,7 +656,7 @@ src/components/           ui.tsx (Tap, Chip, Button, Section, Row, Tile, EmptySt
 src/components/icons/     custom SVG icons (24 pt grid, rounded strokes, currentColor)
 src/lib/haptics.ts        haptics (no-op on web)
 src/screens/              Status, Modules (Modules / Wire up), Module detail, Fire, Scripts, Script detail, Settings,
-                          Library (Stock / Shows / Cues / Scenes), Scene editor, Show editor,
+                          Library (Stock / Shows / Cues / Scenes), Scene editor, Show editor, Packing list,
                           Paste import,
                           IconGallery (/Icons, not in the tabs)
 src/navigation/           custom tab bar / sidebar (TabBar.tsx), Modules, Scripts and Library stacks,
@@ -647,6 +664,7 @@ src/navigation/           custom tab bar / sidebar (TabBar.tsx), Modules, Script
 docs/screenshots/         iPhone and iPad screenshots, icon gallery
 src/storage/settings.ts   address and poll interval (AsyncStorage)
 src/storage/library.ts    the device's copy of the library, per bridge device id (or address)
+src/storage/packing.ts    packing-list ticks, per show, this device only
 scripts/mock-bridge.ts    the mock bridge
 scripts/serve-web.ts      serves the web build (dist/) on the LAN
 scripts/verify-model.ts   unit checks (npm test)

@@ -261,13 +261,14 @@ export function validateLibrary(lib: unknown): Validation {
       if ("stock_id" in e) {
         if (typeof e.stock_id !== "string" || !e.stock_id) errors.push(`${where} stock_id: ${show(e.stock_id)} is not a stock id.`);
         else if (!stockQty.has(e.stock_id)) warnings.push(`${where} ("${String(e.name)}"): stock item "${e.stock_id}" is not in the stock list.`);
-        else used.set(e.stock_id, (used.get(e.stock_id) ?? 0) + 1);
+        else used.set(e.stock_id, (used.get(e.stock_id) ?? 0) + (isInt(e.qty) && e.qty >= 1 ? e.qty : 1));
       }
+      if ("qty" in e && !(isInt(e.qty) && e.qty >= 1)) errors.push(`${where} qty: ${show(e.qty)} is not a whole number 1 or more.`);
     });
     for (const [id, n] of used) {
       const s = stockQty.get(id)!;
       const owned = s.qty * s.perPack;
-      if (n > owned) warnings.push(`${scope}Stock "${s.name}": ${n} cues use it but only ${owned} ${owned === 1 ? "is" : "are"} owned.`);
+      if (n > owned) warnings.push(`${scope}Stock "${s.name}": ${n} ${n === 1 ? "is" : "are"} on cues but only ${owned} ${owned === 1 ? "is" : "are"} owned.`);
     }
     return new Set(inv.keys());
   };

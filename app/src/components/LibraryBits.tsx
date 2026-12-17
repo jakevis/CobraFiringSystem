@@ -10,7 +10,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import type { BridgeStatus } from "../api/status";
 import { channelInfos, liveContinuity } from "../library/channels";
-import { CUES_PER_CHANNEL, inventoryAt, Library } from "../library/model";
+import { cueName, CUES_PER_CHANNEL, inventoryAt, Library } from "../library/model";
 import { describeKey, findItem } from "../library/sync";
 import { formatAge } from "../lib/format";
 import { useLibrary } from "../hooks/useLibrary";
@@ -396,13 +396,13 @@ export function CuePicker({
                   onPress={() => onPick(ch, n)}
                   accessibilityRole="button"
                   accessibilityState={{ selected: active }}
-                  accessibilityLabel={`Cue ${n}${item ? `, ${item.name}` : ", nothing in the inventory"}${used ? ", already used in this scene" : ""}`}
+                  accessibilityLabel={`Cue ${n}${item ? `, ${cueName(item)}` : ", nothing in the inventory"}${used ? ", already used in this scene" : ""}`}
                   style={[styles.cueRow, width >= 600 && styles.cueRowTwo, active && styles.gridChipActive]}
                 >
                   <Text style={styles.cueNum}>{n}</Text>
                   {cont ? <View style={[styles.dot, { backgroundColor: cont.has(n) ? COLORS.continuity : COLORS.surface3 }]} /> : null}
                   <Text style={[styles.cueName, !item && styles.cueEmpty]} numberOfLines={1}>
-                    {item ? item.name : "empty"}
+                    {item ? cueName(item) : "empty"}
                     {item?.duration_s ? <Text style={styles.cueDur}>  {item.duration_s} s</Text> : null}
                   </Text>
                   {used ? <Text style={styles.used}>in use</Text> : null}
