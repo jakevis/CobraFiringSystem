@@ -4,6 +4,8 @@
  */
 #include "page.h"
 
+#include "ble_json.h"
+#include "net_api.h"
 #include "status_led_logic.h"
 
 #include <inttypes.h>
@@ -48,6 +50,13 @@ static void outf(out_t *o, const char *fmt, ...)
         o->len = sizeof(o->buf) - 1;   /* cut */
         return;
     }
+}
+
+/* A long constant piece (CSS, script): sent as it is, not through printf. */
+static void outs(out_t *o, const char *text)
+{
+    flush_out(o);
+    o->write(o->ctx, text, strlen(text));
 }
 
 static void fmt_time(char *b, size_t cap, uint32_t ms)
@@ -245,8 +254,8 @@ static void render_network(out_t *o, const bridge_state_t *s, uint32_t now)
     outf(o, "<h2>Network</h2><table><tr><th>station</th><td>%s", sta_state_name(n->sta));
     if (n->sta == STA_RETRY_WAIT) {
         int32_t left = (int32_t)(n->retry_at_ms - now);
-        outf(o, " (attempt %" PRIu32 " failed, reason %u; next in %" PRId32 " s)", n->retries, n->last_reason,
-             left > 0 ? (left + 999) / 1000 : 0);
+        outf(o, " (attempt %" PRIu32 " failed: %s, reason %u; next in %" PRId32 " s)", n->retries,
+             wifi_reason_text(n->last_reason), n->last_reason, left > 0 ? (left + 999) / 1000 : 0);
     }
     outf(o, "</td></tr><tr><th>SSID</th><td>");
     if (n->sta == STA_NOT_CONFIGURED) {
@@ -338,64 +347,215 @@ static void render_firmware(out_t *o, const bridge_state_t *s)
     outf(o, "</table><small>Updates: signed images only, via POST /api/ota (tools/deploy.py).</small>");
 }
 
-static void page_head(out_t *o, const char *title, bool refresh)
+static const char CSS_COMMON[] =
+    ":root{color-scheme:light dark;--bg:#fff;--fg:#1a1a1a;--mu:#666;--ln:#d4d4d4;--th:#f1f1f1;--cd:#f6f7f9;--ac:#0b62c4;--on:#fff;--bad:#b3261e;--ok:#1b7a3a;--busy:#9a6200}\n"
+    "@media(prefers-color-scheme:dark){:root{--bg:#141414;--fg:#e9e9e9;--mu:#a0a0a0;--ln:#3b3b3b;--th:#222;--cd:#1d1f22;--ac:#7ab2ff;--on:#0c1a2c;--bad:#ff8a80;--ok:#6fd08f;--busy:#f0c060}}\n"
+    "*{box-sizing:border-box}\n"
+    "body{font:15px/1.45 system-ui,-apple-system,\"Segoe UI\",sans-serif;margin:0 auto;max-width:980px;padding:0 12px 32px;background:var(--bg);color:var(--fg)}\n"
+    "header{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:6px;background:var(--bg);border-bottom:1px solid var(--ln);padding:6px 0;margin-bottom:10px}\n"
+    "header b{flex:1;font-size:16px}\n"
+    "nav a{display:inline-block;padding:9px 14px;border-radius:8px;text-decoration:none;color:var(--fg)}\n"
+    "nav a.on{background:var(--th);font-weight:600}\n"
+    "a{color:var(--ac)}\n"
+    "h2{font-size:17px;margin:22px 0 6px}\n"
+    "table{border-collapse:collapse;margin:4px 0 12px;display:block;overflow-x:auto;max-width:100%}\n"
+    "td,th{border:1px solid var(--ln);padding:4px 8px;text-align:left;vertical-align:top}\n"
+    "th{background:var(--th);font-weight:600}\n"
+    "code{font:12px ui-monospace,Menlo,monospace;white-space:pre}\n"
+    "small{color:var(--mu)}\n"
+    ".w{color:var(--bad)}.ok{color:var(--ok)}\n"
+    "tr.s td{color:var(--mu);background:var(--th)}tr.s td.h{color:var(--bad)}\n"
+    "[hidden]{display:none!important}\n";
+
+static const char CSS_WIFI[] =
+    ".card{border:1px solid var(--ln);border-left:6px solid var(--mu);border-radius:10px;padding:12px 14px;background:var(--cd);margin:4px 0 8px}\n"
+    ".card.good{border-left-color:var(--ok)}.card.bad{border-left-color:var(--bad)}.card.busy{border-left-color:var(--busy)}\n"
+    ".card .t{font-size:19px;font-weight:600;margin:0 0 4px;overflow-wrap:anywhere}\n"
+    ".card p{margin:4px 0;overflow-wrap:anywhere}\n"
+    "label{display:block;font-weight:600;margin:14px 0 4px}\n"
+    "input[type=text],input[type=password]{width:100%;font:inherit;font-size:17px;padding:11px 12px;border:1px solid var(--ln);border-radius:8px;background:var(--bg);color:var(--fg)}\n"
+    ".pw{display:flex;gap:8px}.pw input{flex:1;min-width:0}\n"
+    "button{font:inherit;font-size:16px;min-height:46px;padding:10px 16px;border-radius:8px;border:1px solid var(--ac);background:var(--ac);color:var(--on);cursor:pointer}\n"
+    "button.sec{background:transparent;color:var(--ac)}\n"
+    "button:disabled{opacity:.5;cursor:default}\n"
+    "#go{width:100%;margin-top:16px;font-weight:600}\n"
+    "label.chk{font-weight:400;display:flex;gap:10px;align-items:center;min-height:44px;margin:6px 0}\n"
+    "label.chk input{width:22px;height:22px;margin:0}\n"
+    ".row{display:flex;align-items:center;gap:8px;justify-content:space-between;margin:4px 0 8px}\n"
+    ".net{display:flex;width:100%;align-items:center;gap:8px;text-align:left;background:var(--cd);color:var(--fg);border:1px solid var(--ln);margin:0 0 6px;padding:12px 14px}\n"
+    ".net .nm{flex:1;font-weight:600;overflow-wrap:anywhere}\n"
+    ".net .in{color:var(--mu);font-size:14px;text-align:right}\n"
+    ".net.sel{border-color:var(--ac);box-shadow:inset 0 0 0 2px var(--ac)}\n"
+    ".net .tag{font-size:12px;border:1px solid var(--mu);border-radius:10px;padding:0 6px;color:var(--mu)}\n"
+    "button.danger{background:transparent;color:var(--bad);border-color:var(--bad)}\n";
+
+static const char JS_WIFI[] =
+    "(function(){\n"
+    "var $=function(i){return document.getElementById(i)},f=$('f'),last=S0,want=null,lost=0,timer=0,tries=0,stm=0;\n"
+    "function el(t,c,x){var e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}\n"
+    "function J(u,o){o=o||{cache:'no-store'};var c=window.AbortController&&new AbortController(),t;\n"
+    "if(c){o.signal=c.signal;t=setTimeout(function(){c.abort()},6000)}\n"
+    "return fetch(u,o).then(function(r){clearTimeout(t);return r.json()})}\n"
+    "function cap(s){s=s||'';return s.charAt(0).toUpperCase()+s.slice(1)}\n"
+    "function sig(r){return r>=-55?'strong':r>=-67?'good':r>=-78?'weak':'very weak'}\n"
+    "function A(u){var a=el('a',null,u);a.href=u;return a}\n"
+    "function P(c,x){var p=el('p');[].concat(x).forEach(function(y){p.appendChild(typeof y=='string'?document.createTextNode(y):y)});c.appendChild(p)}\n"
+    "function card(s,gone){\n"
+    "var c=$('st'),t,d=[],k='',n=s.ssid;c.textContent='';\n"
+    "if(gone){k='bad';s={ap_ssid:s.ap_ssid};t='No answer from the bridge';\n"
+    "d.push('If it has just joined a network, its own WiFi may have moved to that network\\u2019s channel and this phone may have dropped off. Rejoin '+s.ap_ssid+' in this phone\\u2019s WiFi settings; this page carries on by itself.');}\n"
+    "else if(s.sta=='connected'){k='good';t='Connected to '+n;\n"
+    "d.push('Address on '+n+': '+s.ip+(s.rssi?' \\u00b7 signal '+sig(s.rssi)+' ('+s.rssi+' dBm)':''));\n"
+    "d.push(['From a phone or computer on '+n+', open ',A('http://'+s.hostname+'.local/'),' or ',A('http://'+s.ip+'/'),'.']);\n"
+    "if(f&&want===n)d.push('This phone is still on '+s.ap_ssid+'. To use the bridge over '+n+', switch this phone to '+n+' first.');}\n"
+    "else if(s.sta=='connecting'){k='busy';t=s.step=='address'?'Joined '+n+', getting an address\\u2026':'Connecting to '+n+'\\u2026';\n"
+    "if(s.why&&s.step!='address')d.push('Last attempt: '+s.why+'.');}\n"
+    "else if(s.sta=='retry_wait'){k='bad';t='Can\\u2019t connect to '+n;\n"
+    "d.push(cap(s.why||'disconnected')+'.');\n"
+    "if(s.password_problem&&f)d.push('Check the password and save it again below.');\n"
+    "d.push('Trying again in '+s.retry_in_s+' s (attempt '+(s.retries+1)+').');}\n"
+    "else{t='Not on a WiFi network';if(f)d.push('Pick a network below to connect the bridge to it.');}\n"
+    "if(!gone)d.push('The bridge\\u2019s own WiFi, '+s.ap_ssid+', stays on.');\n"
+    "c.className='card '+k;c.appendChild(el('div','t',t));d.forEach(function(x){P(c,x)});\n"
+    "var fg=$('fg');if(fg&&!gone)fg.hidden=s.sta=='not_configured';}\n"
+    "function poll(){clearTimeout(timer);J('/wifi/state').then(function(s){lost=0;card(last=s)})\n"
+    ".catch(function(){if(++lost>1)card(last,1)})\n"
+    ".then(function(){timer=setTimeout(poll,last.sta=='connecting'?1000:3000)})}\n"
+    "card(S0);timer=setTimeout(poll,1000);\n"
+    "if(!f)return;\n"
+    "var pw=$('pw'),op=$('open'),go=$('go'),nets=$('nets'),scs=$('scs'),rs=$('rescan');\n"
+    "function ferr(m){$('fe').textContent=m;$('fe').hidden=!m}\n"
+    "function setOpen(o){op.checked=o;pw.disabled=o;if(o)pw.value='';$('pwrow').hidden=o}\n"
+    "op.onchange=function(){setOpen(op.checked)};\n"
+    "$('eye').onclick=function(){var h=pw.type=='password';pw.type=h?'text':'password';this.textContent=h?'Hide':'Show'};\n"
+    "f.onsubmit=function(e){e.preventDefault();\n"
+    "var ss=$('ssid').value,p=pw.value,o=op.checked,m='';\n"
+    "if(!ss)m='Enter the network name.';\n"
+    "else if(!o&&!p)m='Enter the password, or tick \\u201cOpen network\\u201d.';\n"
+    "else if(!o&&p.length<8)m='The password needs at least 8 characters.';\n"
+    "else if(!o&&p.length>63&&!/^[0-9a-fA-F]{64}$/.test(p))m='The password can be at most 63 characters (or the 64-digit hex key).';\n"
+    "if(m)return ferr(m);\n"
+    "ferr('');go.disabled=true;go.textContent='Saving\\u2026';\n"
+    "J('/wifi',{method:'POST',headers:{Accept:'application/json'},body:new URLSearchParams(new FormData(f))})\n"
+    ".then(function(j){if(!j.ok)return ferr(cap(j.error)+'.');\n"
+    "want=ss;pw.value='';last=Object.assign({},last,{sta:'connecting',step:'joining',ssid:ss,why:null,retries:0});card(last);\n"
+    "window.scrollTo(0,0);poll()})\n"
+    ".catch(function(){ferr('No answer from the bridge. Is this phone still on its WiFi ('+last.ap_ssid+')?')})\n"
+    ".then(function(){go.disabled=false;go.textContent='Save and connect'})};\n"
+    "var ff=$('ff');if(ff)ff.onsubmit=function(){return confirm('Forget '+last.ssid+'? The bridge leaves it and stops trying to join it.')};\n"
+    "function pick(x,b){$('ssid').value=x.ssid;setOpen(x.sec=='open');\n"
+    "[].forEach.call(nets.children,function(c){c.classList.toggle('sel',c===b)});\n"
+    "window.scrollTo(0,f.offsetTop-70);if(x.sec!='open')pw.focus({preventScroll:true})}\n"
+    "var NS={wep:'WEP',wpa:'WPA1',enterprise:'Enterprise'};\n"
+    "function list(j){var a=j.networks||[];nets.textContent='';\n"
+    "a.forEach(function(x){var b=el('button','net');b.type='button';b.appendChild(el('span','nm',x.ssid));\n"
+    "if(last.ssid===x.ssid)b.appendChild(el('span','tag','saved'));\n"
+    "b.appendChild(el('span','in',x.ok?(x.sec=='open'?'open':'secured')+' \\u00b7 '+sig(x.rssi):(NS[x.sec]||'This type')+': not supported'));\n"
+    "b.disabled=!x.ok;b.onclick=function(){pick(x,b)};nets.appendChild(b)});\n"
+    "scs.textContent=a.length?a.length+' network'+(a.length>1?'s':'')+' found':'No networks found. The bridge only sees 2.4 GHz networks.'}\n"
+    "function done(m){rs.disabled=false;if(m!=null)scs.textContent=m}\n"
+    "function scan(){clearTimeout(stm);rs.disabled=true;scs.textContent='Looking for networks\\u2026';\n"
+    "J('/wifi/scan',{method:'POST',headers:{Accept:'application/json'}}).then(function(j){\n"
+    "if(j.scan=='busy'){if(++tries<8){scs.textContent='The bridge is busy connecting; looking again in a moment\\u2026';stm=setTimeout(scan,3000)}else done('The bridge is busy connecting. Try \\u201cScan again\\u201d in a moment.');return}\n"
+    "if(j.scan!='running')return done('Could not scan: '+(j.detail||j.scan)+'.');\n"
+    "tries=0;setTimeout(sp,1500)}).catch(function(){done('No answer from the bridge.')})}\n"
+    "function sp(){J('/wifi/scan').then(function(j){if(j.scan=='running')return setTimeout(sp,700);\n"
+    "if(j.scan=='failed')return done('The scan was interrupted. Try \\u201cScan again\\u201d.');done();list(j)}).catch(function(){done('No answer from the bridge.')})}\n"
+    "rs.onclick=function(){tries=0;scan()};\n"
+    "$('scan').hidden=false;$('sh').textContent='Tap a network above, or type the name of a hidden network.';\n"
+    "J('/wifi/scan').then(function(j){if(j.scan=='done'&&j.age_s<30){list(j);done()}else scan()}).catch(scan);\n"
+    "})();\n";
+
+/* Shared head: phone-sized, light and dark, no external files (the phone may have no internet). */
+static void page_head(out_t *o, const char *title, bool refresh, const char *extra_css, bool wifi)
 {
-    outf(o, "<!DOCTYPE html><html><head><meta charset=utf-8>"
+    outf(o, "<!DOCTYPE html><html lang=en><head><meta charset=utf-8>"
             "<meta name=viewport content='width=device-width,initial-scale=1'>"
-            "%s<title>%s</title><style>"
-            "body{font:14px system-ui,sans-serif;margin:8px}table{border-collapse:collapse;margin:4px 0 12px;display:block;overflow-x:auto}"
-            "td,th{border:1px solid #ccc;padding:2px 6px;text-align:left}th{background:#eee}"
-            "code{font:12px ui-monospace,monospace;white-space:pre}h2{font-size:16px;margin:12px 0 4px}"
-            ".w{color:#b00}.ok{color:#070}tr.s td{color:#888;background:#f4f4f4}tr.s td.h{color:#b00}"
-            "label{display:block;margin:6px 0}input[type=text],input[type=password]{width:16em}</style></head><body>",
+            "<meta name=color-scheme content='light dark'>%s<title>%s</title><style>",
          refresh ? "<meta http-equiv=refresh content=2>" : "", title);
+    outs(o, CSS_COMMON);
+    if (extra_css) outs(o, extra_css);
+    outf(o, "</style></head><body><header><b>COBRA bridge</b><nav><a href=/%s>Status</a>"
+            "<a href=/wifi%s>WiFi</a></nav></header>",
+         wifi ? "" : " class=on", wifi ? " class=on" : "");
 }
 
-void page_render_wifi(const net_status_t *n, bool from_softap, const char *msg, bool msg_ok, page_write_fn write,
-                      void *ctx)
+/* The saved network and its state as a table: the WiFi page without its script. */
+static void render_sta_table(out_t *o, const net_status_t *n, uint32_t now)
 {
-    out_t ob = { .write = write, .ctx = ctx, .len = 0 }, *o = &ob;
-    page_head(o, "cobra bridge: WiFi", false);
-    outf(o, "<b>COBRA 18R2 bridge</b> &middot; WiFi settings &middot; <a href=/>status page</a>");
-    if (msg) {
-        outf(o, "<p class=%s>", msg_ok ? "ok" : "w");
-        out_attr(o, msg, 160);
-        outf(o, "</p>");
-    }
-    outf(o, "<h2>Home network (station)</h2><table><tr><th>saved network</th><td>");
+    outf(o, "<table><tr><th>saved network</th><td>");
     if (n->sta == STA_NOT_CONFIGURED) {
         outf(o, "none");
     } else {
         out_attr(o, n->sta_ssid, sizeof(n->sta_ssid));
         outf(o, " <small>(%s)</small>", n->sta_pass_set ? "password set" : "open network");
     }
-    outf(o, "</td></tr><tr><th>state</th><td>%s</td></tr>", sta_state_name(n->sta));
+    outf(o, "</td></tr><tr><th>state</th><td>%s", sta_state_name(n->sta));
+    if (n->sta == STA_RETRY_WAIT) {
+        int32_t left = (int32_t)(n->retry_at_ms - now);
+        outf(o, ": <span class=w>%s</span>; next attempt in %" PRId32 " s", wifi_reason_text(n->last_reason),
+             left > 0 ? (left + 999) / 1000 : 0);
+    }
+    outf(o, "</td></tr>");
     if (n->sta == STA_CONNECTED)
         outf(o, "<tr><th>IP address</th><td>%u.%u.%u.%u</td></tr>", n->sta_ip[0], n->sta_ip[1], n->sta_ip[2],
              n->sta_ip[3]);
     outf(o, "</table>");
+}
 
-    if (!from_softap) {
-        outf(o, "<p>WiFi settings can only be changed from the bridge's own network (");
-        out_attr(o, n->ap_ssid, sizeof(n->ap_ssid));
-        outf(o, ", http://192.168.4.1/wifi), not over the home network.</p></body></html>");
-        flush_out(o);
-        return;
+void page_render_wifi(const net_status_t *n, uint32_t now, bool from_softap, const char *msg, bool msg_ok,
+                      page_write_fn write, void *ctx)
+{
+    out_t ob = { .write = write, .ctx = ctx, .len = 0 }, *o = &ob;
+    page_head(o, "cobra bridge: WiFi", false, CSS_WIFI, true);
+    if (msg) {
+        outf(o, "<p class=%s>", msg_ok ? "ok" : "w");
+        out_attr(o, msg, 160);
+        outf(o, "</p>");
     }
 
-    outf(o, "<h2>Join a network</h2><form method=post action=/wifi>"
-            "<label>Network name (SSID)<br><input type=text name=ssid maxlength=32 required value=\"");
-    if (n->sta != STA_NOT_CONFIGURED) out_attr(o, n->sta_ssid, sizeof(n->sta_ssid));
-    outf(o, "\"></label><label>Password<br><input type=password name=password maxlength=64 "
-            "autocomplete=new-password></label>"
-            "<label><input type=checkbox name=open value=1> open network (no password)</label>"
-            "<button>Save and connect</button></form>"
-            "<small>8-63 characters, or the 64-digit hex key. The password is stored on the bridge and never "
-            "shown again. The bridge's own network stays on.</small>");
-    if (n->sta != STA_NOT_CONFIGURED)
-        outf(o, "<h2>Forget</h2><form method=post action=/wifi/forget>"
-                "<button>Forget network</button></form>");
-    outf(o, "</body></html>");
+    /* State card: filled by the script from S0, then kept up to date from /wifi/state. */
+    outf(o, "<h2>Home network</h2><div id=st class=card></div><noscript>");
+    render_sta_table(o, n, now);
+    outf(o, "</noscript>");
+
+    if (!from_softap) {
+        outf(o, "<p>The network can only be changed on the bridge's own WiFi: join <b>");
+        out_attr(o, n->ap_ssid, sizeof(n->ap_ssid));
+        outf(o, "</b> and open <b>http://192.168.4.1/wifi</b>.</p>");
+    } else {
+        outf(o, "<h2>Join a network</h2>"
+                "<div id=scan hidden><div class=row><span id=scs></span>"
+                "<button type=button id=rescan class=sec>Scan again</button></div><div id=nets></div></div>"
+                "<form id=f method=post action=/wifi>"
+                "<label for=ssid>Network name</label>"
+                "<input type=text id=ssid name=ssid maxlength=32 required autocapitalize=none autocorrect=off "
+                "spellcheck=false value=\"");
+        if (n->sta != STA_NOT_CONFIGURED) out_attr(o, n->sta_ssid, sizeof(n->sta_ssid));
+        outf(o, "\"><small id=sh>Type the network's name exactly (capitals count).</small>"
+                "<div id=pwrow><label for=pw>Password</label><div class=pw>"
+                "<input type=password id=pw name=password maxlength=64 autocomplete=new-password "
+                "autocapitalize=none autocorrect=off spellcheck=false>"
+                "<button type=button id=eye class=sec>Show</button></div></div>"
+                "<label class=chk><input type=checkbox id=open name=open value=1> Open network (no password)</label>"
+                "<p id=fe class=w hidden></p>"
+                "<button id=go>Save and connect</button></form>"
+                "<p><small>The bridge joins 2.4 GHz networks that are open or use WPA2 or WPA3 (Personal); "
+                "not 5 GHz, WEP or Enterprise. The password needs 8-63 characters (or the 64-digit hex key); "
+                "it stays on the bridge and is never shown again. The bridge's own WiFi stays on.</small></p>");
+        outf(o, "<div id=fg%s><h2>Forget</h2><form id=ff method=post action=/wifi/forget>"
+                "<button class=danger>Forget this network</button></form>"
+                "<p><small>The bridge leaves the network and stops trying to join it.</small></p></div>",
+             n->sta == STA_NOT_CONFIGURED ? " hidden" : "");
+    }
+
+    /* Initial state for the script (the same JSON as GET /wifi/state; names have < > & escaped). */
+    char line[BLEJ_LINE_MAX + 1];
+    size_t len = api_wifi_state_json(line, sizeof(line), n, now);
+    if (len) line[len - 1] = 0;   /* drop the newline */
+    outf(o, "<script>var S0=%s;\n", len ? line : "{\"sta\":\"?\",\"ap_ssid\":\"\"}");
+    outs(o, JS_WIFI);
+    outf(o, "</script></body></html>");
     flush_out(o);
 }
 
@@ -404,9 +564,9 @@ void page_render(const bridge_state_t *s, uint32_t now, page_write_fn write, voi
     out_t ob = { .write = write, .ctx = ctx, .len = 0 }, *o = &ob;
     char t[24];
 
-    page_head(o, "cobra bridge", true);
+    page_head(o, "cobra bridge", true, NULL, false);
     fmt_time(t, sizeof(t), now);
-    outf(o, "<b>COBRA 18R2 bridge</b> &middot; milestone 1, %s &middot; uptime %s s",
+    outf(o, "COBRA 18R2 bridge &middot; milestone 1, %s &middot; uptime %s s",
          s->ctl.firing     ? "status + <span class=w>FIRING, script and settings control (no auth)</span>"
          : s->ctl.enabled ? "status + <span class=w>bench control (no auth)</span>"
                           : "read-only", t);
@@ -419,6 +579,20 @@ void page_render(const bridge_state_t *s, uint32_t now, page_write_fn write, voi
     led_inputs_from_state(s, now, &led);
     outf(o, "<br>LED: %s <small>(connection only; says nothing about armed/safe)</small>",
          led_state_words(led_classify(&led)));
+    /* Home network in one line; details in the Network table and on the WiFi page. */
+    const net_status_t *nw = &s->net;
+    outf(o, "<br>Home WiFi: ");
+    if (nw->sta == STA_NOT_CONFIGURED) {
+        outf(o, "not set up");
+    } else {
+        outf(o, "%s", nw->sta == STA_CONNECTED ? "connected to " : nw->sta == STA_RETRY_WAIT ? "<span class=w>can't "
+                      "connect to " : "connecting to ");
+        out_attr(o, nw->sta_ssid, sizeof(nw->sta_ssid));
+        if (nw->sta == STA_CONNECTED)
+            outf(o, " (%u.%u.%u.%u)", nw->sta_ip[0], nw->sta_ip[1], nw->sta_ip[2], nw->sta_ip[3]);
+        if (nw->sta == STA_RETRY_WAIT) outf(o, ": %s</span>", wifi_reason_text(nw->last_reason));
+    }
+    outf(o, " &middot; <a href=/wifi>WiFi settings</a>");
 
     /* USB */
     outf(o, "<h2>USB</h2><table><tr><th>state</th><td>%s</td></tr>", usb_state_name(s->usb));

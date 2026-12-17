@@ -244,15 +244,40 @@ int main(int argc, char **argv)
     page_render(&st, 1530900, write_file, f);
     fclose(f);
 
-    /* The WiFi settings page: as seen over the soft-AP (forms) and over the LAN (no forms). */
+    /* The WiFi page: as seen over the soft-AP (scan and forms) and over the LAN (state only). */
     f = fopen(argc > 2 ? argv[2] : "wifi.html", "w");
     if (!f) return 1;
-    page_render_wifi(&st.net, true, "Saved. Connecting; this page does not refresh, reload it to see the state.", true,
-                     write_file, f);
+    page_render_wifi(&st.net, 1530900, true, NULL, false, write_file, f);
     fclose(f);
     f = fopen(argc > 3 ? argv[3] : "wifi_lan.html", "w");
     if (!f) return 1;
-    page_render_wifi(&st.net, false, NULL, false, write_file, f);
+    page_render_wifi(&st.net, 1530900, false, NULL, false, write_file, f);
     fclose(f);
+
+    /* The soft-AP page in the other states, next to wifi.html: nothing saved; joining (address step,
+       after a failed attempt); and failing with a wrong password (the made-up network from above). */
+    const char *dir = argc > 2 ? argv[2] : "wifi.html";
+    const char *slash = strrchr(dir, '/');
+    int dlen = slash ? (int)(slash - dir + 1) : 0;
+    static const struct { const char *name; sta_state_t sta; bool assoc; uint32_t retries; uint8_t reason; } V[] = {
+        { "wifi_new.html", STA_NOT_CONFIGURED, false, 0, 0 },
+        { "wifi_joining.html", STA_CONNECTING, true, 1, 201 },
+        { "wifi_fail.html", STA_RETRY_WAIT, false, 3, 15 },
+    };
+    for (size_t i = 0; i < sizeof(V) / sizeof(V[0]); i++) {
+        net_status_t n = st.net;
+        n.sta = V[i].sta;
+        n.sta_associated = V[i].assoc;
+        n.retries = V[i].retries;
+        n.last_reason = V[i].reason;
+        n.retry_at_ms = 1530900 + 3500;
+        if (n.sta == STA_NOT_CONFIGURED) n.sta_ssid[0] = 0;
+        char path[512];
+        snprintf(path, sizeof(path), "%.*s%s", dlen, dir, V[i].name);
+        f = fopen(path, "w");
+        if (!f) return 1;
+        page_render_wifi(&n, 1530900, true, NULL, false, write_file, f);
+        fclose(f);
+    }
     return 0;
 }

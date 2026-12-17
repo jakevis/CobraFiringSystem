@@ -8,8 +8,11 @@
  * URIs (both interfaces unless noted):
  *   GET  /              read-only status page (refreshes every 2 s)
  *   GET  /wifi          WiFi settings page; the forms are only shown over the soft-AP
- *   POST /wifi          save a home network        (soft-AP only)
+ *   POST /wifi          save a home network        (soft-AP only; JSON reply if Accept: application/json)
  *   POST /wifi/forget   forget it                  (soft-AP only)
+ *   GET  /wifi/state    the station in words, JSON (the WiFi page polls it)
+ *   GET  /wifi/scan     last network scan, JSON    (soft-AP only)
+ *   POST /wifi/scan     start a network scan       (soft-AP only)
  *   GET  /api/status    snapshot as newline-delimited JSON (net_api.c)
  *   GET  /api/frames    raw frame log as newline-delimited JSON
  *   GET  /api/version   running firmware (ota.c)
@@ -22,7 +25,7 @@
  *
  * CORS: every /api/... response except /api/ota (errors included) carries
  * Access-Control-Allow-Origin: *, so a browser build of the phone app can
- * use the API from any origin. The WiFi forms (/wifi, /wifi/forget) do not.
+ * use the API from any origin. The WiFi page and its requests (/wifi...) do not.
  *
  * Nothing here includes usb_bridge.h and nothing here transmits.
  * POST /api/control/send parses the request (control.c) and hands it to the
@@ -193,7 +196,7 @@ static bool origin_ok(httpd_req_t *req)
     return true;   /* not a browser form post (curl and the like) */
 }
 
-/* Refusal page for the two WiFi POSTs, or NULL if the request may change settings. */
+/* Refusal text for the WiFi POSTs (and the scan), or NULL if the request may change settings. */
 static const char *wifi_change_refused(httpd_req_t *req)
 {
     if (!from_softap(req)) return "WiFi settings can only be changed from the bridge's own network.";
@@ -282,7 +285,7 @@ static esp_err_t wifi_page(httpd_req_t *req, const char *status, const char *msg
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     chunk_ctx_t c = { .req = req, .failed = false };
-    page_render_wifi(&net, from_softap(req), msg, ok, send_chunk, &c);
+    page_render_wifi(&net, bridge_now_ms(), from_softap(req), msg, ok, send_chunk, &c);
     return end_chunks(req, &c);
 }
 
@@ -291,16 +294,43 @@ static esp_err_t wifi_get(httpd_req_t *req)
     return wifi_page(req, NULL, NULL, false);
 }
 
+/* The WiFi page's script asks for JSON (Accept: application/json); a plain form post gets the page. */
+static bool wants_json(httpd_req_t *req)
+{
+    char v[64];
+    return httpd_req_get_hdr_value_len(req, "Accept") &&
+           httpd_req_get_hdr_value_str(req, "Accept", v, sizeof(v)) != ESP_ERR_NOT_FOUND &&
+           strstr(v, "application/json") != NULL;
+}
+
+static esp_err_t send_json(httpd_req_t *req, const char *status, const char *body, size_t len)
+{
+    if (status) httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, body, (ssize_t)len);
+}
+
+/* Reply to POST /wifi: the page, or {"ok":...,"result"/"error":...} for the script. */
+static esp_err_t wifi_reply(httpd_req_t *req, bool json, const char *status, const char *msg, bool ok)
+{
+    if (!json) return wifi_page(req, status, msg, ok);
+    char body[256];
+    size_t n = api_result_json(body, sizeof(body), ok, msg, NULL);
+    return send_json(req, status, body, n);
+}
+
 static esp_err_t wifi_post(httpd_req_t *req)
 {
+    bool json = wants_json(req);
     const char *refused = wifi_change_refused(req);
     if (refused) {
         ESP_LOGW(TAG, "WiFi settings change refused: %s", refused);
-        return wifi_page(req, "403 Forbidden", refused, false);
+        return wifi_reply(req, json, "403 Forbidden", refused, false);
     }
     size_t len = req->content_len;
     if (len == 0 || len > WIFI_FORM_BODY_MAX)
-        return wifi_page(req, "400 Bad Request", "form too long or empty", false);
+        return wifi_reply(req, json, "400 Bad Request", "form too long or empty", false);
     char body[WIFI_FORM_BODY_MAX + 1];
     size_t got = 0;
     int timeouts = 0;
@@ -318,12 +348,64 @@ static esp_err_t wifi_post(httpd_req_t *req)
     char ssid[WIFI_SSID_MAX + 1], pass[WIFI_PSK_HEX_LEN + 1];
     wifi_form_err_t e = wifi_form_parse(body, got, ssid, pass);
     memset(body, 0, sizeof(body));
-    if (e != WIFI_FORM_OK) return wifi_page(req, "400 Bad Request", wifi_form_err_text(e), false);
+    if (e != WIFI_FORM_OK) return wifi_reply(req, json, "400 Bad Request", wifi_form_err_text(e), false);
 
     esp_err_t err = wifi_sta_save(ssid, pass);
     memset(pass, 0, sizeof(pass));
-    if (err != ESP_OK) return wifi_page(req, "500 Internal Server Error", "could not save the network", false);
-    return wifi_page(req, NULL, "Saved. Connecting; this page does not refresh, reload it to see the state.", true);
+    if (err != ESP_OK) return wifi_reply(req, json, "500 Internal Server Error", "could not save the network", false);
+    return wifi_reply(req, json, NULL, "Saved. Connecting now.", true);
+}
+
+/* GET /wifi/state: what the WiFi page shows, polled while a phone waits for a connect. */
+static esp_err_t wifi_state_get(httpd_req_t *req)
+{
+    wifi_sta_refresh();
+    net_status_t net;
+    bridge_state_t *s = bridge_state_lock();
+    net = s->net;
+    bridge_state_unlock();
+    char body[BLEJ_LINE_MAX + 1];
+    size_t n = api_wifi_state_json(body, sizeof(body), &net, bridge_now_ms());
+    if (!n) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "state too long");
+    return send_json(req, NULL, body, n);
+}
+
+/* GET /wifi/scan: the last scan (soft-AP only: the list is only of use to the form there). */
+static esp_err_t wifi_scan_get(httpd_req_t *req)
+{
+    if (!from_softap(req)) {
+        static const char REFUSED[] = "{\"scan\":\"refused\",\"detail\":\"only on the bridge's own network\"}\n";
+        return send_json(req, "403 Forbidden", REFUSED, sizeof(REFUSED) - 1);
+    }
+    char *body = malloc(WIFI_SCAN_JSON_MAX);
+    if (!body) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+    size_t n = wifi_sta_scan_json(body, WIFI_SCAN_JSON_MAX);
+    esp_err_t err = n ? send_json(req, NULL, body, n)
+                      : httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+    free(body);
+    return err;
+}
+
+/* POST /wifi/scan: start a scan (soft-AP and the bridge's own page only, like the forms). */
+static esp_err_t wifi_scan_post(httpd_req_t *req)
+{
+    char body[160];
+    const char *refused = wifi_change_refused(req);
+    if (refused) {
+        size_t n = (size_t)snprintf(body, sizeof(body), "{\"scan\":\"refused\",\"detail\":\"%s\"}\n", refused);
+        return send_json(req, "403 Forbidden", body, n);
+    }
+    esp_err_t err = wifi_sta_scan_start();
+    if (err == ESP_OK) {
+        static const char OK[] = "{\"scan\":\"running\"}\n";
+        return send_json(req, "202 Accepted", OK, sizeof(OK) - 1);
+    }
+    if (err == ESP_ERR_INVALID_STATE) {
+        static const char BUSY[] = "{\"scan\":\"busy\",\"detail\":\"the bridge is connecting to a network\"}\n";
+        return send_json(req, "409 Conflict", BUSY, sizeof(BUSY) - 1);
+    }
+    size_t n = (size_t)snprintf(body, sizeof(body), "{\"scan\":\"failed\",\"detail\":\"%s\"}\n", esp_err_to_name(err));
+    return send_json(req, "500 Internal Server Error", body, n);
 }
 
 static esp_err_t wifi_forget_post(httpd_req_t *req)
@@ -540,8 +622,8 @@ void web_start(void)
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;          /* ECDSA verify in POST /api/ota */
-    cfg.max_uri_handlers = 24;      /* 21 used: 9 here (OPTIONS /api/... and control/send included), 3 in ota.c, 6 in drive.c,
-                                       3 in library.c */
+    cfg.max_uri_handlers = 28;      /* 24 used: 12 here (OPTIONS /api/... and control/send included), 3 in ota.c, 6 in
+                                       drive.c, 3 in library.c */
     cfg.uri_match_fn = httpd_uri_match_wildcard;   /* for OPTIONS /api/...; the other URIs have no wildcard */
     cfg.lru_purge_enable = true;    /* a stale browser socket must not lock deploy.py out */
     cfg.recv_wait_timeout = 10;
@@ -552,6 +634,9 @@ void web_start(void)
         { .uri = "/wifi", .method = HTTP_GET, .handler = wifi_get },
         { .uri = "/wifi", .method = HTTP_POST, .handler = wifi_post },
         { .uri = "/wifi/forget", .method = HTTP_POST, .handler = wifi_forget_post },
+        { .uri = "/wifi/state", .method = HTTP_GET, .handler = wifi_state_get },
+        { .uri = "/wifi/scan", .method = HTTP_GET, .handler = wifi_scan_get },
+        { .uri = "/wifi/scan", .method = HTTP_POST, .handler = wifi_scan_post },
         { .uri = "/api/status", .method = HTTP_GET, .handler = api_status_get },
         { .uri = "/api/frames", .method = HTTP_GET, .handler = api_frames_get },
         { .uri = "/api/scripts", .method = HTTP_GET, .handler = api_scripts_get },

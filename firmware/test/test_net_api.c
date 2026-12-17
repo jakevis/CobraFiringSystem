@@ -319,6 +319,191 @@ static void test_status_lines(void)
     CHECK(valid_line(line, api_net_line(line, sizeof(line), &st.net)) && strstr(line, "\"bssid\":null"));
 }
 
+/* Like valid_line, without the 512-byte limit (the scan list is longer). */
+static bool valid_doc(const char *s, size_t len)
+{
+    if (len < 3 || strlen(s) != len || s[len - 1] != '\n' || memchr(s, '\n', len - 1) || s[0] != '{') return false;
+    for (size_t i = 0; i < len; i++)
+        if ((unsigned char)s[i] >= 0x7f) return false;
+    jv_t v = { .p = s, .end = s + len - 1, .depth = 0 };
+    return value(&v) && v.p == v.end;
+}
+
+static bool add(wifi_scan_list_t *l, const char *name, int rssi, wifi_sec_t sec)
+{
+    return wifi_scan_add(l, (const uint8_t *)name, strlen(name) + 1, (int8_t)rssi, sec, 6);
+}
+
+static void test_wifi_scan(void)
+{
+    static wifi_scan_list_t l;
+    static char out[4096];
+    wifi_scan_clear(&l);
+
+    /* No scan yet. */
+    size_t n = api_wifi_scan_json(out, sizeof(out), WIFI_SCAN_NONE, &l, 0);
+    CHECK(valid_doc(out, n));
+    CHECK(!strcmp(out, "{\"scan\":\"none\",\"age_s\":null,\"networks\":[],\"skipped\":0}\n"));
+
+    /* Sorted strongest first, duplicates by name keep the strongest. */
+    CHECK(add(&l, "Garden", -70, WIFI_SEC_WPA2));
+    CHECK(add(&l, "Shed", -50, WIFI_SEC_WPA3));
+    CHECK(add(&l, "Garden", -55, WIFI_SEC_WPA2));   /* stronger record of the same name: moves up */
+    CHECK(add(&l, "Garden", -80, WIFI_SEC_WPA2));   /* weaker: listed already, unchanged */
+    CHECK(add(&l, "Cafe open", -60, WIFI_SEC_OPEN));
+    CHECK(l.n == 3 && !strcmp(l.ap[0].ssid, "Shed") && !strcmp(l.ap[1].ssid, "Garden") && l.ap[1].rssi == -55 &&
+          !strcmp(l.ap[2].ssid, "Cafe open"));
+
+    /* Hidden (empty), control characters and invalid UTF-8 are skipped. */
+    CHECK(!add(&l, "", -40, WIFI_SEC_WPA2));
+    CHECK(!add(&l, "Tab\there", -40, WIFI_SEC_WPA2));
+    CHECK(!add(&l, "Bad\xff", -40, WIFI_SEC_WPA2));
+    CHECK(!add(&l, "Cut \xc3", -40, WIFI_SEC_WPA2));            /* sequence cut off */
+    CHECK(!add(&l, "Overlong \xc0\xaf", -40, WIFI_SEC_WPA2));
+    CHECK(!add(&l, "Surrogate \xed\xa0\x80", -40, WIFI_SEC_WPA2));
+    CHECK(l.n == 3 && l.skipped == 6);
+
+    /* UTF-8 names (2, 3 and 4 bytes) come out as \u escapes; quotes and backslashes escaped. */
+    CHECK(add(&l, "Caf\xc3\xa9 \xe2\x98\x95", -65, WIFI_SEC_WPA2));
+    CHECK(add(&l, "Rocket \xf0\x9f\x9a\x80", -66, WIFI_SEC_WPA2));
+    CHECK(add(&l, "Q\"uote\\", -67, WIFI_SEC_ENTERPRISE));
+    CHECK(add(&l, "</script>&", -67, WIFI_SEC_WPA2));
+    CHECK(add(&l, "Old", -68, WIFI_SEC_WEP));
+
+    /* A 32-byte name without NUL (as in the driver's record when it fills the field). */
+    uint8_t full[32];
+    memset(full, 'z', sizeof(full));
+    CHECK(wifi_scan_add(&l, full, sizeof(full), -90, WIFI_SEC_WPA1, 1));
+    CHECK(strlen(l.ap[l.n - 1].ssid) == 32);
+
+    n = api_wifi_scan_json(out, sizeof(out), WIFI_SCAN_DONE, &l, 4200);
+    CHECK(valid_doc(out, n));
+    CHECK(!strncmp(out, "{\"scan\":\"done\",\"age_s\":4,\"networks\":[{\"ssid\":\"Shed\",\"rssi\":-50,\"sec\":\"wpa3\","
+                        "\"ok\":true,\"ch\":6},", 92));
+    CHECK(strstr(out, "{\"ssid\":\"Cafe open\",\"rssi\":-60,\"sec\":\"open\",\"ok\":true,\"ch\":6}") != NULL);
+    CHECK(strstr(out, "\"ssid\":\"Caf\\u00e9 \\u2615\"") != NULL);
+    CHECK(strstr(out, "\"ssid\":\"Rocket \\ud83d\\ude80\"") != NULL);
+    CHECK(strstr(out, "\"ssid\":\"Q\\\"uote\\\\\",\"rssi\":-67,\"sec\":\"enterprise\",\"ok\":false") != NULL);
+    CHECK(strstr(out, "\"sec\":\"wep\",\"ok\":false") != NULL);
+    CHECK(strstr(out, "\"ssid\":\"\\u003c/script\\u003e\\u0026\"") != NULL && !strstr(out, "<"));
+    CHECK(strstr(out, "\"sec\":\"wpa\",\"ok\":false,\"ch\":1}],\"skipped\":6}\n") != NULL);
+
+    /* Full list: a weaker record is dropped, a stronger one pushes the weakest out. */
+    wifi_scan_clear(&l);
+    char name[16];
+    for (int i = 0; i < WIFI_SCAN_MAX; i++) {
+        snprintf(name, sizeof(name), "net%02d", i);
+        CHECK(add(&l, name, -40 - i, WIFI_SEC_WPA2));
+    }
+    CHECK(l.n == WIFI_SCAN_MAX);
+    CHECK(!add(&l, "weakest", -95, WIFI_SEC_WPA2) && l.n == WIFI_SCAN_MAX);
+    CHECK(add(&l, "strongest", -20, WIFI_SEC_WPA2) && l.n == WIFI_SCAN_MAX);
+    CHECK(!strcmp(l.ap[0].ssid, "strongest") && !strcmp(l.ap[WIFI_SCAN_MAX - 1].ssid, "net18"));
+    for (unsigned i = 1; i < l.n; i++) CHECK(l.ap[i - 1].rssi >= l.ap[i].rssi);
+    /* A stronger duplicate of a listed name in a full list. */
+    CHECK(add(&l, "net18", -30, WIFI_SEC_WPA2) && l.n == WIFI_SCAN_MAX && !strcmp(l.ap[1].ssid, "net18"));
+
+    /* Long escaped names still fit the buffer web.c uses (WIFI_SCAN_JSON_MAX), and so do 20 names of
+       16 two-byte characters (the longest escape per byte) with the longest other fields. */
+    wifi_scan_clear(&l);
+    uint8_t big[33];
+    for (int i = 0; i < 8; i++) memcpy(big + 4 * i, "\xf0\x9f\x9a\x80", 4);
+    big[32] = 0;
+    for (int i = 0; i < WIFI_SCAN_MAX; i++) {   /* each distinct: 7 rockets and 4 digits */
+        snprintf((char *)big + 28, 5, "%04d", i);
+        CHECK(wifi_scan_add(&l, big, sizeof(big), (int8_t)(-40 - i), WIFI_SEC_WPA3, 13));
+    }
+    n = api_wifi_scan_json(out, WIFI_SCAN_JSON_MAX, WIFI_SCAN_DONE, &l, 1000);
+    CHECK(n > 0 && valid_doc(out, n));
+    wifi_scan_clear(&l);
+    for (int i = 0; i < WIFI_SCAN_MAX; i++) {
+        for (int k = 0; k < 16; k++) memcpy(big + 2 * k, "\xc3\xa9", 2);
+        big[0] = (uint8_t)('A' + i);   /* distinct; one byte shorter */
+        big[1] = 'x';
+        CHECK(wifi_scan_add(&l, big, sizeof(big), -100, WIFI_SEC_ENTERPRISE, 13));
+    }
+    n = api_wifi_scan_json(out, WIFI_SCAN_JSON_MAX, WIFI_SCAN_DONE, &l, 4000000000u);
+    CHECK(n > 0 && valid_doc(out, n));
+
+    /* Does not fit: nothing. */
+    CHECK(api_wifi_scan_json(out, 40, WIFI_SCAN_DONE, &l, 0) == 0 && out[0] == 0);
+    n = api_wifi_scan_json(out, sizeof(out), WIFI_SCAN_RUNNING, NULL, 0);
+    CHECK(valid_doc(out, n) && strstr(out, "\"scan\":\"running\",\"age_s\":null"));
+
+    /* Reasons and security codes. */
+    CHECK(!strcmp(wifi_reason_text(NET_REASON_4WAY_TIMEOUT), "wrong password"));
+    CHECK(wifi_reason_is_password(NET_REASON_HANDSHAKE_TIMEOUT) && !wifi_reason_is_password(NET_REASON_NO_AP_FOUND));
+    CHECK(strstr(wifi_reason_text(NET_REASON_NO_AP_FOUND), "not found") != NULL);
+    CHECK(!strcmp(wifi_reason_text(0), "") && !strcmp(wifi_reason_text(99), "disconnected"));
+    CHECK(wifi_sec_supported(WIFI_SEC_WPA3) && !wifi_sec_supported(WIFI_SEC_WPA1));
+}
+
+static void test_wifi_state(void)
+{
+    net_status_t n;
+    char out[BLEJ_LINE_MAX + 1];
+    memset(&n, 0, sizeof(n));
+    snprintf(n.hostname, sizeof(n.hostname), "cobra-bridge");
+    snprintf(n.ap_ssid, sizeof(n.ap_ssid), "cobra-bridge-1A2B");
+
+    size_t len = api_wifi_state_json(out, sizeof(out), &n, 1000);
+    CHECK(valid_line(out, len));
+    CHECK(!strcmp(out, "{\"sta\":\"not_configured\",\"step\":null,\"ssid\":null,\"pass_set\":false,\"ip\":null,"
+                       "\"rssi\":null,\"reason\":null,\"why\":null,\"password_problem\":false,\"retries\":0,"
+                       "\"retry_in_s\":null,\"hostname\":\"cobra-bridge\",\"mdns\":false,"
+                       "\"ap_ssid\":\"cobra-bridge-1A2B\"}\n"));
+
+    /* Just saved: joining, no old reason shown. */
+    n.sta = STA_CONNECTING;
+    snprintf(n.sta_ssid, sizeof(n.sta_ssid), "Caf\xc3\xa9 \"Net\"");
+    n.sta_pass_set = true;
+    len = api_wifi_state_json(out, sizeof(out), &n, 1000);
+    CHECK(valid_line(out, len));
+    CHECK(strstr(out, "\"sta\":\"connecting\",\"step\":\"joining\",\"ssid\":\"Caf\\u00e9 \\\"Net\\\"\","
+                      "\"pass_set\":true,\"ip\":null") != NULL);
+    CHECK(strstr(out, "\"reason\":null,\"why\":null,\"password_problem\":false,\"retries\":0") != NULL);
+    n.sta_associated = true;
+    len = api_wifi_state_json(out, sizeof(out), &n, 1000);
+    CHECK(valid_line(out, len) && strstr(out, "\"step\":\"address\""));
+
+    /* Wrong password: retry wait, rounded up to whole seconds. */
+    n.sta_associated = false;
+    n.sta = STA_RETRY_WAIT;
+    n.retries = 2;
+    n.last_reason = NET_REASON_4WAY_TIMEOUT;
+    n.retry_at_ms = 5001;
+    len = api_wifi_state_json(out, sizeof(out), &n, 1000);
+    CHECK(valid_line(out, len));
+    CHECK(strstr(out, "\"step\":null") && strstr(out, "\"reason\":15,\"why\":\"wrong password\","
+                                                     "\"password_problem\":true,\"retries\":2,\"retry_in_s\":5,"));
+    /* Connecting again after a failure: the last reason is still given. */
+    n.sta = STA_CONNECTING;
+    len = api_wifi_state_json(out, sizeof(out), &n, 6000);
+    CHECK(valid_line(out, len) && strstr(out, "\"reason\":15,") && strstr(out, "\"retry_in_s\":null"));
+    /* Retry time already past: 0. */
+    n.sta = STA_RETRY_WAIT;
+    n.last_reason = NET_REASON_NO_AP_FOUND;
+    len = api_wifi_state_json(out, sizeof(out), &n, 9000);
+    CHECK(valid_line(out, len) && strstr(out, "\"retry_in_s\":0,") && strstr(out, "\"password_problem\":false"));
+
+    /* Connected: address and signal; no reason. */
+    n.sta = STA_CONNECTED;
+    n.retries = 0;
+    n.sta_ip[0] = 10, n.sta_ip[1] = 0, n.sta_ip[2] = 0, n.sta_ip[3] = 7;
+    n.rssi = -58;
+    n.mdns_up = true;
+    len = api_wifi_state_json(out, sizeof(out), &n, 9000);
+    CHECK(valid_line(out, len));
+    CHECK(strstr(out, "\"ip\":\"10.0.0.7\",\"rssi\":-58,\"reason\":null") && strstr(out, "\"mdns\":true"));
+    /* Never the password, under any name. */
+    CHECK(!strstr(out, "secret") && !strstr(out, "\"password\""));
+    /* Open network saved. */
+    n.sta_pass_set = false;
+    len = api_wifi_state_json(out, sizeof(out), &n, 9000);
+    CHECK(valid_line(out, len) && strstr(out, "\"pass_set\":false"));
+    CHECK(api_wifi_state_json(out, 30, &n, 0) == 0 && out[0] == 0);
+}
+
 static size_t fake_fetch(void *ctx, int slot, cobra_script_event_t *out, size_t max)
 {
     (void)ctx;
@@ -579,6 +764,8 @@ int main(void)
     test_form();
     test_softap();
     test_status_lines();
+    test_wifi_scan();
+    test_wifi_state();
     test_control_json();
     test_scripts_lines();
     test_scripts_store_end_to_end();

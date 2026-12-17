@@ -107,14 +107,15 @@ clean:
 .DEFAULT_GOAL := test
 
 # Render the diagnostics page from the verified session, to look at the layout.
-build/render_page: render_page.c ../main/page.c ../main/page.h ../main/net_api.h ../main/bridge_state.h ../main/status_led_logic.c ../main/status_led_logic.h $(PROTO)/cobra_proto.c
+build/render_page: render_page.c ../main/page.c ../main/page.h $(NET_API_SRCS) ../main/net_api.h ../main/bridge_state.h ../main/status_led_logic.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) -Wno-conversion -I$(PROTO)/include -I../main -o $@ render_page.c ../main/page.c ../main/status_led_logic.c $(PROTO)/cobra_proto.c
+	$(CC) $(CFLAGS) -Wno-conversion -I$(PROTO)/include -I../main -o $@ render_page.c ../main/page.c $(NET_API_SRCS)
 
 .PHONY: page
 page: build/render_page
 	./build/render_page build/page.html build/wifi.html build/wifi_lan.html
-	@echo "wrote test/build/page.html, wifi.html (over the soft-AP) and wifi_lan.html (over the LAN)"
+	@echo "wrote test/build/page.html, wifi.html (over the soft-AP) and wifi_lan.html (over the LAN), and"
+	@echo "wifi_new.html, wifi_joining.html, wifi_fail.html (the soft-AP page in other states)"
 
 # macOS only: attach every image test_vdisk wrote, run fsck_msdos -n on it, mount it read-only and
 # compare cobra.csv byte for byte (hdiutil / diskutil; no root needed).

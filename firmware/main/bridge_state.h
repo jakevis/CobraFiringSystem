@@ -81,6 +81,7 @@ typedef struct {
     char hostname[33];          /* DHCP and mDNS name (without ".local") */
     bool mdns_up;
     sta_state_t sta;
+    bool sta_associated;        /* STA_CONNECTING: joined the access point, waiting for an address (DHCP) */
     char sta_ssid[33];          /* the saved network; the password is never copied here */
     bool sta_pass_set;          /* false = open network */
     uint8_t sta_ip[4];          /* valid when STA_CONNECTED */

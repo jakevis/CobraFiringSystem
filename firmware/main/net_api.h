@@ -63,6 +63,102 @@ bool net_request_from_softap(const uint8_t local[4], const uint8_t peer[4], cons
    IPv4-mapped IPv6 address (::ffff:a.b.c.d). Anything else: false. */
 bool net_ipv4_from_addr(const uint8_t *addr, size_t len, uint8_t out[4]);
 
+/* ------------------------------------------------- WiFi page: scan, state */
+
+/*
+ * Disconnect reasons the WiFi page explains in words. Same numbers as
+ * ESP-IDF's wifi_err_reason_t (checked at build time in wifi_sta.c).
+ */
+#define NET_REASON_AUTH_EXPIRE        2
+#define NET_REASON_AUTH_LEAVE         3
+#define NET_REASON_ASSOC_TOOMANY      5
+#define NET_REASON_ASSOC_LEAVE        8
+#define NET_REASON_MIC_FAILURE        14
+#define NET_REASON_4WAY_TIMEOUT       15
+#define NET_REASON_802_1X_FAILED      23
+#define NET_REASON_BEACON_TIMEOUT     200
+#define NET_REASON_NO_AP_FOUND        201
+#define NET_REASON_AUTH_FAIL          202
+#define NET_REASON_ASSOC_FAIL         203
+#define NET_REASON_HANDSHAKE_TIMEOUT  204
+#define NET_REASON_CONNECTION_FAIL    205
+#define NET_REASON_NO_AP_SECURITY     210   /* no AP with compatible security */
+#define NET_REASON_NO_AP_AUTHMODE     211   /* only APs below the auth-mode threshold (open/WEP/WPA1) */
+#define NET_REASON_NO_AP_RSSI         212
+
+/* A disconnect reason in plain words ("wrong password", ...); never NULL. 0 = "". */
+const char *wifi_reason_text(uint8_t reason);
+/* True for reasons that usually mean the password is wrong. */
+bool wifi_reason_is_password(uint8_t reason);
+
+/* Security of a scanned network, reduced to what the page needs. */
+typedef enum {
+    WIFI_SEC_OPEN,
+    WIFI_SEC_WPA2,         /* WPA2-Personal, or WPA/WPA2 mixed */
+    WIFI_SEC_WPA3,         /* WPA3-Personal, or WPA2/WPA3 mixed */
+    WIFI_SEC_WEP,          /* not supported */
+    WIFI_SEC_WPA1,         /* WPA (v1) only: below the bridge's WPA2 threshold, not supported */
+    WIFI_SEC_ENTERPRISE,   /* 802.1X: not supported */
+    WIFI_SEC_OTHER,        /* WAPI, OWE, DPP, unknown: not supported */
+} wifi_sec_t;
+
+const char *wifi_sec_code(wifi_sec_t s);   /* "open", "wpa2", "wpa3", "wep", "wpa", "enterprise", "other" */
+bool wifi_sec_supported(wifi_sec_t s);
+
+#define WIFI_SCAN_MAX 20   /* networks kept from one scan (by SSID, strongest first) */
+/* Room for api_wifi_scan_json at its longest: 20 names of 32 bytes, each escaped to at most 3 characters
+   per byte (\uXXXX for a 2-byte character, a surrogate pair for a 4-byte one), plus the fields. */
+#define WIFI_SCAN_JSON_MAX (64 + WIFI_SCAN_MAX * (3 * WIFI_SSID_MAX + 72))
+
+typedef struct {
+    char ssid[WIFI_SSID_MAX + 1];
+    int8_t rssi;
+    uint8_t sec;          /* wifi_sec_t */
+    uint8_t channel;
+} wifi_scan_ap_t;
+
+typedef struct {
+    wifi_scan_ap_t ap[WIFI_SCAN_MAX];
+    unsigned n;
+    unsigned skipped;     /* hidden (no name) or a name that is not valid UTF-8 */
+} wifi_scan_list_t;
+
+void wifi_scan_clear(wifi_scan_list_t *l);
+
+/*
+ * Adds one scan record. ssid is up to max bytes, NUL-terminated if shorter.
+ * Hidden networks (empty name) and names that are not valid UTF-8 or hold
+ * control characters are skipped (they could not be picked from the list:
+ * the page sends the name back as UTF-8 text). A name already listed keeps
+ * its strongest record. The list stays sorted by signal, strongest first;
+ * when full, the weakest is dropped. Returns true if the record is listed.
+ */
+bool wifi_scan_add(wifi_scan_list_t *l, const uint8_t *ssid, size_t max, int8_t rssi, wifi_sec_t sec,
+                   uint8_t channel);
+
+typedef enum {
+    WIFI_SCAN_NONE,       /* no scan since boot */
+    WIFI_SCAN_RUNNING,
+    WIFI_SCAN_DONE,
+    WIFI_SCAN_FAILED,     /* the driver reported a failure, or it was interrupted (a connect) */
+} wifi_scan_state_t;
+
+/*
+ * GET /wifi/scan: {"scan":"done","age_s":3,"networks":[{"ssid":"..","rssi":-52,"sec":"wpa2","ok":true,
+ * "ch":6},...],"skipped":1}\n  Names are JSON with non-ASCII and < > & as \uXXXX (the output is plain ASCII).
+ * age_s is null when there is no result. Returns the length, 0 if it did not fit (out is then "").
+ */
+size_t api_wifi_scan_json(char *out, size_t cap, wifi_scan_state_t st, const wifi_scan_list_t *l, uint32_t age_ms);
+
+/*
+ * GET /wifi/state: the station in words for the WiFi page, polled while the phone is on the soft-AP:
+ * {"sta":"retry_wait","step":null,"ssid":"..","pass_set":true,"ip":null,"rssi":null,"reason":15,
+ *  "why":"wrong password","password_problem":true,"retries":2,"retry_in_s":4,"hostname":"cobra-bridge",
+ *  "mdns":true,"ap_ssid":".."}\n
+ * step: "joining" or "address" while connecting, else null. Never the password.
+ */
+size_t api_wifi_state_json(char *out, size_t cap, const net_status_t *n, uint32_t now_ms);
+
 /* ------------------------------------------------------------ HTTP API */
 
 typedef void (*api_write_fn)(void *ctx, const char *data, size_t len);

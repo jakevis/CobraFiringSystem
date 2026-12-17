@@ -194,12 +194,12 @@ firmware/
     main.c                  start-up, 30 s summary line on the UART
     usb_bridge.c            USB host, CDC-ACM, session, watchdog
     bridge_state.c/.h       shared state for the page (mutex)
-    page.c/.h               the HTML page (host-buildable)
+    page.c/.h               the status page and the WiFi page, CSS and script inline (host-buildable)
     status_led_logic.c/.h   status LED meanings: state -> colour (host-buildable)
     status_led.c/.h         status LED task and WS2812 driver (RMT)
     web.c                   WiFi (soft-AP + station), HTTP server and its URIs
-    wifi_sta.c/.h           home network: saved credentials, reconnect, mDNS
-    net_api.c/.h            WiFi form parsing, soft-AP check, API lines (host-buildable)
+    wifi_sta.c/.h           home network: saved credentials, reconnect, network scan, mDNS
+    net_api.c/.h            WiFi form, soft-AP check, scan list, WiFi page JSON, API lines (host-buildable)
     ota.c/.h                POST /api/ota, GET /api/version, rollback guard
     ota_verify.c/.h         ECDSA P-256 check (mbedtls, host-buildable)
     version.c/.h            per-build version string (main/generated/, git-ignored)
@@ -214,11 +214,11 @@ firmware/
     test_cobra_proto.c      host unit tests (frames from verified.md)
     test_status_led.c       host unit tests for the status LED states and blinking
     test_ble_json.c         host unit tests for the BLE lines, chunking and commands
-    test_net_api.c          host unit tests for the WiFi form, soft-AP check, API lines
+    test_net_api.c          host unit tests for the WiFi form, soft-AP check, scan list, WiFi page JSON, API lines
     test_ota_verify.c       the firmware's ECDSA check against ESP-IDF's mbedtls, on the host
     test_vdisk.c            host unit tests for drive mode's disk and options
     test_library.c          host unit tests for the scene library's JSON check and copies
-    render_page.c           renders the page on the host for review
+    render_page.c           renders the status and WiFi pages on the host for review
     Makefile
 ```
 
@@ -337,16 +337,25 @@ pio device monitor -p /dev/cu.<adapter> -b 115200
 The soft-AP (`cobra-bridge-XXXX`, 192.168.4.1) is always on. The bridge can
 also join a home network as a station at the same time (APSTA mode):
 
-1. Join `cobra-bridge-XXXX` and open `http://192.168.4.1/wifi` (or "WiFi
-   settings" under the "Network" table on the status page).
-2. Enter the network name and password (8-63 characters, or the 64-digit hex
-   key; tick "open network" for one without a password) and press "Save and
-   connect".
-3. Reload `/wifi` or the status page: the "Network" table shows the station
-   state, SSID, IP address, RSSI and hostname. On the home network the
-   bridge answers as `http://cobra-bridge.local/` (mDNS, `_http._tcp`
-   advertised; change the name with `pio run -t menuconfig` -> Cobra bridge ->
-   Hostname).
+1. Join `cobra-bridge-XXXX` and open `http://192.168.4.1/wifi` ("WiFi" at
+   the top of every page).
+2. The page scans for networks when it opens (or with "Scan again") and lists
+   them strongest first, with open/secured and the signal in words. Tap one to
+   fill in its name; for a hidden network type the name instead. Networks the
+   bridge cannot join (WEP, WPA1-only, Enterprise) are listed greyed out.
+   Enter the password ("Show" reveals it; 8-63 characters, or the 64-digit hex
+   key; an open network needs none) and press "Save and connect".
+3. The card at the top follows the connection by itself (it polls
+   `GET /wifi/state` every 1-3 s): connecting, joined and getting an address,
+   then connected with the bridge's address on that network and the links
+   `http://cobra-bridge.local/` and `http://<address>/`, or "Can't connect"
+   with the reason in words (wrong password, network not found, ...) and when
+   the next attempt is. If the phone loses the soft-AP (it moves channel when
+   the station connects, below), the card says so and carries on once the
+   phone is back. On the home network the bridge answers as
+   `http://cobra-bridge.local/` (mDNS, `_http._tcp` advertised; change the
+   name with `pio run -t menuconfig` -> Cobra bridge -> Hostname). Without
+   JavaScript the page is a plain form and a state table, as before.
 
 Details:
 
@@ -364,6 +373,10 @@ Details:
   as well stops that, because the TCP replies then go out of the soft-AP.)
   Browser requests must also come from the bridge's own page
   (`http://192.168.4.1` or `http://cobra-bridge.local`; Origin/Referer check). Over the LAN, `/wifi` shows the state but no forms.
+  The network scan follows the same rule: `POST /wifi/scan` needs the
+  soft-AP and the bridge's own page, `GET /wifi/scan` the soft-AP.
+- The bridge's radio is 2.4 GHz only: a 5 GHz-only network never shows up in
+  the scan, and saving one ends in "network not found".
 - If the network drops or the password is wrong, the station retries after
   1, 2, 4 ... up to 60 s. The soft-AP stays up throughout.
 - In APSTA mode both interfaces share one radio channel: once the station is
@@ -374,6 +387,27 @@ Details:
   subnet; use the bridge on a LAN with another range.
 - WPA2/WPA3-Personal only (no enterprise/802.1X). With a password set, the
   bridge refuses to join an open or WEP network of the same name.
+- A scan runs as an APSTA scan (ESP-IDF 5.5): active, all channels, up to
+  120 ms each with 30 ms back on the home channel in between, about 2 s in
+  all; soft-AP clients see a short gap but normally stay joined. While the
+  station is connecting, ESP-IDF refuses to scan (`409`, `"busy"`); the page
+  tries again every 3 s. A reconnect that comes due during a scan waits for
+  it to finish; saving or forgetting a network stops a running scan. The
+  page reuses a result less than 30 s old instead of scanning again.
+- No captive portal: a phone that joins the soft-AP is not sent to the page
+  by itself; open `http://192.168.4.1/wifi` by hand.
+
+### WiFi page requests
+
+Not under `/api/`, no CORS headers. All replies are JSON with a final
+newline, `Cache-Control: no-store`.
+
+| Request | Where | Reply |
+|---|---|---|
+| `GET /wifi/state` | both | `{"sta":"retry_wait","step":null,"ssid":"Home","pass_set":true,"ip":null,"rssi":null,"reason":15,"why":"wrong password","password_problem":true,"retries":2,"retry_in_s":4,"hostname":"cobra-bridge","mdns":true,"ap_ssid":"cobra-bridge-XXXX"}`. `sta` as in the `net` line; `step` is `"joining"` or `"address"` (associated, waiting for DHCP) while connecting, else `null`; `reason`/`why`/`password_problem` describe the last failed attempt while retrying or reconnecting after one, else `null`/`false`; `retry_in_s` only in `retry_wait`. Never the password. |
+| `GET /wifi/scan` | soft-AP | `{"scan":"done","age_s":3,"networks":[{"ssid":"Workshop","rssi":-52,"sec":"wpa2","ok":true,"ch":6},...],"skipped":1}`. `scan`: `none`, `running`, `done`, `failed` (driver failure, interrupted by a save/forget, or no result after 15 s). Up to 20 networks, one per name (its strongest record), strongest first. `sec`: `open`, `wpa2` (incl. WPA/WPA2 mixed), `wpa3` (incl. WPA2/WPA3), `wep`, `wpa` (WPA1 only), `enterprise`, `other`; `ok` is false for those the bridge cannot join. Hidden networks and names that are not valid UTF-8 are left out and counted in `skipped`. Names are plain-ASCII JSON (`\uXXXX` for non-ASCII and `< > &`). Over the LAN: `403`, `{"scan":"refused",...}`. |
+| `POST /wifi/scan` | soft-AP, own page | starts a scan: `202 {"scan":"running"}` (also when one is already running); `409 {"scan":"busy",...}` while the station is connecting; `403 {"scan":"refused",...}` |
+| `POST /wifi` with `Accept: application/json` | soft-AP, own page | as the form post, but replies `{"ok":true,"result":"Saved. Connecting now."}` or `{"ok":false,"error":"..."}` (same status codes) instead of the page |
 
 ## HTTP API
 
@@ -405,8 +439,8 @@ authentication:
 refused control request or a 404/405 under `/api/`) carries
 `Access-Control-Allow-Origin: *`, so a browser build of the phone app can
 use the API from any origin. Preflights are cached for 10 minutes
-(`Access-Control-Max-Age: 600`). The WiFi forms and `/api/ota` send no CORS
-headers. An unknown path under `/api/` answers 405, not 404 (the
+(`Access-Control-Max-Age: 600`). The WiFi page and its requests (`/wifi...`,
+see "WiFi setup") and `/api/ota` send no CORS headers. An unknown path under `/api/` answers 405, not 404 (the
 `OPTIONS /api/*` handler matches every path).
 
 `/api/restart` is unauthenticated, like the rest; the status page footer
@@ -1219,6 +1253,13 @@ The footer names the two restart requests, `POST /api/restart` and
 The top of the page also shows the status LED's current state in words
 (for example `LED: green (remote answering)`), so the page and the light can
 be compared.
+
+Both pages share a bar at the top ("Status", "WiFi") and follow the phone's
+light or dark setting; wide tables scroll sideways on a phone. Under the
+LED line, "Home WiFi" sums up the station in one line (connected to which
+network and its address, connecting, or can't connect and why) with a link
+to the WiFi page. Nothing is loaded from elsewhere: the pages work on the
+soft-AP with no internet.
 
 ## Status LED
 
