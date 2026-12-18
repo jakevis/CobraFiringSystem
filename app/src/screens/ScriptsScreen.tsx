@@ -8,7 +8,7 @@ import { RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 
 import { clearScriptsCommand, readScriptsCommand } from "../api/commands";
-import { formatScriptTime, scriptLengthCs } from "../api/scripts";
+import { formatScriptTime, runningScript, scriptLengthCs, UNKNOWN_SCRIPT_LINE } from "../api/scripts";
 import { ScrollHostContext, useScrollHost } from "../components/AutoScroll";
 import { bridgeProblem } from "../components/BridgeBits";
 import { RehearseIcon, ScriptIcon } from "../components/icons";
@@ -44,7 +44,9 @@ export default function ScriptsScreen({ navigation }: Props) {
   const now = useNow(1000);
   const stale = status !== null && now - status.receivedAt > STALE_MS;
   const show = status?.show ?? null;
-  const runningId = show?.running ? show.script : null;
+  // A run started at the remote has no number from the bridge; runningScript names it when it can.
+  const rs = runningScript(show, scripts);
+  const runningId = rs.id;
   const mode = status?.remote?.mode ?? null;
   const list = scripts ?? [];
   const split = tablet && contentWidth >= 680;
@@ -129,8 +131,36 @@ export default function ScriptsScreen({ navigation }: Props) {
     </View>
   ) : null;
 
+  const runChip = show?.paused ? (
+    <Chip text="PAUSED" icon="pause" tone="warning" />
+  ) : mode === "ARMED" ? (
+    <Chip text="LIVE" icon="warning" tone="live" solid />
+  ) : (
+    <Chip text="REHEARSING" icon={RehearseIcon} tone="test" />
+  );
+
   const listSection = (
     <Section title={`${list.length} on the remote`} footer="What the remote holds now. Build new scenes and shows in Library, then send a show to load it here. Pull down to reload; the refresh button asks the bridge to read them from the remote again.">
+      {rs.unknown ? (
+        <View
+          style={styles.item}
+          accessible
+          accessibilityLabel={`Script running, ${formatScriptTime(show?.elapsed_cs ?? null).slice(0, 5)}. ${UNKNOWN_SCRIPT_LINE}`}
+        >
+          <View style={styles.icon}>
+            <ScriptIcon size={24} color={COLORS.accent} filled />
+          </View>
+          <View style={styles.texts}>
+            <Text style={styles.title} numberOfLines={1}>
+              Running
+            </Text>
+            <Text style={styles.line}>
+              {formatScriptTime(show?.elapsed_cs ?? null).slice(0, 5)} · {UNKNOWN_SCRIPT_LINE}
+            </Text>
+          </View>
+          {runChip}
+        </View>
+      ) : null}
       {list.map((s) => {
         const active = split && s.id === selectedId;
         const isRunning = runningId === s.id;
@@ -156,15 +186,7 @@ export default function ScriptsScreen({ navigation }: Props) {
                 {s.events ?? s.timeline.length} events · {formatScriptTime(scriptLengthCs(s))}
               </Text>
             </View>
-            {isRunning ? (
-              show?.paused ? (
-                <Chip text="PAUSED" icon="pause" tone="warning" />
-              ) : mode === "ARMED" ? (
-                <Chip text="LIVE" icon="warning" tone="live" solid />
-              ) : (
-                <Chip text="REHEARSING" icon={RehearseIcon} tone="test" />
-              )
-            ) : null}
+            {isRunning ? runChip : null}
           </Tap>
         );
       })}
@@ -175,7 +197,7 @@ export default function ScriptsScreen({ navigation }: Props) {
     <Section
       title="Remove from the remote"
       footer={
-        runningId !== null
+        rs.running
           ? "Stop the running script first."
           : "Erases every script stored on the remote. The library is not touched, so a show can be sent again. Tap, then tap again within 4 s."
       }
@@ -187,7 +209,7 @@ export default function ScriptsScreen({ navigation }: Props) {
           icon="trash-outline"
           onConfirm={clearAll}
           loading={clearing}
-          disabled={runningId !== null}
+          disabled={rs.running}
           accessibilityHint="Erases every script stored on the remote. Tap twice."
         />
       </SectionBlock>

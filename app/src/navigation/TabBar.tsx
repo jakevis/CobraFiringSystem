@@ -17,7 +17,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { ConnectionPill, ModeChip, StopButton } from "../components/BridgeBits";
 import { FireworkIcon, ModuleIcon, ScriptIcon } from "../components/icons";
 import { setRunBarHeight, TAB_BAR_HEIGHT } from "../components/Toast";
-import { formatScriptTime, scriptLengthCs, showView } from "../api/scripts";
+import { formatScriptTime, runningScript, scriptLengthCs, showView, UNKNOWN_SCRIPT_LINE } from "../api/scripts";
 import type { BridgeStatus } from "../api/status";
 import { useScripts } from "../hooks/useScripts";
 import { AnyIcon, Glyph, Tap } from "../components/ui";
@@ -61,7 +61,9 @@ function RunBar({ status, stale, now, onOpenScript }: { status: BridgeStatus; st
   const scripts = useScripts();
   const show = status.show;
   const running = show?.running === true;
-  const id = running ? (show?.script ?? null) : null;
+  // A run started at the remote has no number from the bridge; runningScript names it when it can.
+  const rs = runningScript(show, scripts.scripts);
+  const id = rs.id;
   const script = id !== null ? (scripts.scripts?.find((x) => x.id === id) ?? null) : null;
   const { load } = scripts;
   const needNames = running && scripts.scripts === null && !scripts.loading && scripts.error === null && !scripts.unsupported;
@@ -70,7 +72,7 @@ function RunBar({ status, stale, now, onOpenScript }: { status: BridgeStatus; st
   }, [needNames, load]);
   useEffect(() => () => setRunBarHeight(0), []);
 
-  const view = script ? showView(script, show, status.receivedAt, now) : null;
+  const view = script ? showView(script, show, status.receivedAt, now, id) : null;
   const elapsed = view ? view.elapsedCs : (show?.elapsed_cs ?? null);
   const groups = script ? groupEvents(script.timeline) : [];
   const prog = view && groups.length ? showProgress(groups, show?.elapsed_cs != null ? view.elapsedCs : null, view.nextIndex) : null;
@@ -80,10 +82,10 @@ function RunBar({ status, stale, now, onOpenScript }: { status: BridgeStatus; st
   const firedText = last
     ? `${flashing ? "Just" : "Last"} ${test ? "passed" : "fired"}: ${groupTitle(last, [])}`
     : null;
-  const name = script ? script.name || `Script ${script.id}` : id !== null ? `Script #${id}` : null;
+  const name = script ? script.name || `Script ${script.id}` : id !== null ? `Script #${id}` : "Script running";
   const title = running ? name : "Nothing running";
   const line = running
-    ? `${show?.paused ? "Paused · " : ""}${mmss(elapsed)}${script ? ` of ${mmss(scriptLengthCs(script))}` : ""}`
+    ? `${show?.paused ? "Paused · " : ""}${mmss(elapsed)}${script ? ` of ${mmss(scriptLengthCs(script))}` : rs.unknown ? " · from the remote" : ""}`
     : "Armed at the remote";
   return (
     <View style={styles.runBar} onLayout={(e) => setRunBarHeight(e.nativeEvent.layout.height)}>
@@ -92,7 +94,7 @@ function RunBar({ status, stale, now, onOpenScript }: { status: BridgeStatus; st
         disabled={id === null}
         onPress={() => id !== null && onOpenScript(id)}
         accessibilityRole={id !== null ? "button" : undefined}
-        accessibilityLabel={`${title}, ${line}${firedText ? `, ${firedText}` : ""}`}
+        accessibilityLabel={`${title}, ${line}${firedText ? `, ${firedText}` : ""}${rs.unknown ? `. ${UNKNOWN_SCRIPT_LINE}` : ""}`}
         accessibilityHint={id !== null ? "Opens the running script" : undefined}
         pressedStyle={{ opacity: 0.6 }}
       >

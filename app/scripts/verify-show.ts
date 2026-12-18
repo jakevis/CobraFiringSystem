@@ -3,7 +3,8 @@
  * have just fired and which is next, from the event list and the remote's
  * progress. No device or bridge needed. Part of `npm test`.
  */
-import type { EventMsg } from "../src/api/types";
+import { runningScript, showView, type Script } from "../src/api/scripts";
+import type { EventMsg, ShowMsg } from "../src/api/types";
 import type { InventoryItem, Scene } from "../src/library/model";
 import {
   eventName,
@@ -161,6 +162,35 @@ check("just fired: still at 4.9 s", justFiredFlashing(490, 4900), true);
 check("just fired: steady at 5 s by the remote's clock", justFiredFlashing(500, 100), false);
 check("just fired: steady after 5 s on screen (paused)", justFiredFlashing(120, 5000), false);
 check("just fired: no remote clock, the app's decides", [justFiredFlashing(null, 1000), justFiredFlashing(null, 6000)], [true, false]);
+
+// ---------------------------------------------------------------- which script is running
+
+function showMsg(running: boolean, script: number | null): ShowMsg {
+  return { t: "show", running, script, elapsed_cs: 542, next_event: 2, age_ms: 0, paused: false };
+}
+function scr(id: number): Script {
+  return { t: "script", id, name: `S${id}`, events: 0, length: 1000, extra: {}, timeline: [] };
+}
+const NOT_RUNNING = { running: false, id: null, unknown: false };
+const UNKNOWN = { running: true, id: null, unknown: true };
+
+check("running: not running", runningScript(showMsg(false, null), [scr(0)]), NOT_RUNNING);
+check("running: not running, even with an id", runningScript(showMsg(false, 3), [scr(3)]), NOT_RUNNING);
+check("running: no show line", [runningScript(null, [scr(0)]), runningScript(undefined, null)], [NOT_RUNNING, NOT_RUNNING]);
+check("running: the bridge gives the id", runningScript(showMsg(true, 2), [scr(0), scr(2)]), { running: true, id: 2, unknown: false });
+check("running: the bridge's id wins over a one-script list", runningScript(showMsg(true, 5), [scr(0)]), { running: true, id: 5, unknown: false });
+check("running: the bridge's id with the list not read yet", runningScript(showMsg(true, 1), null), { running: true, id: 1, unknown: false });
+check("running: from the remote, one script on it", runningScript(showMsg(true, null), [scr(4)]), { running: true, id: 4, unknown: false });
+check("running: from the remote, several scripts", runningScript(showMsg(true, null), [scr(0), scr(1)]), UNKNOWN);
+check("running: from the remote, list not read yet", runningScript(showMsg(true, null), null), UNKNOWN);
+check("running: from the remote, no scripts listed", runningScript(showMsg(true, null), []), UNKNOWN);
+
+// The live view follows the inferred id: a remote-started run of the only script is followed.
+const fromRemote = showMsg(true, null);
+const one = scr(4);
+check("view: remote-started run, not followed without an id", showView(one, fromRemote, 0, 0), null);
+check("view: remote-started run of the only script is followed", showView(one, fromRemote, 0, 0, runningScript(fromRemote, [one]).id)?.elapsedCs, 542);
+check("view: another script is not followed", showView(scr(1), fromRemote, 0, 0, 4), null);
 
 console.log(`verify-show: ${pass} passed, ${fail} failed`);
 if (fail) process.exit(1);

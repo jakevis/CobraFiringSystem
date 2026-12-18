@@ -8,6 +8,7 @@
  *                                          # the per-script event store: the app falls back to the library)
  *   npm run mock-bridge -- --cable direct  # remote straight on the bridge's port (default: behind a hub)
  *   npm run mock-bridge -- --cable direct --never-back   # a drive-route reboot never brings the remote back
+ *   npm run mock-bridge -- --one-script      # the remote holds only one script (for remote-started runs)
  *   npm run mock-bridge -- --no-reboot-remote            # drive firmware that ignores ?reboot_remote=1
  *
  * Serves the bridge's HTTP API (firmware/README.md, "HTTP API" and "Control")
@@ -55,6 +56,9 @@
  *   POST /mock/down    {"seconds":10}     (requests hang, as if out of range)
  *   POST /mock/reset
  *   POST /api/restart  (as the real bridge: reply, then 3 s unreachable)
+ *   POST /mock/remote-play {"script":0} (the script started with the remote's own trigger button:
+ *                       runs like play from the start, but the `show` line has "script":null, as the
+ *                       real bridge reports a run it did not start; `p` on stdin plays the first script)
  *   POST /mock/load    (as if the remote was powered on with the bridge as its
  *                       USB drive: the uploaded CSV becomes the scripts)
  *   GET  /mock         (state summary)
@@ -90,6 +94,8 @@ const opt = (name: string, def: string) => {
 const PORT = Number(opt("--port", process.env.PORT ?? "8787"));
 const OLD_FIRMWARE = flag("--old-firmware");
 const NO_EVENTS = flag("--no-events");
+// The remote holds only its first script (BridgeTest): the app can then tell which one a remote-started run is.
+const ONE_SCRIPT = flag("--one-script");
 // How the remote is cabled (its `usbdev` line): "hub" (behind a USB hub, the bench setup) or "direct"
 // (straight on the bridge's port, parent 0). POST /mock/cable {"cable":"direct"} or `c` changes it.
 let cable: "hub" | "direct" = opt("--cable", "hub") === "direct" ? "direct" : "hub";
@@ -161,6 +167,8 @@ interface Show {
   /** Held at a STEP event since (ms): the clock stands until {"cmd":"step"}. */
   heldAt: number | null;
   updatedAt: number;
+  /** Started with the remote's own trigger button: the bridge did not send the play, so it reports no script number. */
+  fromRemote: boolean;
 }
 let show: Show | null = null;
 
@@ -230,6 +238,8 @@ let SCRIPTS: MockScript[] = [
   },
 ];
 
+if (ONE_SCRIPT) SCRIPTS = SCRIPTS.slice(0, 1);
+
 // ---------------------------------------------------------------- show (script runs)
 
 function showElapsedMs(sh: Show, now = Date.now()): number {
@@ -264,7 +274,7 @@ function markFired(ch: number, cues: number[], why: string, src: "app" | "remote
 }
 
 /** Starts a run of `script` at event index `first` (earlier events count as done; the clock starts at its time). */
-function startShow(script: MockScript, first: number, paused: boolean) {
+function startShow(script: MockScript, first: number, paused: boolean, fromRemote = false) {
   const now = Date.now();
   const at = Math.min(first, script.events.length);
   show = {
@@ -275,9 +285,23 @@ function startShow(script: MockScript, first: number, paused: boolean) {
     heldAt: null,
     done: at,
     updatedAt: now,
+    fromRemote,
   };
-  console.log(`[mock] script ${script.id} playing${at > 0 ? ` from event ${at}` : ""}${paused ? " (paused)" : ""}`);
+  console.log(
+    `[mock] script ${script.id} playing${at > 0 ? ` from event ${at}` : ""}${paused ? " (paused)" : ""}${fromRemote ? " (started at the remote: the show line gives no script number)" : ""}`,
+  );
   tickShow(); // an event at the start time fires at once
+}
+
+/** As if the operator pressed the script's trigger button on the remote: runs from the start, no script number reported. */
+function remotePlay(id: number): boolean {
+  const script = SCRIPTS.find((x) => x.id === id);
+  if (!script) {
+    console.log(`[mock] remote play: no script ${id} on the remote`);
+    return false;
+  }
+  startShow(script, 0, false, true);
+  return true;
 }
 
 /** Fires the events whose time has come; ends the run after the last one. */
@@ -572,7 +596,8 @@ function statusText(): string {
         ? {
             t: "show",
             running: true,
-            script: show.script,
+            // As the real bridge: the script number is known only when the bridge sent the play.
+            script: show.fromRemote ? null : show.script,
             elapsed_cs: Math.floor(showElapsedMs(show, show.updatedAt) / 10),
             next_event: show.done,
             age_ms: now - show.updatedAt,
@@ -1094,6 +1119,9 @@ const server = createServer(async (req, res) => {
       if (!mockLoad()) return send(res, 409, '{"ok":false,"error":"not_armed"}', "application/json");
     } else if (path === "/mock/library-touch") touchLibrary();
     else if (path === "/mock/library-wipe") wipeLibrary();
+    else if (path === "/mock/remote-play") {
+      if (!remotePlay(Number(body.script ?? SCRIPTS[0]?.id ?? 0))) return send(res, 404, '{"ok":false,"error":"no_such_script"}', "application/json");
+    }
     else return send(res, 404, '{"ok":false}', "application/json");
     return send(res, 200, '{"ok":true}', "application/json");
   }
@@ -1103,7 +1131,7 @@ const server = createServer(async (req, res) => {
 server.listen(PORT, () => {
   console.log(`Mock Cobra bridge on http://localhost:${PORT}${OLD_FIRMWARE ? " (old firmware: no scripts, no fired lines)" : ""}`);
   console.log(`Remote cabled ${cable === "direct" ? "straight to the bridge" : "behind a hub"}${neverBack ? "; after a reboot it never comes back" : ""}${NO_REBOOT_REMOTE ? "; drive start ignores ?reboot_remote=1" : ""}`);
-  console.log("Keys: a = toggle ARMED, k = toggle 18M key, u = unplug/replug remote, c = cable hub/direct, d = drop for 10 s, r = reset, l = remote loads the drive CSV, w = wipe the library store, q = quit");
+  console.log("Keys: a = toggle ARMED, k = toggle 18M key, u = unplug/replug remote, c = cable hub/direct, d = drop for 10 s, r = reset, p = play the first script from the remote's own button, l = remote loads the drive CSV, w = wipe the library store, q = quit");
 });
 
 if (process.stdin.isTTY) {
@@ -1120,6 +1148,7 @@ if (process.stdin.isTTY) {
     } else if (k === "r") resetMock();
     else if (k === "l") mockLoad();
     else if (k === "w") wipeLibrary();
+    else if (k === "p") remotePlay(SCRIPTS[0]?.id ?? 0);
     else if (k === "q") process.exit(0);
   });
 }

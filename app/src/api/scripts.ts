@@ -40,6 +40,32 @@ export function scriptLengthCs(s: Script): number {
   return max;
 }
 
+/** Which script the remote is running, as far as the app can tell. */
+export interface RunningScript {
+  /** A script is running on the remote. */
+  running: boolean;
+  /** The running script's id; null when idle or not known. */
+  id: number | null;
+  /** Running, but which script is not known: started at the remote while it holds several scripts (or none read yet). */
+  unknown: boolean;
+}
+
+/** Shown when a script runs that the app cannot name. */
+export const UNKNOWN_SCRIPT_LINE = "Started at the remote. The bridge cannot tell which script.";
+
+/**
+ * Which script is running. The bridge gives the number only for a run it
+ * started itself; a run started with the remote's own trigger button comes
+ * with `script: null`. Then, if the remote holds exactly one script, it is
+ * that one; otherwise it is not known (never guessed).
+ */
+export function runningScript(show: ShowMsg | null | undefined, scripts: readonly { id: number }[] | null | undefined): RunningScript {
+  if (!show || show.running !== true) return { running: false, id: null, unknown: false };
+  if (show.script !== null) return { running: true, id: show.script, unknown: false };
+  if (scripts && scripts.length === 1) return { running: true, id: scripts[0].id, unknown: false };
+  return { running: true, id: null, unknown: true };
+}
+
 /** How far a running script has got, for the live view. */
 export interface ShowView {
   /** This script is the one running on the remote. */
@@ -59,15 +85,17 @@ export const SHOW_EXTRAPOLATE_MAX_MS = 1000;
 
 /**
  * The live view of `script`, from the bridge's `show` line received at local
- * time `receivedAt`. Null when the script is not the one running.
+ * time `receivedAt`. `runningId`: the running script (runningScript), by
+ * default the bridge's number. Null when the script is not the one running.
  */
 export function showView(
   script: Script,
   show: ShowMsg | null,
   receivedAt: number,
   now: number,
+  runningId: number | null = show?.script ?? null,
 ): ShowView | null {
-  if (!show || show.running !== true || show.script !== script.id) return null;
+  if (!show || show.running !== true || runningId !== script.id) return null;
   const paused = show.paused === true;
   let elapsedCs = show.elapsed_cs ?? 0;
   if (!paused) {

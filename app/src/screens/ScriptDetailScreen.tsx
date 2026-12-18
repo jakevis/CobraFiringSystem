@@ -23,7 +23,7 @@ import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 
 import { ControlCommand, pauseCommand, playCommand, resumeCommand, stopCommand } from "../api/commands";
 import type { Script, ShowView } from "../api/scripts";
-import { formatScriptTime, scriptLengthCs, showView } from "../api/scripts";
+import { formatScriptTime, runningScript, scriptLengthCs, showView, UNKNOWN_SCRIPT_LINE } from "../api/scripts";
 import type { EventMsg } from "../api/types";
 import { ScrollHostContext, useScrollHost, useScrollHostContext } from "../components/AutoScroll";
 import { FireBanner } from "../components/BridgeBits";
@@ -64,7 +64,9 @@ type Props = NativeStackScreenProps<ScriptsStackParamList, "ScriptDetail">;
 /** Where the timeline came from. */
 type TimelineSource = "bridge" | "library" | "none";
 
-function RunChip({ view, mode }: { view: ShowView | null; mode: FireMode | null }) {
+function RunChip({ view, mode, unknown = false }: { view: ShowView | null; mode: FireMode | null; unknown?: boolean }) {
+  // A script runs that the app cannot name: it may be this one.
+  if (!view && unknown) return <Chip text="NOT KNOWN" icon="help-circle-outline" />;
   if (!view) return <Chip text="NOT RUNNING" icon="stop-circle-outline" />;
   if (view.paused) return <Chip text="PAUSED" icon="pause" tone="warning" solid />;
   if (mode === "test") return <Chip text="REHEARSING" icon={RehearseIcon} tone="test" solid />;
@@ -154,6 +156,7 @@ function Transport({
   view,
   mode,
   otherRunning,
+  unknownElapsedCs,
   supported,
   groups,
   prog,
@@ -166,6 +169,8 @@ function Transport({
   view: ShowView | null;
   mode: FireMode | null;
   otherRunning: number | null;
+  /** A script runs that the app cannot name (started at the remote): its elapsed time, else null. */
+  unknownElapsedCs: number | null;
   supported: boolean;
   groups: CueGroup[];
   prog: ShowProgress | null;
@@ -186,15 +191,17 @@ function Transport({
       : null
     : otherRunning !== null
       ? `Script #${otherRunning} is running on the remote.`
-      : supported
-        ? "Not running."
-        : "This bridge firmware does not report show progress.";
+      : unknownElapsedCs !== null
+        ? `A script is running · ${formatScriptTime(Math.floor(unknownElapsedCs / 100) * 100).slice(0, 5)}. ${UNKNOWN_SCRIPT_LINE}`
+        : supported
+          ? "Not running."
+          : "This bridge firmware does not report show progress.";
   return (
     <View style={[styles.transport, compact && styles.transportCompact, view && { borderColor: `${fillColor}88` }]}>
       {compact ? (
         <View style={styles.compactHead}>
           <View style={styles.compactChip}>
-            <RunChip view={view} mode={mode} />
+            <RunChip view={view} mode={mode} unknown={unknownElapsedCs !== null} />
             <Text style={styles.events} numberOfLines={1}>
               {eventCount} events · {formatScriptTime(lengthCs)}
             </Text>
@@ -211,7 +218,7 @@ function Transport({
       ) : (
         <>
           <View style={styles.transportHead}>
-            <RunChip view={view} mode={mode} />
+            <RunChip view={view} mode={mode} unknown={unknownElapsedCs !== null} />
             <Text style={styles.events}>
               {eventCount} events · {formatScriptTime(lengthCs)}
             </Text>
@@ -246,7 +253,7 @@ function Transport({
       </View>
       {view && prog && groups.length ? <NowNext prog={prog} test={mode !== "live"} inventory={inventory} compact={compact} flashing={flashing} /> : null}
       {status ? (
-        <Text style={styles.nextLine} numberOfLines={2}>
+        <Text style={styles.nextLine} numberOfLines={3}>
           {status}
         </Text>
       ) : null}
@@ -394,7 +401,9 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
     return libShowView(lib, show?.id ?? null).inventory;
   }, [found, lib, settings.cueShowId]);
 
-  const view = script && status ? showView(script, status.show, status.receivedAt, now) : null;
+  // A run started at the remote has no number from the bridge; runningScript names it when it can.
+  const rs = runningScript(status?.show, scripts);
+  const view = script && status ? showView(script, status.show, status.receivedAt, now, rs.id) : null;
   const elapsedKnown = status?.show?.elapsed_cs !== null && status?.show?.elapsed_cs !== undefined;
   const prog = view ? showProgress(groups, elapsedKnown ? view.elapsedCs : null, view.nextIndex) : null;
   const nextKey = prog?.next?.key ?? null;
@@ -428,8 +437,8 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
     );
   }
 
-  const otherRunning =
-    running && status?.show?.script !== null && status?.show?.script !== script.id ? (status?.show?.script ?? null) : null;
+  const otherRunning = rs.id !== null && rs.id !== script.id ? rs.id : null;
+  const unknownElapsedCs = rs.unknown ? (status?.show?.elapsed_cs ?? 0) : null;
   const paused = status?.show?.paused === true;
   const test = gate.ok && gate.mode === "test";
   const c = modeColors(gate.ok ? gate.mode : null);
@@ -439,13 +448,15 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
     ? "Locked"
     : otherRunning !== null
       ? `Script #${otherRunning} is running`
-      : running
-        ? test
-          ? "Rehearsing now"
-          : "Playing now"
-        : test
-          ? "Hold to rehearse"
-          : "Hold to play";
+      : rs.unknown
+        ? "A script is running"
+        : running
+          ? test
+            ? "Rehearsing now"
+            : "Playing now"
+          : test
+            ? "Hold to rehearse"
+            : "Hold to play";
   const total = script.events;
   const shown = script.timeline.length;
 
@@ -523,6 +534,7 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
         view={view}
         mode={wordMode}
         otherRunning={otherRunning}
+        unknownElapsedCs={unknownElapsedCs}
         supported={!status || status.show !== null}
         groups={groups}
         prog={prog}
