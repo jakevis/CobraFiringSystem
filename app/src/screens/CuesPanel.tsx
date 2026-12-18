@@ -254,7 +254,7 @@ function ItemSheet({ channel, cue, onClose }: { channel: number; cue: number; on
           <Text style={styles.label}>Which shell of the assortment</Text>
           <ChipGrid options={variants.map((v) => v.name)} value={variant} onChange={(v) => setVariant(v === variant ? null : v)} accessibilityLabel="Shell variant" />
           <Text style={styles.hint}>
-            {variant ? "Tap it again to unset." : guessed && !guessed.assumed ? `Not picked: "${guessed.variant.name}" (named in the cue's name or notes).` : `Not picked: the preview uses the first, "${variants[0].name}".`}
+            {variant ? "Tap it again to unset." : guessed && !guessed.assumed ? `Not picked: "${guessed.variant.name}" (named in the cue's name or notes).` : "Not picked: the preview deals the variants out in turn, one per shell."}
           </Text>
         </View>
       ) : null}

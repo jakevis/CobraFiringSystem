@@ -24,8 +24,10 @@ export const COLOUR_HEX: Record<ColourName, string> = {
 export const MULTI: ColourName[] = ["red", "green", "blue", "gold", "purple"];
 
 const COLOUR_WORDS: [RegExp, ColourName | "multi"][] = [
-  [/\b(rainbow|multi[- ]?colou?r(ed)?|assorted|mixed colou?rs?|variety|colou?rful|multi)\b/, "multi"],
-  [/\bred\b/, "red"],
+  // "colour" on its own ("colour strobe", "Color Tail", "colour peonies") means several colours; "colours" (plural) does not
+  [/\b(rainbow|multi[- ]?colou?r(ed)?|assorted|mixed colou?rs?|variety|colou?rful|colou?r(ed)?|multi)\b/, "multi"],
+  // "pigeon blood" is a deep red
+  [/\bred\b|\bpigeon[- ]?blood\b/, "red"],
   [/\bgreen\b/, "green"],
   [/\bblue\b/, "blue"],
   [/\bgold(en)?\b|\bbrocade\b/, "gold"],
@@ -50,6 +52,34 @@ export function coloursFromText(text: string): ColourName[] {
   const out: ColourName[] = [];
   for (const f of found) for (const c of f.c === "multi" ? MULTI : [f.c]) if (!out.includes(c)) out.push(c);
   return out;
+}
+
+// ---------------------------------------------------------------- tails
+
+/** A colour word (or "colour", "multicolour", "pigeon blood") as it may stand before "tail". */
+const COLOURISH =
+  "(?:red|green|blue|gold(?:en)?|silver|titanium|white|purple|violet|orange|pink|magenta|yellow|lemon|aqua|cyan|teal|turquoise|rainbow|multi[- ]?colou?r(?:ed)?|colou?r(?:ed|ful)?|pigeon[- ]?blood)";
+/** "<colour words> [coconut|crackling] tail": "Red Green Blue Purple Tail", "Red Coconut Tail", "Color Tail". */
+const COLOUR_TAIL = new RegExp(`((?:\\b${COLOURISH}\\b(?:\\s*(?:,|/|&|\\+|and)\\s*|\\s+))+)(?:(?:coconut|crackling|crackle)\\s+)?tails?\\b`, "gi");
+/** A rising-effect phrase with no colour ("Coconut Tail", "crackling tail"): not a burst word. */
+const BARE_TAIL = /\b(?:coconut|crackling|crackle)\s+tails?\b/gi;
+
+/**
+ * The colours of a rising tail named in the text ("Blue Tail to Gold
+ * Willow" = blue; "Red Green Blue Purple Tail" = red, green, blue, purple;
+ * "Color Tail" = the multicolour set). Null when no colour tail is named.
+ */
+export function tailColoursFromText(text: string): ColourName[] | null {
+  COLOUR_TAIL.lastIndex = 0;
+  const m = COLOUR_TAIL.exec(text);
+  if (!m) return null;
+  const c = coloursFromText(m[1]);
+  return c.length ? c : null;
+}
+
+/** The text without its tail phrases, so "Red Coconut Tail to Willow" reads as a willow (not a red palm). */
+export function withoutTails(text: string): string {
+  return text.replace(COLOUR_TAIL, " ").replace(BARE_TAIL, " ");
 }
 
 // ---------------------------------------------------------------- delivery

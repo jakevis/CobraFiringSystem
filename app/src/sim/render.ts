@@ -254,13 +254,14 @@ function drawShell(ctx: CanvasRenderingContext2D, g: Geo, e: EffectSpec, s: Shot
     const tail = rising === "tail" || rising === "crackle" || coconut;
     const bright = rocket || rising === "whistle" || tail;
     const n = rocket || rising === "whistle" ? 10 : coconut ? 16 : tail ? 12 : later ? 3 : 5;
-    const colour = rising === "whistle" ? "#fff3d6" : tail ? "#ffc864" : rocket ? "#ffd58a" : "#ffcf88";
+    const colour = rising === "whistle" ? "#fff3d6" : tail ? (s.tail ?? "#ffc864") : rocket ? "#ffd58a" : "#ffcf88";
     const at = (tt: number): [number, number] | null => {
       const p = (tt - s.launchCs) / span;
       if (p < 0) return null;
       const e2 = 1 - (1 - p) * (1 - p);
       const wob = rocket || rising === "whistle" ? Math.sin(p * 18 + s.seed) * 3 * g.dot : 0;
-      return [xs + (x1 - xs) * p + wob, y0 + (y1 - y0) * e2];
+      // x and y ease alike: the climb is a straight line from the tube to the break (no sideways hook at the top)
+      return [xs + (x1 - xs) * e2 + wob, y0 + (y1 - y0) * e2];
     };
     for (let j = n; j >= 0; j--) {
       const pt = at(t - j * 2.5);
@@ -309,7 +310,7 @@ function drawStar(ctx: CanvasRenderingContext2D, g: Geo, e: EffectSpec, s: Shot,
     const p = Math.min(1, Math.max(0, (tt - s.launchCs) / span));
     const e2 = 1 - (1 - p) * (1 - p);
     const sag = tt > s.burstCs ? ((tt - s.burstCs) / 100) ** 2 * 0.05 * g.skyH : 0;
-    return [x0 + (x1 - x0) * p, g.groundY + (y1 - g.groundY) * e2 + sag];
+    return [x0 + (x1 - x0) * e2, g.groundY + (y1 - g.groundY) * e2 + sag];
   };
   const n = candle ? 6 : 14;
   for (let j = n; j >= 0; j--) {

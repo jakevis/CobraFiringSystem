@@ -29,7 +29,9 @@ is guessed from the event's note, and the preview says so.
    stock item (`stock_id`). Text read for keywords: inventory name and notes,
    stock name and notes. The event's note (or the remote's description) is
    read only when the cue has no inventory entry, so a note like "strobe
-   with the comet" does not turn a strobe into a comet. Label: inventory
+   with the comet" does not turn a strobe into a comet. When the cue
+   carries a stock item its own notes are not read for effect words either
+   ("Over Gold Crown" says where it fires, not what it is). Label: inventory
    name, else the note, else "Ch N cue M".
 2. **Delivery** (how it flies), stock category first:
 
@@ -57,12 +59,21 @@ is guessed from the event's note, and the preview says so.
    ring/halo, peony/dahlia. Default: peony for shells, cakes and rockets;
    none for comets, candles, mines, fountains and wheels (those only take
    crackle or strobe as a texture; a comet may take crossette).
-4. **Colours** from words in the order they appear: red, green, blue,
+4. **Colours** from words in the order they appear: red (and pigeon
+   blood, a deep red), green, blue,
    gold/golden/brocade, silver/titanium, white, purple/violet, orange,
    pink/magenta, yellow/lemon, aqua/cyan/teal; rainbow/multicolour/assorted/
-   mixed/variety = red, green, blue, gold, purple. "Red Green and Blue" =
+   mixed/variety/colour (on its own: "colour strobe", "Color Tail") = red,
+   green, blue, gold, purple. Colour words just before "tail" ("Red Green
+   Blue Purple Tail", "Blue Tail", "Red Coconut Tail") are the colours of
+   the rising tail, not of the burst; "coconut tail" and "crackling tail"
+   are not burst words either. "Red Green and Blue" =
    three colours. A single shell mixes its colours in one burst; cakes and
-   candles cycle them shot by shot. Default when no colour word: white for
+   candles cycle them shot by shot. When a cake alternates bursts and its
+   colours include gold and others, its willow-type shots (willow, brocade,
+   nishiki, kamuro, time rain) are gold and the other shots cycle the other
+   colours; likewise strobes take white when white is listed with others
+   ("blue tail to gold willow and blue star": gold willows, blue stars). Default when no colour word: white for
    peony, ring, strobe and report; silver for chrysanthemum; silver and gold
    for fountains; gold for everything else.
 5. **Size and height** from calibre: stock `calibre_mm`, else "30mm",
@@ -83,7 +94,7 @@ is guessed from the event's note, and the preview says so.
    "25-shot", "100 Shot", "10 Ball"; "single shot" = 1.
    - Cakes: `shots` shots spread evenly over the duration (default 25 shots,
      0.45 s apart), first shot at the event time, a little jitter after.
-     Fan / zipper / V / W / Z cakes sweep their shots ±10% across. Comet
+     Fan / zipper / V / W / Z cakes sweep their shots ±5% across. Comet
      cakes ("gold comet cake") rise as comets.
    - Candles: default 8 stars, 0.8 s apart.
    - Fountains and wheels burn for the duration (default 20 s and 10 s).
@@ -92,8 +103,9 @@ is guessed from the event's note, and the preview says so.
      never shortens it.
    - Several pieces on one cue (the inventory entry's `qty`, e.g. four
      shells wired together): shells and rockets fire that many, 0.08 s
-     apart (`PIECE_GAP_S`), alternately left and right of the cue's place
-     by 2.5% of the width each (`PIECE_SPREAD`), at most 12 drawn. Other
+     apart (`PIECE_GAP_S`), each straight up from its own tube,
+     alternately left and right of the cue's place by 1% of the width each
+     (`PIECE_SPREAD`), at most 12 drawn. Other
      kinds (a mirrored pair of cakes) are still drawn once.
 
 **Explicit fields come first.** A stock item's effect fields
@@ -107,7 +119,10 @@ crackle flashes late in their life), coconut (palm).
 
 - **Variants** (shell assortments): the cue's inventory `variant` picks
   one by name; else a variant whose name is in the cue's name or notes
-  (longest first); else the first, marked assumed (`variant`). The
+  (longest first); else the variants are dealt out in turn, piece by
+  piece in channel/cue order over the cue map (the first such shell is
+  variant 1, the next variant 2, ...; a cue with `qty` 3 takes the next
+  three), marked assumed (`variant`). The
   variant's fields override the item's, and its name is added to the
   label in brackets.
 - **Breaks**: a shell (or each cake shot, or a rocket) with 2 or 3
@@ -120,9 +135,16 @@ crackle flashes late in their life), coconut (palm).
   words in its name, then the item's.
 - **Rising**: tail (a brighter, longer trail), crackling tail (flashes
   along the trail), whistle (a wobbling glowing trail), coconut tail (a
-  thick dotted trail). No rising effect is guessed from words.
-- **Pattern**: fan and V sweep shots across; zipper sweeps back and forth
-  quickly; straight goes up.
+  thick dotted trail). No rising effect is guessed from words, but its
+  colour is: the colour words before "tail" in the name (a segment that
+  names its own tail uses its own), cycled shot by shot; none = gold.
+  Every climb is a straight line from the tube to the break.
+- **Pattern**: every shot leaves the cake's one spot on the ground and
+  flies straight to its break. Straight (I shape, and any unknown
+  pattern): straight up, scatter 0.4% of the width at most. Fan: sweeps
+  left to right across ±5% of the width at break height (`FAN_HALF`),
+  8 shots a sweep. Zipper (W, wave): alternately left and right, widening
+  to ±5% and back. V: two fixed angles, ±4% (`V_HALF`).
 
 What was guessed rather than read (type, colour, size, duration, shots,
 variant) is recorded per effect (`assumed`), so the UI could mark guesses
@@ -158,14 +180,16 @@ Bursts in their first half second tint the sky slightly.
 own `position_id` if it has one, else from its module's. The span of
 positions actually used (their `x_m`) is mapped to 8%-92% across; a single
 position sits in the middle. Cues at the same position are fanned a little
-apart (at most 1.2% each, less if positions are close) so they stay
-distinguishable. Cues with no position go in a group just right of the
+apart (at most 1.2% each, the whole fan at most 6% of the width
+(`MAX_FAN`), less if positions are close), so one position reads as one
+point and stays distinguishable cue by cue. Cues with no position go in a group just right of the
 span. `depth_m` is stored but not drawn.
 
-**Without positions** (or none used by these cues): every channel/cue
-gets its own spot, sorted by channel then cue, spread evenly from 6% to
-94% across, with an extra half gap between channels. A whole show is laid
-out together, so the same cue is in the same spot in every scene.
+**Without positions** (or none used by these cues): one unknown point, so
+every cue stands at the middle, fanned like the cues of one position (at
+most 1.2% apart, the whole fan at most 6%), sorted by channel then cue. A
+whole show is laid out together, so the same cue is in the same spot in
+every scene.
 
 ## Timing
 

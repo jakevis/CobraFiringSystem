@@ -21,10 +21,18 @@ import {
   durationFromText,
   isFan,
   shotsFromText,
+  tailColoursFromText,
+  withoutTails,
 } from "../src/sim/classify";
 import {
   BREAK_GAP_S,
   buildEffects,
+  cakeShotLook,
+  cakeShotOffset,
+  FAN_HALF,
+  MAX_FAN,
+  STRAIGHT_SCATTER,
+  V_HALF,
   describeCue,
   layoutGround,
   heightFraction,
@@ -36,6 +44,7 @@ import {
   showTimeline,
 } from "../src/sim/effects";
 import { SimPlayer } from "../src/sim/player";
+import type { Burst, ColourName } from "../src/sim/types";
 import { drawFrame } from "../src/sim/render";
 import { SIM_BUNDLE_PATH, simBundleSource } from "./build-sim-bundle";
 
@@ -222,9 +231,12 @@ for (const [name, want] of bursts) check(`burst from words: ${name}`, burstFromT
   const x = (c: number, q: number) => slots.get(`${c}/${q}`) as number;
   check("layout: one slot per channel/cue", slots.size, 3);
   ok("layout: by channel then cue, left to right", x(0, 1) < x(0, 2) && x(0, 2) < x(2, 1));
-  check("layout: spans 6% to 94%", [x(0, 1), x(2, 1)].map((v) => Math.round(v * 100)), [6, 94]);
-  ok("layout: wider gap between channels", x(2, 1) - x(0, 2) > x(0, 2) - x(0, 1));
+  check("layout: no positions = one point, fanned FAN_STEP apart around the middle", [x(0, 1), x(0, 2), x(2, 1)].map((v) => Math.round(v * 1000)), [488, 500, 512]);
   check("layout: a single cue is in the middle", layoutSlots([{ channel: 7, cue: 7 }]).get("7/7"), 0.5);
+  // 54 cues with no positions: a tight cluster at the middle, not a walk across the screen
+  const many = layoutSlots(Array.from({ length: 54 }, (_, i) => ({ channel: Math.floor(i / 18), cue: (i % 18) + 1 })));
+  const xs = [...many.values()];
+  ok("layout: 54 cues with no positions stay within MAX_FAN", Math.max(...xs) - Math.min(...xs) <= MAX_FAN + 1e-9 && Math.abs((Math.max(...xs) + Math.min(...xs)) / 2 - 0.5) < 1e-9, [Math.min(...xs), Math.max(...xs)]);
 }
 
 // ---------------------------------------------------------------- scenes, shows, scripts
@@ -489,6 +501,115 @@ function fakeCtx(): { ctx: CanvasRenderingContext2D; log: Call[] } {
   const fx = buildEffects([{ t: 0, channel: 1, cue: 1 }, { t: 0, channel: 0, cue: 1 }], lib);
   ok("positions: effects launch from their position", fx.find((e) => e.channel === 0)!.x < fx.find((e) => e.channel === 1)!.x);
   check("positions: one position used = the middle", [...layoutGround([{ channel: 0, cue: 1 }], lib)], [["0/1", 0.5]]);
+  // one position with 54 cues (the owner's shows): one point, not 65% of the width
+  const one: Library = { ...lib, positions: [{ id: "c", name: "Centre", x_m: 0 }], modules: [{ channel: 0, type: "36M", position_id: "c" }, { channel: 2, type: "18M", position_id: "c" }], inventory: [] };
+  const ev54 = Array.from({ length: 54 }, (_, i) => ({ channel: Math.floor(i / 18), cue: (i % 18) + 1 }));
+  const g54 = [...layoutGround(ev54, one).values()];
+  ok("positions: 54 cues at one position fan at most MAX_FAN wide, centred", Math.max(...g54) - Math.min(...g54) <= MAX_FAN + 1e-9 && Math.abs((Math.max(...g54) + Math.min(...g54)) / 2 - 0.5) < 1e-9, [Math.min(...g54), Math.max(...g54)]);
+  ok("positions: ...and still in cue order", g54.every((v, i) => i === 0 || v > g54[i - 1]));
+  // two positions with many cues each: the fans do not overlap
+  const two: Library = { ...one, positions: [{ id: "c", name: "L", x_m: 0 }, { id: "r", name: "R", x_m: 20 }], modules: [{ channel: 0, type: "36M", position_id: "c" }, { channel: 2, type: "18M", position_id: "r" }] };
+  const g2 = layoutGround(ev54, two);
+  const left = ev54.filter((e) => e.channel < 2).map((e) => g2.get(`${e.channel}/${e.cue}`)!);
+  const right = ev54.filter((e) => e.channel === 2).map((e) => g2.get(`${e.channel}/${e.cue}`)!);
+  ok("positions: two positions stay two separate tight clusters", Math.max(...left) < Math.min(...right) && Math.max(...left) - Math.min(...left) <= MAX_FAN + 1e-9, [Math.min(...left), Math.max(...left), Math.min(...right)]);
+}
+
+
+// ---------------------------------------------------------------- colours match the names
+
+check("colours: pigeon blood is red", coloursFromText("Pigeon blood blue dahlia"), ["red", "blue"]);
+check("colours: colour on its own is the multicolour set", coloursFromText("Colour palm"), ["red", "green", "blue", "gold", "purple"]);
+check("colours: 'strobe colours not listed' is not a colour", coloursFromText("strobe colours not listed"), []);
+check("tails: Red Green Blue Purple Tail", tailColoursFromText("49s Red Green Blue Purple Tail Gold Crown"), ["red", "green", "blue", "purple"]);
+check("tails: Blue Tail to Gold Willow", tailColoursFromText("42s Blue Tail to Gold Ti Willow and Blue Star"), ["blue"]);
+check("tails: Red Coconut Tail", tailColoursFromText("42s Red Coconut Tail to Crackling Willow and Red Strobe"), ["red"]);
+check("tails: no colour tail", tailColoursFromText("crackling tail to white strobe"), null);
+check("tails: a coconut tail is not a palm", burstFromText(withoutTails("Red Coconut Tail to Crackling Willow")), "crackle");
+check("tails: tail colours are not burst colours", coloursFromText(withoutTails("49s Red Green Blue Purple Tail Gold Crown")), ["gold"]);
+{
+  const look = (bursts: Burst[], colours: ColourName[], n: number) => Array.from({ length: n }, (_, j) => cakeShotLook({ bursts, colours }, j)).map((l) => `${l.burst}:${l.colours.join("/")}`);
+  check("cake look: willow-type shots take gold, the others the other colours (any order)", look(["willow", "peony"], ["blue", "gold"], 4), ["willow:gold", "peony:blue", "willow:gold", "peony:blue"]);
+  check("cake look: time rain gold, colour strobe cycles", look(["timerain", "strobe"], ["gold", "red", "green", "blue"], 6), ["timerain:gold", "strobe:red", "timerain:gold", "strobe:green", "timerain:gold", "strobe:blue"]);
+  check("cake look: white strobe, red and blue peonies", look(["peony", "strobe"], ["red", "white", "blue"], 4), ["peony:red", "strobe:white", "peony:blue", "strobe:white"]);
+  check("cake look: one burst cycles all colours", look(["peony"], ["red", "white", "blue"], 4), ["peony:red", "peony:white", "peony:blue", "peony:red"]);
+  check("cake look: an all-gold list is left alone", look(["willow", "peony"], ["gold"], 2), ["willow:gold", "peony:gold"]);
+}
+{
+  const lib: Library = {
+    ...exampleLib,
+    inventory: [
+      { id: "a", channel: 8, cue: 1, name: "Assorted (A1)", stock_id: "box", notes: "Over Gold Crown" },
+      { id: "b", channel: 8, cue: 2, name: "Assorted (A2-A3)", stock_id: "box", qty: 2 },
+      { id: "c", channel: 8, cue: 3, name: "Assorted", stock_id: "box", variant: "Green" },
+      { id: "d", channel: 8, cue: 4, name: "Assorted (A4)", stock_id: "box" },
+      { id: "e", channel: 8, cue: 5, name: "Crown", stock_id: "crown" },
+    ],
+    stock: [
+      { id: "box", name: "Assorted shells", category: "shell", per_pack: 3, variants: [{ name: "Red", colours: ["red"] }, { name: "Blue", colours: ["blue"] }, { name: "Green", colours: ["green"] }] },
+      { id: "crown", name: "49s Red Green Blue Purple Tail Gold Crown", category: "cake", shots: 49, rising: "tail", burst: "crown", colours: ["gold"] },
+    ],
+  };
+  const fx = (cue: number) => buildEffects([{ t: 0, channel: 8, cue }], lib)[0];
+  check("variants: dealt out in turn (cue 1 = first)", fx(1).colourNames, ["red"]);
+  check("variants: the next cue's two pieces are the next two", fx(2).shots.map((s) => s.colours[0]), ["#4f82ff", "#3dff6e"]);
+  check("variants: ...and the label names both", fx(2).label, "Assorted (A2-A3) (Blue · Green)");
+  check("variants: a cue that names its variant keeps it and does not count", [fx(3).colourNames, fx(4).colourNames], [["green"], ["red"]]);
+  ok("variants: dealt-out ones are marked assumed", fx(1).assumed.includes("variant") && !fx(3).assumed.includes("variant"));
+  ok("notes: the cue's notes ('Over Gold Crown') do not colour a stock item", !fx(1).colourNames.includes("gold"));
+  const crown = fx(5).shots;
+  check("tails: each shot's tail in the next tail colour, the crown gold", [crown.slice(0, 4).map((s) => s.tail), crown[0].colours], [["#ff3b2f", "#3dff6e", "#4f82ff", "#c46bff"], ["#ffbf3f"]]);
+}
+
+// ---------------------------------------------------------------- cakes fire from one point
+
+{
+  const lib: Library = {
+    ...exampleLib,
+    inventory: [
+      { id: "s", channel: 9, cue: 1, name: "I", stock_id: "s" },
+      { id: "f", channel: 9, cue: 2, name: "F", stock_id: "f" },
+      { id: "z", channel: 9, cue: 3, name: "Z", stock_id: "z" },
+      { id: "v", channel: 9, cue: 4, name: "V", stock_id: "v" },
+      { id: "q", channel: 9, cue: 5, name: "Q", stock_id: "q", qty: 4 },
+    ],
+    stock: [
+      { id: "s", name: "Straight", category: "cake", shots: 24, pattern: "straight" },
+      { id: "f", name: "Fan", category: "cake", shots: 24, pattern: "fan" },
+      { id: "z", name: "Zip", category: "cake", shots: 24, pattern: "zipper" },
+      { id: "v", name: "Vee", category: "cake", shots: 24, pattern: "v" },
+      { id: "q", name: "Shell", category: "shell", calibre_mm: 44 },
+    ],
+  };
+  const fx = (cue: number) => buildEffects([{ t: 0, channel: 9, cue }], lib)[0];
+  const offs = (cue: number) => fx(cue).shots.map((s) => s.bx - s.x);
+  const span = (a: number[]) => Math.max(...a) - Math.min(...a);
+  for (const cue of [1, 2, 3, 4]) ok(`cake pattern ${cue}: every shot launches from the cake's one spot`, fx(cue).shots.every((s) => s.x === fx(cue).x));
+  ok("cake straight: breaks straight above, scatter under 1% of the width", span(offs(1)) <= STRAIGHT_SCATTER + 1e-9, span(offs(1)));
+  const fan = offs(2);
+  ok("cake fan: sweeps left to right within +/-FAN_HALF", fan.slice(0, 8).every((v, i) => i === 0 || v > fan[i - 1]) && Math.max(...fan.map(Math.abs)) <= FAN_HALF + 0.003, fan.slice(0, 8));
+  const zip = offs(3);
+  ok("cake zipper: alternates left and right within +/-FAN_HALF", zip.slice(0, 8).every((v, i) => (i % 2 ? v > 0 : v < 0)) && Math.max(...zip.map(Math.abs)) <= FAN_HALF + 0.003, zip.slice(0, 8));
+  const vee = offs(4);
+  ok("cake v: two fixed angles", vee.every((v, i) => Math.abs(Math.abs(v) - V_HALF) < 0.003 && (i % 2 ? v > 0 : v < 0)), vee.slice(0, 4));
+  check("cakeShotOffset: unknown pattern reads as straight (the parser gives straight)", Math.abs(cakeShotOffset("straight", 5, 0.5)), 0);
+  // the climb is a straight line from the cake to the break (no sideways hook near the top)
+  const e = fx(2);
+  const shot = e.shots[0];
+  const { ctx, log } = fakeCtx();
+  drawFrame(ctx, [{ ...e, shots: [shot] }], Math.round((shot.launchCs + shot.burstCs) / 2), 1000, 800, { labels: false });
+  const pts = log
+    .map((c) => /^(?:arc|fillRect)\(([-\d.]+),([-\d.]+),([-\d.]+)(?:,([-\d.]+))?/.exec(c))
+    .filter((m): m is RegExpExecArray => !!m)
+    .map((m) => (m[0].startsWith("arc") ? [Number(m[1]), Number(m[2])] : [Number(m[1]) + Number(m[3]) / 2, Number(m[2]) + Number(m[4]) / 2]));
+  const [gx, gy] = [shot.x * 1000, Math.round(800 * 0.88)];
+  const dir = [(shot.bx - shot.x) * 1000, -shot.height * (Math.round(800 * 0.88) - 800 * 0.04)];
+  // the shell's trail is the last few dots drawn (the sky's stars come first)
+  const trail = pts.slice(-6);
+  const off = trail.map(([px, py]) => Math.abs((px - gx) * dir[1] - (py - gy) * dir[0]) / Math.hypot(dir[0], dir[1]));
+  ok("cake fan: the rising trail lies on the straight line from the cake to the break", trail.length === 6 && Math.max(...off) < 1, { trail, off });
+  const q = fx(5).shots;
+  ok("shells: 4 pieces on one cue launch from tubes side by side, each straight up, within 4% of the width", q.every((s) => Math.abs(s.bx - s.x) <= STRAIGHT_SCATTER) && span(q.map((s) => s.x)) <= 0.04 + 1e-9, q.map((s) => [s.x, s.bx]));
 }
 
 // ---------------------------------------------------------------- renderer: new kinds draw

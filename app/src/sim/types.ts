@@ -48,6 +48,8 @@ export interface Shot {
   star?: boolean;
   /** The climb: a dim spark (absent / "none"), a bright tail, a crackling tail or a whistle. */
   rising?: Rising;
+  /** Colour of a tail / crackling tail / coconut tail (hex); absent: the plain gold tail. */
+  tail?: string;
   /**
    * A later break of a multi-break shell: it climbs from the previous
    * break's point (this height, 0-1) rather than from the ground, starting
