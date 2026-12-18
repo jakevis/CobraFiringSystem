@@ -206,3 +206,22 @@ export function formatSpan(cs: number): string {
   const whole = Math.round(s);
   return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`;
 }
+
+// ---------------------------------------------------------------- just fired
+
+/** How long the just-fired group flashes (ms), unless the next one fires first. */
+export const JUST_FIRED_FLASH_MS = 5000;
+
+/**
+ * Whether the just-fired group still flashes, like the remote's own light for
+ * the cue that has just fired. `agoCs`: how long ago it fired on the remote's
+ * clock (null when not known, e.g. after a STEP); `seenMs`: how long the app
+ * has shown it as just fired. Flashes for 5 s, by the remote's clock when
+ * known (so opening the screen mid-show does not flash an old event) and by
+ * the app's clock too (so a pause does not flash forever). The next event
+ * firing ends it, as it becomes the just-fired one.
+ */
+export function justFiredFlashing(agoCs: number | null, seenMs: number): boolean {
+  if (agoCs !== null && agoCs * 10 >= JUST_FIRED_FLASH_MS) return false;
+  return seenMs >= 0 && seenMs < JUST_FIRED_FLASH_MS;
+}

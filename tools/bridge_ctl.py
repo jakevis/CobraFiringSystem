@@ -51,7 +51,10 @@ Usage:
     watch [SECONDS]                        read-only capture (sends nothing): every new frame of the bridge's
                                            frame log (repeated 0x30/0x41/0x45 skipped) and every change of the
                                            remote mode, fired and fired_cues lines, polled every 0.5 s (default 60 s)
-    play SCRIPT [--row N] [--paused]       0x78 play script 0-254 from row N (default 0)
+    play SCRIPT [--row N] [--paused]       0x78 play script 0-254 from row N (default 0). Only for a start
+                                           from a chosen row: on 6.1.9 row 0 skipped the first event. A
+                                           start from the beginning is 0x68, the control command
+                                           {"cmd":"play_legacy","script":S,"paused":false} (what the app sends)
     pause / resume / step                  0x69 / 0x70 / 0x64
     jump-time T                            0x72 jump to time T 0-1000000 (raw BE32; unit unverified)
     jump-event SCRIPT ROW                  0x73 jump script to CSV row ROW (fw 6.1 form)

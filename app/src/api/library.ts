@@ -11,6 +11,8 @@
  *   POST /api/drive/start    {"restart":false}: be a USB drive at the next power-up
  *   POST /api/drive/start?reboot_remote=1  {}: send the remote reboot (0x24), restart into drive mode
  *                            at once; the remote reloads the CSV and is back in about 30 s
+ *   POST /api/drive/start?reboot_remote=1  {"restart":false}: refused (400) by firmware that can do
+ *                            the above, so the app asks this first; older firmware only arms
  *   POST /api/drive/stop     clears a pending arm
  *   GET  /api/drive/csv      the stored file; 404 if none
  *   GET  /api/drive          `drive` line, then `drive_session` or `drive_last`
@@ -189,6 +191,26 @@ export class LibraryClient {
     // Firmware that ignores ?reboot_remote=1 answers without "reboot_remote": true.
     const ok = res.status === 200 && v.ok === true && v.reboot_remote === true;
     return { ok, error: ok ? null : res.status === 200 && v.ok === true ? "this bridge firmware cannot reboot the remote into drive mode" : errorText(v, res.status) };
+  }
+
+  /**
+   * Can this firmware restart the remote into drive mode? Asked without restarting anything:
+   * `?reboot_remote=1` with `{"restart":false}` is refused (400 bad_option, "reboot_remote needs a
+   * restart") by firmware that has it, before anything is stored. Firmware without it ignores the
+   * query and only arms drive mode for the next power-up: `armed`, which is what the manual send
+   * flow does anyway.
+   */
+  async probeRebootRemote(): Promise<{ kind: "supported" } | { kind: "armed" } | { kind: "error"; error: string }> {
+    const res = await this.req(
+      "/api/drive/start?reboot_remote=1",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ restart: false }) },
+      WRITE_MS,
+    );
+    if (res.status === 404) throw LibraryClient.notSupported("/api/drive/start");
+    const v = safeJson(await res.text());
+    if (res.status === 400 && v.error === "bad_option" && typeof v.detail === "string" && v.detail.includes("reboot_remote")) return { kind: "supported" };
+    if (res.status === 200 && v.ok === true && v.reboot_remote !== true) return { kind: "armed" };
+    return { kind: "error", error: errorText(v, res.status) };
   }
 
   async stopDrive(): Promise<{ ok: boolean; error: string | null }> {

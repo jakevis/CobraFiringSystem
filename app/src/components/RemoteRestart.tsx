@@ -4,7 +4,8 @@
  * only when the bridge's stored CSV holds the remote's current scripts,
  * two taps to confirm, then progress and "Remote back after N s".
  *
- * Progress: sent -> the bridge restarts into drive mode and the remote
+ * Progress (`advanceRestart` in lib/remoteRestart.ts, shared with Send to
+ * remote): sent -> the bridge restarts into drive mode and the remote
  * reloads its show (status gone, or USB not open) -> the bridge is back in
  * bridge mode with the remote open, having restarted since the request (its
  * uptime is shorter than the time since).
@@ -16,41 +17,14 @@ import { LibraryClient } from "../api/library";
 import { useBridge } from "../hooks/useBridge";
 import { useNow } from "../hooks/useNow";
 import { useScripts } from "../hooks/useScripts";
-import { checkRestart, RestartCheck } from "../lib/remoteRestart";
+import { advanceRestart, checkRestart, RemoteRestart, RestartCheck } from "../lib/remoteRestart";
 import { STALE_MS } from "../lib/safety";
 import { COLORS, SPACE, TYPE } from "../theme";
 import { RemoteIcon } from "./icons";
 import { ConfirmButton } from "./ui";
 
-type RemoteRestart =
-  | { phase: "sending" }
-  | { phase: "waiting"; at: number }
-  | { phase: "offline"; at: number }
-  | { phase: "back"; at: number; backAt: number }
-  | { phase: "late"; at: number }
-  | { phase: "failed"; why: string };
-
 export const RESTART_CONFIRM =
   "Resets the remote's lights and fired cues. The remote restarts and reloads its show from the bridge; back in about 30 s.";
-const RESTART_LATE_MS = 90000; // verified at about 26-30 s; the drive gives up after 180 s
-
-interface RestartSeen {
-  /** A status received recently. */
-  fresh: boolean;
-  usb: string | null;
-  upMs: number | null;
-  receivedAt: number | null;
-}
-
-function advanceRestart(r: RemoteRestart | null, seen: RestartSeen, now: number): RemoteRestart | null {
-  if (!r || r.phase === "sending" || r.phase === "back" || r.phase === "failed") return r;
-  const restarted =
-    seen.fresh && seen.usb === "open" && seen.upMs !== null && seen.receivedAt !== null && seen.upMs + 500 < seen.receivedAt - r.at;
-  if (restarted) return { phase: "back", at: r.at, backAt: seen.receivedAt ?? now };
-  if (r.phase === "waiting" && (!seen.fresh || seen.usb !== "open")) return { phase: "offline", at: r.at };
-  if (r.phase !== "late" && now - r.at > RESTART_LATE_MS) return { phase: "late", at: r.at };
-  return r;
-}
 
 function restartLine(r: RemoteRestart, now: number, scripts: number | null): { text: string; tone: string } {
   switch (r.phase) {

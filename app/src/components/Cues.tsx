@@ -71,7 +71,7 @@ const CELL_BG: Record<CueState, string> = {
 };
 
 /** Opacity pulse while `on` (static with reduced motion). */
-function Pulse({ on, children, style }: { on: boolean; children?: ReactNode; style?: object }) {
+export function Pulse({ on, children, style }: { on: boolean; children?: ReactNode; style?: object }) {
   const reduced = useReducedMotion();
   const [v] = useState(() => new Animated.Value(1));
   useEffect(() => {

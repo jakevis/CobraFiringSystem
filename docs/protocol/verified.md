@@ -246,6 +246,19 @@ All with the remote in TEST, sent through the bridge.
 
 - **Play and stop work.** `78 00 00 00 00 00` started script 0 and `71 71`
   stopped it. In TEST the remote runs the script but nothing fires.
+- **Start from the beginning with 0x68, not 0x78 (2026-12-18, 6.1.9, in
+  TEST, through the bridge).** `78 00 00 00 00 00 78` (0x78, row 0) on
+  script 0 skipped the first event (time 0) and fired the second at once;
+  the run was 5 s shorter than the script (the elapsed clock started at the
+  second event's time). The same script started from the remote's own
+  trigger button fired its first event correctly. `68 00 00 68` (0x68, the
+  bridge's `play_legacy`) on the same script (events at 0, 5 and 10 s)
+  recorded the first event (channel 0 cue 1) as fired at once; the 0x46
+  progress then read elapsed 2.13 s with next event index 1, and 7.33 s
+  with next event index 2: the clock starts at 0 and nothing is skipped.
+  `71 71` stopped it. The bridge's `show` line reads `running:true,
+  script:0` after `play_legacy` just as after `play`. So 0x78 is only for a
+  start from a chosen row; the app sends 0x68 for a plain start.
 - **Script progress frame 0x46.** While a script runs the remote sends an
   unrequested 19-byte frame about every 100 ms:
 

@@ -7,6 +7,11 @@
  * but nothing fires. ARMED: "Hold to play" (red): it fires. Both are
  * hold-to-confirm and sent once. Pause / Resume whenever a script runs.
  *
+ * While it runs, orange marks the next event; red marks the one that has
+ * just fired, flashing for up to 5 s (until the next fires), then steady as
+ * "Last fired", like the remote's own light for its last fired cue. With
+ * reduced motion it gets a steady white outline instead of flashing.
+ *
  * What has fired and what is next comes from lib/showProgress (pure). The
  * events are the bridge's; when it sends none (older firmware) the library
  * scene with the script's name is used and the screen says so.
@@ -22,6 +27,7 @@ import { formatScriptTime, scriptLengthCs, showView } from "../api/scripts";
 import type { EventMsg } from "../api/types";
 import { ScrollHostContext, useScrollHost, useScrollHostContext } from "../components/AutoScroll";
 import { FireBanner } from "../components/BridgeBits";
+import { Pulse } from "../components/Cues";
 import { HoldButton } from "../components/HoldButton";
 import { FiredIcon, RehearseIcon, ScriptIcon, StopIcon } from "../components/icons";
 import { RestartRemoteButton, RestartRemoteLine, useRemoteRestart } from "../components/RemoteRestart";
@@ -30,7 +36,9 @@ import { Button, Chip, EmptyState, Section, SectionBlock } from "../components/u
 import { useBridge } from "../hooks/useBridge";
 import { useCommand } from "../hooks/useCommand";
 import { useLayout } from "../hooks/useLayout";
+import { useJustFiredFlash } from "../hooks/useJustFired";
 import { useLibrary } from "../hooks/useLibrary";
+import { useReducedMotion } from "../hooks/useReducedMotion";
 import { showsWithScene, showView as libShowView } from "../library/model";
 import { useNow } from "../hooks/useNow";
 import { useScripts } from "../hooks/useScripts";
@@ -70,12 +78,16 @@ function NowNext({
   test,
   inventory,
   compact,
+  flashing,
 }: {
   prog: ShowProgress;
   test: boolean;
   inventory: readonly InventoryItem[];
   compact?: boolean;
+  /** The just-fired group is still flashing (else it is steady, "Last fired"). */
+  flashing: boolean;
 }) {
+  const reduced = useReducedMotion();
   const { justFired: last, next } = prog;
   const lastWhere = last ? groupWhere(last, inventory) : null;
   const nextWhere = next ? groupWhere(next, inventory) : null;
@@ -90,15 +102,16 @@ function NowNext({
         ? `in ${formatSpan(prog.nextInCs)}`
         : null;
   // In TEST the remote runs the timeline but nothing fires.
-  const lastHead = test ? "Just passed" : "Just fired";
+  const lastHead = !last || flashing ? (test ? "Just passed" : "Just fired") : test ? "Last passed" : "Last fired";
   return (
     <View style={[styles.nowNext, compact && styles.nowNextCompact]}>
       <View
-        style={[styles.nnCard, compact && styles.nnCardCompact]}
+        style={[styles.nnCard, compact && styles.nnCardCompact, last && styles.nnCardLast, last && flashing && reduced && styles.outlineStrong]}
         accessible
         accessibilityLabel={last ? `${lastHead}: ${groupTitle(last, inventory)}${lastMeta ? `, ${lastMeta}` : ""}` : `${lastHead}: nothing yet`}
       >
-        <Text style={styles.nnHead}>{lastHead}</Text>
+        {last ? <Pulse on={flashing} style={[StyleSheet.absoluteFill, styles.lastFill]} /> : null}
+        <Text style={[styles.nnHead, last && { color: COLORS.firedText }]}>{lastHead}</Text>
         <Text style={[styles.nnTitle, compact && styles.nnTitleCompact, !last && styles.nnNone]} numberOfLines={compact ? 1 : 2}>
           {last ? groupTitle(last, inventory) : "Nothing yet"}
         </Text>
@@ -147,6 +160,7 @@ function Transport({
   source,
   inventory,
   compact,
+  flashing,
 }: {
   script: Script;
   view: ShowView | null;
@@ -159,6 +173,8 @@ function Transport({
   inventory: readonly InventoryItem[];
   /** Pinned on a phone: the clock beside the state chip, smaller cards. */
   compact?: boolean;
+  /** The just-fired group is still flashing. */
+  flashing: boolean;
 }) {
   const lengthCs = scriptLengthCs(script);
   const c = modeColors(view ? mode : null);
@@ -213,12 +229,14 @@ function Transport({
           ? groups.map((g, i) =>
               // Ticks on the script's own clock: only before the first STEP.
               g.time === null || g.segment > 0 ? null : (
-                <View
+                <Pulse
                   key={g.key}
+                  on={flashing && prog?.justFired?.key === g.key}
                   style={[
                     styles.tick,
                     { left: `${Math.min(99.5, (g.time / lengthCs) * 100)}%` },
                     prog?.phases[i] === "past" && { backgroundColor: COLORS.white, opacity: 0.8 },
+                    prog?.justFired?.key === g.key && styles.tickLast,
                     prog?.phases[i] === "next" && styles.tickNext,
                   ]}
                 />
@@ -226,7 +244,7 @@ function Transport({
             )
           : null}
       </View>
-      {view && prog && groups.length ? <NowNext prog={prog} test={mode !== "live"} inventory={inventory} compact={compact} /> : null}
+      {view && prog && groups.length ? <NowNext prog={prog} test={mode !== "live"} inventory={inventory} compact={compact} flashing={flashing} /> : null}
       {status ? (
         <Text style={styles.nextLine} numberOfLines={2}>
           {status}
@@ -240,6 +258,8 @@ function Transport({
 function GroupRow({
   group,
   phase,
+  last,
+  test,
   dueLabel,
   firedIcon,
   tablet,
@@ -248,6 +268,10 @@ function GroupRow({
 }: {
   group: CueGroup;
   phase: GroupPhase;
+  /** The group that has just fired: flashing (up to 5 s) or steady, else null. */
+  last: "flash" | "steady" | null;
+  /** TEST: nothing fires ("passed" rather than "fired"). */
+  test: boolean;
   dueLabel: string | null;
   firedIcon: boolean;
   tablet: boolean;
@@ -258,15 +282,26 @@ function GroupRow({
     `${i === 0 ? (group.step ? "STEP" : `${formatScriptTime(group.time)}${group.segment > 0 ? " after the STEP" : ""}`) : "same time"}, channel ${e.channel ?? "?"}, cue ${e.cues.join(", ")}${
       eventName(e, inventory) ? `, ${eventName(e, inventory)}` : ""
     }`;
+  const reduced = useReducedMotion();
+  const lastWord = last === "flash" ? (test ? "Just passed" : "Just fired") : last ? (test ? "Last passed" : "Last fired") : null;
   return (
     <View
       ref={rowRef}
-      style={[styles.event, phase === "next" && styles.eventNext, phase === "past" && styles.eventPast]}
+      style={[
+        styles.event,
+        phase === "next" && styles.eventNext,
+        phase === "past" && !last && styles.eventPast,
+        last && styles.eventLast,
+        last === "flash" && reduced && styles.outlineStrong,
+      ]}
       accessible
-      accessibilityLabel={`${phase === "past" ? "Done: " : phase === "next" ? "Next: " : ""}${group.events.map(label).join("; ")}${dueLabel ? `, ${dueLabel}` : ""}`}
+      accessibilityLabel={`${lastWord ? `${lastWord}: ` : phase === "past" ? "Done: " : phase === "next" ? "Next: " : ""}${group.events.map(label).join("; ")}${dueLabel ? `, ${dueLabel}` : ""}`}
     >
+      {last ? <Pulse on={last === "flash"} style={[StyleSheet.absoluteFill, styles.lastFill]} /> : null}
       <View style={styles.markCol}>
-        {phase === "past" ? (
+        {last ? (
+          test ? <Ionicons name="checkmark-circle" size={20} color={COLORS.firedText} /> : <FiredIcon size={20} color={COLORS.firedText} />
+        ) : phase === "past" ? (
           firedIcon ? <FiredIcon size={20} color={COLORS.fired} /> : <Ionicons name="checkmark-circle" size={20} color={COLORS.text3} />
         ) : phase === "next" ? (
           <Ionicons name="radio-button-on" size={20} color={COLORS.accent} />
@@ -298,6 +333,7 @@ function GroupRow({
         })}
       </View>
       {dueLabel ? <Text style={styles.due}>{dueLabel}</Text> : null}
+      {lastWord ? <Text style={styles.lastTag}>{lastWord}</Text> : null}
     </View>
   );
 }
@@ -362,6 +398,8 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
   const elapsedKnown = status?.show?.elapsed_cs !== null && status?.show?.elapsed_cs !== undefined;
   const prog = view ? showProgress(groups, elapsedKnown ? view.elapsedCs : null, view.nextIndex) : null;
   const nextKey = prog?.next?.key ?? null;
+  const lastKey = prog?.justFired?.key ?? null;
+  const flashing = useJustFiredFlash(lastKey, prog?.justFiredAgoCs ?? null, now);
 
   // Keep the next event in view while the script runs.
   useEffect(() => {
@@ -444,6 +482,8 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
             key={g.key}
             group={g}
             phase={phase}
+            last={g.key === lastKey ? (flashing ? "flash" : "steady") : null}
+            test={wordMode !== "live"}
             dueLabel={dueLabel}
             firedIcon={wordMode === "live" && view !== null}
             tablet={tablet}
@@ -489,6 +529,7 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
         source={source}
         inventory={inventory}
         compact={pinned}
+        flashing={flashing}
       />
       </View>
 
@@ -596,6 +637,7 @@ const styles = StyleSheet.create({
   trackFill: { position: "absolute", left: 0, top: 0, bottom: 0, borderRadius: 7 },
   tick: { position: "absolute", top: 3, bottom: 3, width: 2, marginLeft: -1, backgroundColor: COLORS.text3, borderRadius: 1 },
   tickNext: { backgroundColor: COLORS.accent, width: 4, marginLeft: -2, top: 0, bottom: 0 },
+  tickLast: { backgroundColor: COLORS.firedText, opacity: 1, width: 4, marginLeft: -2, top: 0, bottom: 0 },
   nextLine: { ...TYPE.callout, color: COLORS.text2, ...TYPE.num },
   nowNext: { flexDirection: "row", flexWrap: "wrap", gap: SPACE.sm },
   nowNextCompact: { flexWrap: "nowrap" },
@@ -628,6 +670,11 @@ const styles = StyleSheet.create({
     borderColor: "transparent",
   },
   nnCardNext: { backgroundColor: COLORS.accentTint, borderColor: `${COLORS.accent}55` },
+  nnCardLast: { borderColor: `${COLORS.fired}aa`, overflow: "hidden" },
+  /** Behind the just-fired card / row: pulses while it flashes, steady after. */
+  lastFill: { backgroundColor: COLORS.firedTint },
+  /** Reduced motion: a steady strong outline instead of flashing. */
+  outlineStrong: { borderWidth: 2, borderColor: COLORS.white },
   nnHeadRow: { flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: SPACE.sm },
   nnHead: { ...TYPE.overline, color: COLORS.text3 },
   nnCount: { ...TYPE.headline, color: COLORS.accent, fontWeight: "800", ...TYPE.num, flexShrink: 1 },
@@ -663,6 +710,15 @@ const styles = StyleSheet.create({
   event: { flexDirection: "row", alignItems: "center", gap: SPACE.md, minHeight: 48, paddingVertical: SPACE.xs },
   eventPast: { opacity: 0.55 },
   eventNext: { backgroundColor: COLORS.accentTint, marginHorizontal: -SPACE.lg, paddingHorizontal: SPACE.lg },
+  eventLast: {
+    marginHorizontal: -SPACE.lg,
+    paddingLeft: SPACE.lg - 4, // the bar takes its place: the row's text stays in line
+    paddingRight: SPACE.lg,
+    borderLeftWidth: 4,
+    borderLeftColor: COLORS.fired,
+    overflow: "hidden",
+  },
+  lastTag: { ...TYPE.caption, color: COLORS.firedText, fontWeight: "800" },
   markCol: { width: 22, alignItems: "center" },
   time: { ...TYPE.headline, color: COLORS.text, ...TYPE.num, width: 84 },
   timeSame: { color: COLORS.text3 },

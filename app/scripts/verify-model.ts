@@ -12,6 +12,7 @@ import {
   fireCommand,
   moduleModeCommand,
   playCommand,
+  playFromRowCommand,
   remoteChannelCommand,
   stopCommand,
 } from "../src/api/commands";
@@ -233,7 +234,11 @@ check(
 );
 throws("module mode bad volts", () => moduleModeCommand(2, true, "13"));
 throws("module mode module 65534", () => moduleModeCommand(65534, false, "9"));
-check("play body", encodeCommand(playCommand(0)), '{"cmd":"play","script":0,"row":0,"paused":false}');
+// A start from the beginning is 0x68 (play_legacy): 0x78 row 0 skipped the first event on 6.1.9.
+check("play from the start body", encodeCommand(playCommand(0)), '{"cmd":"play_legacy","script":0,"paused":false}');
+check("play from row body", encodeCommand(playFromRowCommand(1, 3)), '{"cmd":"play","script":1,"row":3,"paused":false}');
+check("describe play", [describeCommand(playCommand(2)), describeCommand(playFromRowCommand(2, 5))], ["play script 2", "play script 2 from row 5"]);
+throws("play script 100", () => playCommand(100));
 check("describe fire", describeCommand(fireCommand(2, [1, 18])), "fire channel 2 cues 1,18");
 
 // ---------------------------------------------------------------- replies, scripts, address

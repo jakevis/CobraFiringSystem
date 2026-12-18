@@ -6,6 +6,9 @@
  *   npm run mock-bridge -- --old-firmware  # no /api/scripts, no `fired` lines
  *   npm run mock-bridge -- --no-events     # /api/scripts without `event` lines (bridge firmware before
  *                                          # the per-script event store: the app falls back to the library)
+ *   npm run mock-bridge -- --cable direct  # remote straight on the bridge's port (default: behind a hub)
+ *   npm run mock-bridge -- --cable direct --never-back   # a drive-route reboot never brings the remote back
+ *   npm run mock-bridge -- --no-reboot-remote            # drive firmware that ignores ?reboot_remote=1
  *
  * Serves the bridge's HTTP API (firmware/README.md, "HTTP API" and "Control")
  * with realistic lines: an 18R2 on firmware 6.1.9r in TEST, a 36M with banks
@@ -26,11 +29,17 @@
  * - reboot_remote: the remote drops off USB for 13 s, then is back with its
  *   fired cues cleared and its scripts kept;
  * - module_mode changes the module 2 s after the reply;
- * - play runs the script: a `show` line reports elapsed time and the next
- *   event, and each event's cues are marked fired when its time comes
+ * - play_legacy (0x68, a start from the beginning, what the app sends) runs
+ *   the script from its first event: a `show` line reports elapsed time and
+ *   the next event, and each event's cues are marked fired when its time comes
  *   (with the same rule as fire: remote ARMED and a module on the event's
  *   channel keyed to ARM). pause/resume hold and continue the clock, stop
  *   ends the run, and the run ends by itself after the last event;
+ * - play (0x78, "play from row") mimics what the remote did on 6.1.9 with
+ *   row 0 (2026-12-18): it skips the event at the given row and starts at
+ *   the next one, fired at once, with the clock starting at that event's
+ *   time. Here `row` is taken as the event's index in the script (0 = first);
+ *   what the remote does with other rows is not yet known;
  * - POST /api/restart answers, then the mock is unreachable for 3 s and
  *   comes back with up_ms from 0 (fired cues and any run are cleared).
  *
@@ -40,6 +49,9 @@
  *   POST /mock/arm     {"armed":true}
  *   POST /mock/key     {"module":2,"key":"ARM"}
  *   POST /mock/usb     {"open":false}     (remote unplugged: no remote, no modules)
+ *   POST /mock/cable   {"cable":"direct"} (remote straight on the bridge, `usbdev` parent 0;
+ *                                          "hub": behind a hub, the default; `c` on stdin toggles)
+ *   POST /mock/never-back {"on":true}     (a drive-route reboot leaves the remote off USB)
  *   POST /mock/down    {"seconds":10}     (requests hang, as if out of range)
  *   POST /mock/reset
  *   POST /api/restart  (as the real bridge: reply, then 3 s unreachable)
@@ -57,7 +69,12 @@
  * GET /api/drive, enough for the app's send flow (`l` on stdin = /mock/load).
  * GET /api/drive/csv returns the stored file; POST /api/drive/start?reboot_remote=1
  * plays the Restart remote sequence (bridge down 8 s, drive mode, the remote
- * reloads the CSV, bridge down 4 s, remote open at about 27 s).
+ * reloads the CSV, bridge down 4 s, remote open at about 27 s). Behind a hub
+ * or with --never-back the remote does not come back (it stays off USB, as on
+ * the bench) and nothing is loaded. With {"restart":false} the query is
+ * refused (400 bad_option), as the real firmware does; the app asks that first.
+ * `usbdev` lines follow the cabling: a hub (class 9) and the remote with
+ * parent 1, or the remote alone with parent 0; no remote line while unplugged.
  */
 import { createServer, IncomingMessage, ServerResponse } from "node:http";
 import * as readline from "node:readline";
@@ -73,6 +90,13 @@ const opt = (name: string, def: string) => {
 const PORT = Number(opt("--port", process.env.PORT ?? "8787"));
 const OLD_FIRMWARE = flag("--old-firmware");
 const NO_EVENTS = flag("--no-events");
+// How the remote is cabled (its `usbdev` line): "hub" (behind a USB hub, the bench setup) or "direct"
+// (straight on the bridge's port, parent 0). POST /mock/cable {"cable":"direct"} or `c` changes it.
+let cable: "hub" | "direct" = opt("--cable", "hub") === "direct" ? "direct" : "hub";
+// After a drive-route remote reboot the remote never comes back (stays off USB): the app's timeout path.
+let neverBack = flag("--never-back");
+// Drive firmware without ?reboot_remote=1: the query is ignored (only {"restart":false} arms).
+const NO_REBOOT_REMOTE = flag("--no-reboot-remote") || OLD_FIRMWARE;
 
 // ---------------------------------------------------------------- state
 
@@ -237,6 +261,23 @@ function markFired(ch: number, cues: number[], why: string, src: "app" | "remote
   } else {
     console.log(`[mock] ${why}: channel ${ch} cues ${cues.join(",")} recorded, nothing fires (no module key in ARM on the channel)`);
   }
+}
+
+/** Starts a run of `script` at event index `first` (earlier events count as done; the clock starts at its time). */
+function startShow(script: MockScript, first: number, paused: boolean) {
+  const now = Date.now();
+  const at = Math.min(first, script.events.length);
+  show = {
+    script: script.id,
+    startedAt: now,
+    baseMs: at > 0 && at < script.events.length ? script.events[at].time_cs * 10 : 0,
+    pausedAt: paused ? now : null,
+    heldAt: null,
+    done: at,
+    updatedAt: now,
+  };
+  console.log(`[mock] script ${script.id} playing${at > 0 ? ` from event ${at}` : ""}${paused ? " (paused)" : ""}`);
+  tickShow(); // an event at the start time fires at once
 }
 
 /** Fires the events whose time has come; ends the run after the last one. */
@@ -491,36 +532,39 @@ function statusText(): string {
     });
   }
   out += line({ t: "modules_end", n: shown.length, ids: shown.map((m) => m.id) });
-  out += line({
-    t: "usbdev",
-    addr: 1,
-    vid: "1A40",
-    pid: "0101",
-    class: 9,
-    speed: "full",
-    parent: 0,
-    port: 1,
-    ifaces: [9],
-    n_if: 1,
-    mfr: "",
-    product: "USB 2.0 Hub",
-    cobra: false,
-  });
-  out += line({
-    t: "usbdev",
-    addr: 2,
-    vid: "2504",
-    pid: "0300",
-    class: 2,
-    speed: "full",
-    parent: 1,
-    port: 4,
-    ifaces: [2, 10],
-    n_if: 2,
-    mfr: "COBRA FIRING SYSTEMS",
-    product: "COBRA 18R2",
-    cobra: true,
-  });
+  // The USB bus as cabled (--cable / POST /mock/cable): the hub stays listed with the remote off it.
+  if (cable === "hub")
+    out += line({
+      t: "usbdev",
+      addr: 1,
+      vid: "1A40",
+      pid: "0101",
+      class: 9,
+      speed: "full",
+      parent: 0,
+      port: 1,
+      ifaces: [9],
+      n_if: 1,
+      mfr: "",
+      product: "USB 2.0 Hub",
+      cobra: false,
+    });
+  if (usbOpen)
+    out += line({
+      t: "usbdev",
+      addr: cable === "hub" ? 2 : 1,
+      vid: "2504",
+      pid: "0300",
+      class: 2,
+      speed: "full",
+      parent: cable === "hub" ? 1 : 0,
+      port: cable === "hub" ? 4 : 0,
+      ifaces: [2, 10],
+      n_if: 2,
+      mfr: "COBRA FIRING SYSTEMS",
+      product: "COBRA 18R2",
+      cobra: true,
+    });
   if (!OLD_FIRMWARE) {
     // Field names as in the brief for the firmware's `show` line; `paused` is mock-only.
     out += line(
@@ -608,6 +652,7 @@ const KEYS: Record<string, string[]> = {
   refresh: [],
   // being added to the firmware now; accepted here so the app can be tried
   play: ["script", "row", "paused"],
+  play_legacy: ["script", "paused"],
   pause: [],
   resume: [],
   step: [],
@@ -650,7 +695,7 @@ function handleControl(raw: string, src: string): Reply {
   if (typeof cmd !== "string") return refuse(400, "missing_field", "cmd is missing", null);
   const keys = KEYS[cmd];
   if (!keys) return refuse(400, "unknown_cmd", `unknown command ${cmd}`, cmd);
-  if (OLD_FIRMWARE && ["play", "pause", "resume", "step", "fired", "fired_walk", "scripts", "reboot_remote", "clear_scripts"].includes(cmd)) {
+  if (OLD_FIRMWARE && ["play", "play_legacy", "pause", "resume", "step", "fired", "fired_walk", "scripts", "reboot_remote", "clear_scripts"].includes(cmd)) {
     return refuse(400, "unknown_cmd", `unknown command ${cmd}`, cmd);
   }
   for (const k of Object.keys(r)) if (k !== "cmd" && !keys.includes(k)) return refuse(400, "unknown_key", `key ${k}`, cmd);
@@ -733,27 +778,22 @@ function handleControl(raw: string, src: string): Reply {
       if (r.mode === "test") remote.mode = "TEST";
       return sent(cmd, `mode ${r.mode === "arm" ? "ARM" : "TEST"}`, [r.mode === "arm" ? 0x22 : 0x21], src);
     }
+    case "play_legacy": {
+      // 0x68: a start from the beginning, the first event at time 0.
+      if (!isInt(r.script, 0, 99)) return refuse(400, "out_of_range", "script 0-99", cmd);
+      if (typeof r.paused !== "boolean") return refuse(400, "wrong_type", "paused is a boolean", cmd);
+      const script = SCRIPTS.find((x) => x.id === r.script);
+      if (script) startShow(script, 0, r.paused);
+      return sent(cmd, `play script ${r.script}`, [0x68, r.script, r.paused ? 1 : 0], src);
+    }
     case "play": {
+      // 0x78 "play from row": as the remote did on 6.1.9 with row 0, the event at the row is skipped and
+      // the run starts at the next one, fired at once (the clock starts at its time).
       if (!isInt(r.script, 0, 99) || !isInt(r.row, 0, 65535)) return refuse(400, "out_of_range", "script 0-99, row", cmd);
       if (typeof r.paused !== "boolean") return refuse(400, "wrong_type", "paused is a boolean", cmd);
       const script = SCRIPTS.find((x) => x.id === r.script);
-      if (script) {
-        // Start at the given row (0 = from the top): earlier events count as done.
-        const row = r.row as number;
-        const first = row === 0 ? 0 : Math.max(0, script.events.findIndex((e) => e.row >= row));
-        const now = Date.now();
-        show = {
-          script: script.id,
-          startedAt: now,
-          baseMs: first > 0 ? script.events[first].time_cs * 10 : 0,
-          pausedAt: r.paused ? now : null,
-          heldAt: null,
-          done: first,
-          updatedAt: now,
-        };
-        console.log(`[mock] script ${script.id} playing${r.paused ? " (paused)" : ""}`);
-      }
-      return sent(cmd, `play script ${r.script} row ${r.row}`, [0x78, 0, r.script, r.row >> 8, r.row & 0xff, r.paused ? 1 : 0], src);
+      if (script) startShow(script, (r.row as number) + 1, r.paused);
+      return sent(cmd, `play script ${r.script} row ${r.row}`, [0x78, r.script, r.paused ? 1 : 0, r.row >> 8, r.row & 0xff, 0], src);
     }
     case "pause":
       if (show && show.pausedAt === null) show.pausedAt = Date.now();
@@ -799,6 +839,10 @@ function setUsb(open: boolean) {
   usbOpen = open;
   if (!open) show = null;
   console.log(`[mock] remote ${open ? "plugged in" : "unplugged"}`);
+}
+function setCable(c: "hub" | "direct") {
+  cable = c;
+  console.log(`[mock] remote cabled ${c === "direct" ? "straight to the bridge" : "behind the hub"}`);
 }
 function resetMock() {
   modules = initialModules();
@@ -951,12 +995,22 @@ const server = createServer(async (req, res) => {
     } catch {
       return send(res, 400, JSON.stringify({ ok: false, error: "bad_json" }), "application/json");
     }
+    const rebootRemote = !NO_REBOOT_REMOTE && url.searchParams.get("reboot_remote") === "1";
+    // As drive.c: checked before anything is stored (the app asks this to learn the firmware can do it).
+    if (rebootRemote && opts.restart === false)
+      return send(res, 400, JSON.stringify({ ok: false, error: "bad_option", detail: "reboot_remote needs a restart" }), "application/json");
     if (!drive.csv) return send(res, 409, JSON.stringify({ ok: false, error: "no_csv", detail: "upload a CSV first" }), "application/json");
-    if (opts.restart !== false && url.searchParams.get("reboot_remote") === "1") {
+    const cfg = { layout: "fat32_mbr", size_mb: 64, cluster: 512, names: "lfn", readonly: false, timeout_s: 300, leave_when_done: true, done_grace_s: 5, wifi_delay_s: 0, exit: "hard" };
+    if (opts.restart !== false && rebootRemote) {
       // Restart remote, the drive way: 0x24, the bridge restarts into drive mode (down 8 s, then up with
       // the remote off USB), the remote reloads the CSV, the bridge restarts back (down 4 s) and opens it.
+      // Behind a hub (or with --never-back) the remote stays off USB, as seen on the bench: nothing is loaded.
       const csv = drive.csv;
-      console.log("[mock] drive start with reboot_remote: 0x24, restarting into drive mode");
+      const comesBack = cable === "direct" && !neverBack;
+      drive.armed = false; // the arm record is taken at the restart
+      console.log(
+        `[mock] drive start with reboot_remote: 0x24, restarting into drive mode${comesBack ? "" : ` (the remote will NOT come back: ${cable === "hub" ? "behind a hub" : "--never-back"}; POST /mock/usb to plug it back)`}`,
+      );
       setTimeout(() => {
         setUsb(false);
         downUntil = Date.now() + 8000;
@@ -965,17 +1019,22 @@ const server = createServer(async (req, res) => {
         clearSession("boot");
       }, 200);
       setTimeout(() => {
-        SCRIPTS = scriptsFromCsv(csv);
-        drive.last = { t: "drive_last", live: false, session: drive.seq, exit: "host_gone", enumerated: true, mounts: 1, file_read: true };
-        console.log(`[mock] the remote reloaded ${SCRIPTS.length} script(s); bridge restarting back into bridge mode`);
+        if (comesBack) {
+          SCRIPTS = scriptsFromCsv(csv);
+          drive.last = { t: "drive_last", live: false, session: drive.seq, exit: "host_gone", enumerated: true, mounts: 1, file_read: true };
+          console.log(`[mock] the remote reloaded ${SCRIPTS.length} script(s); bridge restarting back into bridge mode`);
+        } else {
+          drive.last = { t: "drive_last", live: false, session: drive.seq, exit: "timeout", enumerated: false, mounts: 0, file_read: false };
+          console.log("[mock] no USB host came: the drive timed out (mock: after 14 s); bridge restarting back into bridge mode");
+        }
         downUntil = Date.now() + 4000;
         boot = Date.now() + 4000;
       }, 22000);
-      setTimeout(() => setUsb(true), 27000);
+      if (comesBack) setTimeout(() => setUsb(true), 27000);
       return send(
         res,
         200,
-        JSON.stringify({ ok: true, armed: true, restarting: true, reboot_remote: true, csv_bytes: Buffer.byteLength(csv) }),
+        JSON.stringify({ ok: true, armed: true, restarting: true, reboot_remote: true, cfg, csv_bytes: Buffer.byteLength(csv) }),
         "application/json",
       );
     }
@@ -984,7 +1043,9 @@ const server = createServer(async (req, res) => {
     }
     drive.armed = true;
     console.log("[mock] drive mode armed for the next power-up (POST /mock/load or `l` to simulate the remote loading it)");
-    return send(res, 200, JSON.stringify({ ok: true, armed: true, restarting: false, csv_bytes: Buffer.byteLength(drive.csv) }), "application/json");
+    const reply: Record<string, unknown> = { ok: true, armed: true, restarting: false, cfg, csv_bytes: Buffer.byteLength(drive.csv) };
+    if (!NO_REBOOT_REMOTE) reply.reboot_remote = false;
+    return send(res, 200, JSON.stringify(reply), "application/json");
   }
   if (req.method === "GET" && path === "/api/drive/csv") {
     if (!drive.csv) return send(res, 404, JSON.stringify({ ok: false, error: "no_csv" }), "application/json");
@@ -1008,7 +1069,7 @@ const server = createServer(async (req, res) => {
     return send(
       res,
       200,
-      JSON.stringify({ remote, usbOpen, modules: modules.map((m) => ({ id: m.id, key: m.key, channel: m.channel })), show, downUntil }),
+      JSON.stringify({ remote, usbOpen, cable, neverBack, modules: modules.map((m) => ({ id: m.id, key: m.key, channel: m.channel })), show, downUntil }),
       "application/json",
     );
   }
@@ -1022,6 +1083,11 @@ const server = createServer(async (req, res) => {
     if (path === "/mock/arm") setArmed(body.armed !== false);
     else if (path === "/mock/key") setKey(Number(body.module ?? 2), body.key === "TEST" ? "TEST" : "ARM");
     else if (path === "/mock/usb") setUsb(body.open !== false);
+    else if (path === "/mock/cable") setCable(body.cable === "direct" ? "direct" : "hub");
+    else if (path === "/mock/never-back") {
+      neverBack = body.on !== false;
+      console.log(`[mock] after a drive-route reboot the remote ${neverBack ? "never comes back" : "comes back"}`);
+    }
     else if (path === "/mock/down") downUntil = Date.now() + Number(body.seconds ?? 10) * 1000;
     else if (path === "/mock/reset") resetMock();
     else if (path === "/mock/load") {
@@ -1036,7 +1102,8 @@ const server = createServer(async (req, res) => {
 
 server.listen(PORT, () => {
   console.log(`Mock Cobra bridge on http://localhost:${PORT}${OLD_FIRMWARE ? " (old firmware: no scripts, no fired lines)" : ""}`);
-  console.log("Keys: a = toggle ARMED, k = toggle 18M key, u = unplug/replug remote, d = drop for 10 s, r = reset, l = remote loads the drive CSV, w = wipe the library store, q = quit");
+  console.log(`Remote cabled ${cable === "direct" ? "straight to the bridge" : "behind a hub"}${neverBack ? "; after a reboot it never comes back" : ""}${NO_REBOOT_REMOTE ? "; drive start ignores ?reboot_remote=1" : ""}`);
+  console.log("Keys: a = toggle ARMED, k = toggle 18M key, u = unplug/replug remote, c = cable hub/direct, d = drop for 10 s, r = reset, l = remote loads the drive CSV, w = wipe the library store, q = quit");
 });
 
 if (process.stdin.isTTY) {
@@ -1045,6 +1112,7 @@ if (process.stdin.isTTY) {
     const k = l.trim();
     if (k === "a") setArmed(remote.mode !== "ARMED");
     else if (k === "u") setUsb(!usbOpen);
+    else if (k === "c") setCable(cable === "hub" ? "direct" : "hub");
     else if (k === "k") setKey(2, modules.find((m) => m.id === 2)?.key === "ARM" ? "TEST" : "ARM");
     else if (k === "d") {
       downUntil = Date.now() + 10000;

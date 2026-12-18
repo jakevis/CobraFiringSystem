@@ -49,6 +49,8 @@ export const COLORS = {
   firedText: "#ff8a80",
   firedCell: "#b3261e",
   firing: "#ff4d40",
+  /** Background of the event that has just fired (script timeline, run cards). */
+  firedTint: "rgba(216,53,43,0.22)",
 
   warning: "#ffb020",
   warningText: "#ffc95c",

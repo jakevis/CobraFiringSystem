@@ -641,9 +641,12 @@ rejects these messages when not armed is **unknown**.
   - Play sends 104 (always with paused = 0), then 115 to position at the
     selected event.
   - Quick-fire scripts send 104 directly.
+- **Gen 2 on firmware 610 and later:** a plain start from the beginning
+  still sends 104; 120 is used only when a row was chosen.
 - **Example:** script 0, not paused: `68 00 00 68`.
 - **Gen 1:** same layout. It always plays this way.
-- **Confidence:** code, bytecode.
+- **Confidence:** code, bytecode; verified on 6.1.9 (2026-12-18): starts
+  at the first event, clock from 0 (verified.md).
 
 ### 120 (0x78) Play script from row
 
@@ -656,8 +659,13 @@ rejects these messages when not armed is **unknown**.
   | 3-4 | row index | big-endian |
   | 5 | event type | always 0 |
 
-- **When the app sends it:** Gen 2 on fw >= 610, replacing the 104+115
-  pair.
+- **When the app sends it:** Gen 2 on fw >= 610, only when the operator
+  picked a row to start from (it replaces the 104+115 pair used for that
+  on older firmware). A plain start from the beginning sends 104 on every
+  firmware, not 120.
+- **Seen on 6.1.9 (2026-12-18):** row 0 skipped the script's first event
+  and fired the second at once (see verified.md). It appears to start at
+  the event after the given row; only row 0 has been tried.
 - **Example:** script 1, row 0: `78 01 00 00 00 00 79`.
 - **Gen 1:** not present.
 - **Confidence:** code, bytecode. Nonzero event-type values are

@@ -11,7 +11,8 @@
  *   remote" and "Cancel the load". On the show page and on Status.
  * - `useLoadCheck` and `LoadCheckResult`: "Check the remote" (did the remote
  *   read the file; does what it holds match the show), used by the card and
- *   the send sheet.
+ *   the send sheet, which also runs it by itself once a remote it restarted
+ *   is back (screens/ShowEditor.tsx).
  * - `RemoteHoldsLine`: on the show page, whether the remote holds this show,
  *   from the scripts list the app already reads.
  */
@@ -180,8 +181,11 @@ export function useLoadCheck() {
   );
 }
 
-/** The answer to "Check the remote". `scenes` null: the show is not known here, only the drive record is shown. */
-export function LoadCheckResult({ scenes, result, showName }: { scenes: Scene[] | null; result: LoadCheck; showName?: string }) {
+/**
+ * The answer to "Check the remote". `scenes` null: the show is not known here, only the drive record is
+ * shown. `auto`: the bridge restarted the remote to load it (no steps were done by hand).
+ */
+export function LoadCheckResult({ scenes, result, showName, auto }: { scenes: Scene[] | null; result: LoadCheck; showName?: string; auto?: boolean }) {
   const it = showName ? `"${showName}"` : "this show";
   const scripts = useScripts();
   const onRemote = scripts.scripts;
@@ -222,7 +226,9 @@ export function LoadCheckResult({ scenes, result, showName }: { scenes: Scene[] 
             </Text>
           ))}
           <Text style={styles.small}>
-            Changed the show since sending? Send it again. Otherwise the remote did not load the file (cue lights red, or not switched off and on with the cable on it): do the steps again.
+            {auto
+              ? "Changed the show since sending? Send it again. Otherwise the remote did not load the file (its cue lights show red if the file failed): send it again."
+              : "Changed the show since sending? Send it again. Otherwise the remote did not load the file (cue lights red, or not switched off and on with the cable on it): do the steps again."}
           </Text>
         </View>
       ) : null}

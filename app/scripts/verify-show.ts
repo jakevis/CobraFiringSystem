@@ -11,6 +11,7 @@ import {
   groupEvents,
   groupTitle,
   groupWhere,
+  justFiredFlashing,
   sceneForScript,
   showProgress,
   timelineFromScene,
@@ -152,6 +153,14 @@ check("scene: events in time order with notes", tl.map((e) => [e.index, e.time, 
 
 check("span: seconds", [formatSpan(0), formatSpan(470), formatSpan(5940), formatSpan(5999)], ["0.0 s", "4.7 s", "59.4 s", "1:00"]);
 check("span: minutes", formatSpan(6500), "1:05");
+
+// ---------------------------------------------------------------- just fired flashes
+
+check("just fired: flashes when fresh", justFiredFlashing(0, 0), true);
+check("just fired: still at 4.9 s", justFiredFlashing(490, 4900), true);
+check("just fired: steady at 5 s by the remote's clock", justFiredFlashing(500, 100), false);
+check("just fired: steady after 5 s on screen (paused)", justFiredFlashing(120, 5000), false);
+check("just fired: no remote clock, the app's decides", [justFiredFlashing(null, 1000), justFiredFlashing(null, 6000)], [true, false]);
 
 console.log(`verify-show: ${pass} passed, ${fail} failed`);
 if (fail) process.exit(1);

@@ -5,7 +5,7 @@
  *
  * Phones: a slim run bar sits above the tabs, on every tab, while a script
  * runs or the remote is ARMED: the mode, the running script and its time,
- * and STOP. Tap it (not STOP) to open the running script. Not shown on Fire
+ * what has just fired (red while it is fresh, up to 5 s), and STOP. Tap it (not STOP) to open the running script. Not shown on Fire
  * and on a script's page, which pin their own STOP and mode.
  */
 import Ionicons from "@expo/vector-icons/Ionicons";
@@ -23,9 +23,11 @@ import { useScripts } from "../hooks/useScripts";
 import { AnyIcon, Glyph, Tap } from "../components/ui";
 import { useBridge } from "../hooks/useBridge";
 import { RAIL_WIDTH, SIDEBAR_WIDTH, useLayout } from "../hooks/useLayout";
+import { useJustFiredFlash } from "../hooks/useJustFired";
 import { useNow } from "../hooks/useNow";
 import { haptics } from "../lib/haptics";
 import { STALE_MS } from "../lib/safety";
+import { groupEvents, groupTitle, showProgress } from "../lib/showProgress";
 import { COLORS, HAIRLINE, RADIUS, SPACE, TYPE } from "../theme";
 
 /** Routes shown in the navigation, in order, with [selected, unselected] icons. */
@@ -70,6 +72,14 @@ function RunBar({ status, stale, now, onOpenScript }: { status: BridgeStatus; st
 
   const view = script ? showView(script, show, status.receivedAt, now) : null;
   const elapsed = view ? view.elapsedCs : (show?.elapsed_cs ?? null);
+  const groups = script ? groupEvents(script.timeline) : [];
+  const prog = view && groups.length ? showProgress(groups, show?.elapsed_cs != null ? view.elapsedCs : null, view.nextIndex) : null;
+  const last = prog?.justFired ?? null;
+  const flashing = useJustFiredFlash(last?.key ?? null, prog?.justFiredAgoCs ?? null, now);
+  const test = status.remote?.mode !== "ARMED";
+  const firedText = last
+    ? `${flashing ? "Just" : "Last"} ${test ? "passed" : "fired"}: ${groupTitle(last, [])}`
+    : null;
   const name = script ? script.name || `Script ${script.id}` : id !== null ? `Script #${id}` : null;
   const title = running ? name : "Nothing running";
   const line = running
@@ -82,7 +92,7 @@ function RunBar({ status, stale, now, onOpenScript }: { status: BridgeStatus; st
         disabled={id === null}
         onPress={() => id !== null && onOpenScript(id)}
         accessibilityRole={id !== null ? "button" : undefined}
-        accessibilityLabel={`${title}, ${line}`}
+        accessibilityLabel={`${title}, ${line}${firedText ? `, ${firedText}` : ""}`}
         accessibilityHint={id !== null ? "Opens the running script" : undefined}
         pressedStyle={{ opacity: 0.6 }}
       >
@@ -94,6 +104,11 @@ function RunBar({ status, stale, now, onOpenScript }: { status: BridgeStatus; st
           <Text style={[styles.runLine, show?.paused && running && { color: COLORS.warningText }]} numberOfLines={1}>
             {line}
           </Text>
+          {firedText ? (
+            <Text style={[styles.runLine, flashing && styles.runFiredNow]} numberOfLines={1}>
+              {firedText}
+            </Text>
+          ) : null}
         </View>
         {id !== null ? <Ionicons name="chevron-forward" size={18} color={COLORS.text3} /> : null}
       </Tap>
@@ -227,6 +242,7 @@ const styles = StyleSheet.create({
   runTexts: { flex: 1, minWidth: 0 },
   runTitle: { ...TYPE.callout, color: COLORS.text, fontWeight: "700" },
   runLine: { ...TYPE.caption, color: COLORS.text2, ...TYPE.num },
+  runFiredNow: { color: COLORS.firedText, fontWeight: "800" },
   bottomItem: { flex: 1, height: TAB_BAR_HEIGHT, alignItems: "center", justifyContent: "center", gap: 3 },
   bottomLabel: { fontSize: 11, lineHeight: 13, fontWeight: "600" },
   side: {

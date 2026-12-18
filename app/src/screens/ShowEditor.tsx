@@ -1,15 +1,23 @@
 /**
  * One show: a name and an ordered set of scenes, the checks, and "Send to
- * remote": upload the file to the bridge, arm drive mode for the next
- * power-up, then the person moves the cable and switches the remote off and
- * on (numbered steps), and the app checks what the remote now holds. The
- * page is the show's hub: whether the remote holds it, a load still waiting
- * for the remote, its cue map, its wiring and a new scene in it.
+ * remote". Send uploads the file to the bridge and checks the size it
+ * stored. Then, the way `sendRoute` (lib/remoteRestart.ts) picks:
+ * - remote answering and cabled straight to the bridge: one press. The
+ *   bridge restarts the remote into drive mode (`?reboot_remote=1`, after
+ *   asking whether its firmware can), the remote reads the file and comes
+ *   back, and the app checks what it holds, with the steps on screen and a
+ *   note after 90 s;
+ * - remote on the hub, not answering, or older firmware: arm drive mode for
+ *   the next power-up and list the steps at the remote (move the cable,
+ *   switch it off and on), with one line saying why;
+ * - remote ARMED or a script running: not sent, say what to do first.
+ * The page is the show's hub: whether the remote holds it, a load still
+ * waiting for the remote, its cue map, its wiring and a new scene in it.
  */
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { NavigationProp, useNavigation } from "@react-navigation/native";
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 
 import { formatScriptTime } from "../api/scripts";
@@ -20,12 +28,15 @@ import { AnyIcon, Button, Chip, ConfirmButton, EmptyState, Glyph, IconButton, Se
 import { useBridge } from "../hooks/useBridge";
 import { useLayout } from "../hooks/useLayout";
 import { useLibrary } from "../hooks/useLibrary";
+import { useNow } from "../hooks/useNow";
 import { showCheck, textProblem, triggerKey } from "../library/checks";
 import { showCsv, showScenes } from "../library/csv";
 import { freeTriggerButton, newId, removeShow, Scene, sceneLengthCs, setScene, setShow, Show, showView, triggerLabel } from "../library/model";
 import { sceneKey, showKey } from "../library/sync";
 import type { LibraryStackParamList } from "../navigation/LibraryStack";
 import type { RootTabParamList } from "../navigation/RootTabs";
+import { advanceRestart, MANUAL_OLD_FIRMWARE, RemoteRestart, sendRoute, utf8Bytes } from "../lib/remoteRestart";
+import { STALE_MS } from "../lib/safety";
 import { SimPreviewModal } from "./SimPreview";
 import { COLORS, RADIUS, SPACE, TYPE } from "../theme";
 
@@ -35,32 +46,108 @@ type Stage =
   | { kind: "confirm" }
   | { kind: "working"; what: string }
   | { kind: "failed"; error: string }
-  | { kind: "steps"; bytes: number | null; warnings: string[] }
-  | { kind: "checked"; result: LoadCheck }
+  /** Manual: armed for the next power-up; a person does the steps. `why`: why it is not automatic. */
+  | { kind: "steps"; bytes: number | null; warnings: string[]; why: string | null }
+  /** Automatic: the bridge is restarting the remote into drive mode; `checking` once it is back. */
+  | {
+      kind: "restarting";
+      bytes: number | null;
+      warnings: string[];
+      /** The furthest step reached (AUTO_STEPS index): progress never steps back. */
+      step: number;
+      /** The remote's return (backAt) the automatic check is set for, once it is back. */
+      checkFor: number | null;
+      checking: string | null;
+    }
+  | { kind: "checked"; result: LoadCheck; auto: boolean }
   | { kind: "cancelled" };
+
+/** After the remote is back, give the bridge a moment to read its scripts before checking. */
+const CHECK_AFTER_BACK_MS = 3000;
+
+const AUTO_STEPS = ["File stored on the bridge", "Remote restarting and reading the file", "Waiting for the remote to come back", "Checking what the remote holds"];
+
+/** The automatic load's progress as numbered steps: done ones ticked, the current one with its seconds. */
+function AutoSteps({ current, detail }: { current: number; detail: string | null }) {
+  return (
+    <>
+      {AUTO_STEPS.map((label, i) => {
+        const done = i < current;
+        const active = i === current;
+        return (
+          <View key={i} style={styles.step} accessibilityState={{ selected: active }}>
+            <View style={[styles.stepNum, !done && !active && styles.stepNumTodo]}>
+              {done ? <Ionicons name="checkmark" size={18} color={COLORS.black} /> : <Text style={styles.stepNumText}>{i + 1}</Text>}
+            </View>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text style={[styles.stepText, !done && !active && { color: COLORS.text3 }, active && { fontWeight: "700" }]}>{label}</Text>
+              {active && detail ? <Text style={styles.small}>{detail}</Text> : null}
+            </View>
+          </View>
+        );
+      })}
+    </>
+  );
+}
 
 function SendSheet({ show, onClose }: { show: Show; onClose: () => void }) {
   const { lib, client } = useLibrary();
-  const { updateSettings } = useBridge();
+  const { updateSettings, state } = useBridge();
   const drive = useDrive(false);
   const checkLoad = useLoadCheck();
+  const now = useNow(500);
   const [stage, setStage] = useState<Stage>({ kind: "confirm" });
+  const [restart, setRestart] = useState<RemoteRestart | null>(null);
   const scenes = showScenes(lib, show);
   const csv = showCsv(lib, show);
+  const s = state.status;
+  const fresh = s !== null && now - s.receivedAt <= STALE_MS;
+  const route = sendRoute(
+    s && {
+      fresh,
+      usb: s.bridge?.usb ?? null,
+      mode: s.remote?.mode ?? null,
+      running: s.show?.running === true,
+      usbDevices: s.usbDevices,
+    },
+  );
 
   const upload = async () => {
+    // Decided at the press, from the latest status (the confirm text shows the same).
+    const way = route;
+    if (way.kind === "refused") return;
+    setRestart(null);
     try {
       setStage({ kind: "working", what: "Uploading the file to the bridge" });
       const up = await client.uploadCsv(csv);
       if (!up.ok) return setStage({ kind: "failed", error: `The bridge refused the file: ${up.error ?? "error"}` });
+      const want = utf8Bytes(csv);
+      if (up.bytes !== null && up.bytes !== want)
+        return setStage({ kind: "failed", error: `The bridge stored ${up.bytes} bytes of the ${want}-byte file. Nothing was loaded. Try again.` });
       // The file on the bridge is this show's now, armed or not.
       updateSettings({ driveShowId: show.id });
+      if (way.kind === "restart") {
+        setStage({ kind: "working", what: "Asking the bridge whether it can restart the remote" });
+        const probe = await client.probeRebootRemote();
+        if (probe.kind === "armed") {
+          // Older firmware: the question itself armed drive mode for the next power-up, as the manual way does.
+          drive.markArmed();
+          void drive.refresh(true);
+          return setStage({ kind: "steps", bytes: up.bytes, warnings: up.warnings, why: MANUAL_OLD_FIRMWARE });
+        }
+        if (probe.kind === "error") return setStage({ kind: "failed", error: `The file is on the bridge, but it could not restart the remote: ${probe.error}` });
+        setStage({ kind: "working", what: "Restarting the remote" });
+        const reply = await client.restartRemoteViaDrive();
+        if (!reply.ok) return setStage({ kind: "failed", error: `The file is on the bridge, but it could not restart the remote: ${reply.error ?? "error"}` });
+        setRestart({ phase: "waiting", at: Date.now() });
+        return setStage({ kind: "restarting", bytes: up.bytes, warnings: up.warnings, step: 1, checkFor: null, checking: null });
+      }
       setStage({ kind: "working", what: "Getting the bridge ready to be a USB drive" });
       const arm = await client.armDrive();
       if (!arm.ok) return setStage({ kind: "failed", error: `The file is on the bridge, but drive mode could not be armed: ${arm.error ?? "error"}` });
       drive.markArmed();
       void drive.refresh(true);
-      setStage({ kind: "steps", bytes: up.bytes, warnings: up.warnings });
+      setStage({ kind: "steps", bytes: up.bytes, warnings: up.warnings, why: way.why });
     } catch (e) {
       setStage({ kind: "failed", error: e instanceof Error ? e.message : String(e) });
     }
@@ -78,33 +165,77 @@ function SendSheet({ show, onClose }: { show: Show; onClose: () => void }) {
     }
   };
 
-  const checkRemote = async () => {
-    const result = await checkLoad((what) => setStage({ kind: "working", what }));
-    setStage({ kind: "checked", result });
+  const checkRemote = async (auto = false) => {
+    const result = await checkLoad((what) =>
+      setStage((st) => (st.kind === "restarting" ? { ...st, checking: what } : { kind: "working", what })),
+    );
+    setStage({ kind: "checked", result, auto });
   };
+
+  // Follow the restart from the status the app polls (as Restart remote does), worked out while rendering.
+  const advanced = advanceRestart(
+    restart,
+    { fresh, usb: s?.bridge?.usb ?? null, upMs: s?.bridge?.up_ms ?? null, receivedAt: s?.receivedAt ?? null },
+    now,
+  );
+  if (advanced !== restart) setRestart(advanced);
+  // Once the remote is back (and the steps are still on screen), check what it holds, a moment later.
+  if (restart?.phase === "back" && stage.kind === "restarting" && stage.checkFor === null && stage.checking === null)
+    setStage({ ...stage, step: 3, checkFor: restart.backAt, checking: "Waiting for the bridge to read the remote's scripts" });
+  const checkFor = stage.kind === "restarting" ? stage.checkFor : null;
+  useEffect(() => {
+    if (checkFor === null) return;
+    const t = setTimeout(() => {
+      void drive.refresh(true);
+      void checkRemote(true);
+    }, CHECK_AFTER_BACK_MS);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per return of the remote
+  }, [checkFor]);
 
   let body: React.ReactNode;
   let footer: React.ReactNode;
+  const sceneCount = `${scenes.length} scene${scenes.length === 1 ? "" : "s"}`;
   if (stage.kind === "confirm") {
     body = (
       <>
         <View style={styles.warnBox}>
           <Ionicons name="warning" size={22} color={COLORS.warningText} />
           <Text style={styles.warnText}>
-            This replaces every script on the remote with the {scenes.length} scene{scenes.length === 1 ? "" : "s"} of “{show.name}”.
+            {route.kind === "restart"
+              ? `This replaces every script on the remote with the ${sceneCount} of “${show.name}” and restarts the remote.`
+              : `This replaces every script on the remote with the ${sceneCount} of “${show.name}”.`}
           </Text>
         </View>
-        <Text style={styles.p}>
-          The app uploads the file to the bridge and sets it to be a USB drive the next time it powers up. Then you move one cable and switch the remote
-          off and on; the steps follow.
-        </Text>
-        <Text style={styles.small}>{csv.length} bytes, {scenes.reduce((n, s) => n + s.events.length, 0)} events.</Text>
+        {route.kind === "restart" ? (
+          <Text style={styles.p}>
+            The remote is cabled straight to the bridge, so the app does it all: the bridge stores the file and restarts the remote, the remote reads the file and is back in about 30 s, then the app checks what it holds.
+          </Text>
+        ) : route.kind === "manual" ? (
+          <>
+            <Text style={styles.warnLine}>{route.why}</Text>
+            <Text style={styles.p}>
+              The app uploads the file to the bridge and sets it to be a USB drive the next time it powers up. Then you move one cable and switch the remote
+              off and on; the steps follow.
+            </Text>
+          </>
+        ) : (
+          <View style={styles.msg}>
+            <Ionicons name="close-circle" size={18} color={COLORS.armedText} />
+            <Text style={styles.err}>{route.why}</Text>
+          </View>
+        )}
+        <Text style={styles.small}>{csv.length} bytes, {scenes.reduce((n, sc) => n + sc.events.length, 0)} events.</Text>
       </>
     );
     footer = (
       <View style={styles.footRow}>
         <Button label="Cancel" variant="plain" onPress={onClose} />
-        <Button label="Upload to the bridge" icon="cloud-upload-outline" variant="filled" onPress={upload} />
+        {route.kind === "restart" ? (
+          <Button label="Send and restart the remote" icon="paper-plane-outline" variant="filled" onPress={upload} />
+        ) : (
+          <Button label="Upload to the bridge" icon="cloud-upload-outline" variant="filled" onPress={upload} disabled={route.kind === "refused"} />
+        )}
       </View>
     );
   } else if (stage.kind === "working") {
@@ -115,12 +246,44 @@ function SendSheet({ show, onClose }: { show: Show; onClose: () => void }) {
     footer = (
       <View style={styles.footRow}>
         <Button label="Close" variant="plain" onPress={onClose} />
-        <Button label="Try again" icon="refresh" onPress={upload} />
+        <Button label="Try again" icon="refresh" onPress={() => setStage({ kind: "confirm" })} />
       </View>
     );
   } else if (stage.kind === "cancelled") {
     body = <EmptyState compact icon="close-circle-outline" title="Cancelled" message="The bridge will start normally. The scripts on the remote are unchanged." />;
     footer = <Button label="Close" onPress={onClose} />;
+  } else if (stage.kind === "restarting") {
+    const r = restart;
+    const secs = r && "at" in r ? Math.round((now - r.at) / 1000) : 0;
+    // Back from the restart but the remote not open yet: the bridge has answered since it restarted.
+    const bridgeBack = fresh && s?.bridge?.up_ms != null && r !== null && "at" in r && s.bridge.up_ms + 500 < s.receivedAt - r.at;
+    // Never steps back (the bridge answers once in drive mode, then restarts again into bridge mode).
+    const current = Math.max(stage.checking !== null ? 3 : bridgeBack ? 2 : 1, stage.step);
+    if (current !== stage.step) setStage({ ...stage, step: current });
+    body = (
+      <>
+        <AutoSteps current={current} detail={stage.checking ?? `${secs} s`} />
+        {stage.warnings.length ? <Text style={styles.small}>Bridge notes: {stage.warnings.join("; ")}</Text> : null}
+        {r?.phase === "late" ? (
+          <View style={styles.warnBox}>
+            <Ionicons name="alert-circle" size={22} color={COLORS.warningText} />
+            <Text style={styles.warnText}>
+              The remote is not back after 90 s. If the bridge is back but the remote is not, switch the remote off and on at its power button, then press Check the remote.
+            </Text>
+          </View>
+        ) : (
+          <Text style={styles.small}>Leave the remote alone while this runs. The app cannot reach the bridge for part of it.</Text>
+        )}
+      </>
+    );
+    footer =
+      r?.phase === "late" ? (
+        <View style={styles.footRow}>
+          <Button label="Close" variant="plain" onPress={onClose} />
+          <View style={{ flex: 1 }} />
+          <Button label="Check the remote" icon="checkmark-done" variant="filled" onPress={() => void checkRemote(true)} />
+        </View>
+      ) : null;
   } else if (stage.kind === "steps") {
     body = (
       <>
@@ -128,6 +291,7 @@ function SendSheet({ show, onClose }: { show: Show; onClose: () => void }) {
           <Ionicons name="checkmark-circle" size={22} color={COLORS.continuityText} />
           <Text style={styles.okText}>The file is on the bridge{stage.bytes !== null ? ` (${stage.bytes} bytes)` : ""}. Now, at the remote:</Text>
         </View>
+        {stage.why ? <Text style={styles.warnLine}>{stage.why}</Text> : null}
         {stage.warnings.length ? <Text style={styles.small}>Bridge notes: {stage.warnings.join("; ")}</Text> : null}
         <DriveSteps />
         <Text style={styles.small}>Closing this keeps the load waiting: the show page and Status show it until the remote has loaded it or it is cancelled.</Text>
@@ -137,16 +301,16 @@ function SendSheet({ show, onClose }: { show: Show; onClose: () => void }) {
       <View style={styles.footRow}>
         <ConfirmButton label="Cancel the load" confirmLabel="Tap to cancel" icon="close" onConfirm={cancel} />
         <View style={{ flex: 1 }} />
-        <Button label="Check the remote" icon="checkmark-done" variant="filled" onPress={checkRemote} />
+        <Button label="Check the remote" icon="checkmark-done" variant="filled" onPress={() => void checkRemote()} />
       </View>
     );
   } else {
-    body = <LoadCheckResult scenes={scenes} result={stage.result} />;
+    body = <LoadCheckResult scenes={scenes} result={stage.result} auto={stage.auto} />;
     footer = (
       <View style={styles.footRow}>
-        <Button label="Steps again" variant="plain" onPress={() => setStage({ kind: "steps", bytes: null, warnings: [] })} />
+        {stage.auto ? null : <Button label="Steps again" variant="plain" onPress={() => setStage({ kind: "steps", bytes: null, warnings: [], why: null })} />}
         <View style={{ flex: 1 }} />
-        <Button label="Check again" icon="refresh" onPress={checkRemote} />
+        <Button label="Check again" icon="refresh" onPress={() => void checkRemote(stage.auto)} />
         <Button label="Done" variant="filled" onPress={onClose} />
       </View>
     );
@@ -360,7 +524,7 @@ export function ShowEditorPanel({
               <Text style={styles.warnLine}>{w}</Text>
             </View>
           ))}
-          <Text style={styles.small}>Sending replaces every script on the remote. It needs a person at the remote to move a cable and switch it off and on.</Text>
+          <Text style={styles.small}>Sending replaces every script on the remote. With the remote cabled straight to the bridge the app restarts it to load the file; on the hub a person moves a cable and switches it off and on.</Text>
           <Button
             label={check.blockers.length ? "Fix the above to send" : "Send to remote"}
             icon="paper-plane-outline"
@@ -431,6 +595,7 @@ const styles = StyleSheet.create({
   okText: { ...TYPE.headline, color: COLORS.continuityText, flex: 1 },
   step: { flexDirection: "row", gap: SPACE.md, alignItems: "flex-start" },
   stepNum: { width: 28, height: 28, borderRadius: 14, backgroundColor: COLORS.accent, alignItems: "center", justifyContent: "center" },
+  stepNumTodo: { backgroundColor: COLORS.surface2 },
   stepNumText: { ...TYPE.headline, color: COLORS.black, fontWeight: "800" },
   stepText: { ...TYPE.body, color: COLORS.text, flex: 1, paddingTop: 3 },
   compare: { gap: SPACE.xs },

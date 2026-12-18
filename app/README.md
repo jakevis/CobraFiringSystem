@@ -169,8 +169,34 @@ ARMED). STOP is never dimmed, including when the status is out of date.
     scenes share a trigger channel and button, the show is empty, it has
     over 100 scenes or a scene is not valid; other findings are warnings.
     "Show the file" shows the CSV. **Send to remote** warns that it replaces
-    every script on the remote, uploads the file (`POST /api/drive/csv`),
-    arms drive mode for the next power-up (`POST /api/drive/start`
+    every script on the remote, uploads the file (`POST /api/drive/csv`) and
+    checks the bridge stored all of it (the `bytes` in the reply). Which way
+    it then loads is decided from the status (`sendRoute` in
+    `src/lib/remoteRestart.ts`) and said on the sheet before the press:
+    - *Remote ARMED, or a script running*: not sent ("The remote is ARMED.
+      Set it to TEST first, then send.").
+    - *Remote answering and cabled straight to the bridge* (its `usbdev`
+      line has `parent` 0 and no hub, class 9, is on the bus): one press,
+      "Send and restart the remote". The app asks whether the firmware can
+      restart the remote (`POST /api/drive/start?reboot_remote=1`
+      `{"restart":false}`, which such firmware refuses with 400 and older
+      firmware takes as a plain arm), then sends
+      `POST /api/drive/start?reboot_remote=1`: the bridge restarts the remote
+      into drive mode, the remote reads the file and is back in about 30 s
+      (the same route and progress tracking as Restart remote). Steps on
+      screen: "File stored on the bridge", "Remote restarting and reading
+      the file", "Waiting for the remote to come back", "Checking what the
+      remote holds"; then "Check the remote" runs by itself and the result
+      shows. After 90 s without the remote: "The remote is not back after
+      90 s. If the bridge is back but the remote is not, switch the remote
+      off and on at its power button, then press Check the remote." Never
+      behind a hub: there the remote can stay off USB until its power
+      button is pressed.
+    - *Otherwise* (on the hub, not answering, no `usbdev` lines, or older
+      firmware): the way below, with one line saying why, e.g. "The remote
+      is on the hub, so the bridge cannot restart it."
+
+    The manual way arms drive mode for the next power-up (`POST /api/drive/start`
     `{"restart":false}`), then lists the steps at the remote: remote off,
     bridge cable from the hub straight to the remote, remote on (lights
     circle while loading; all 18 green = loaded, all red = failed), then
@@ -351,7 +377,7 @@ moment, and is never resent on any path.
 ```
 cd app
 npm install
-npm test             # unit checks (parser, status model, can-fire rule, commands; library, CSV, sync; stock, import)
+npm test             # unit checks (parser, status model, can-fire rule, commands; library, CSV, sync; stock, import; send route)
 npm run typecheck
 npm run lint
 ```
@@ -363,6 +389,9 @@ npm run mock-bridge                       # http://localhost:8787
 npm run mock-bridge -- --armed --key-arm  # start ARMED, every module key in ARM
 npm run mock-bridge -- --old-firmware     # no /api/scripts, `fired` or `show` lines
 npm run mock-bridge -- --port 8788        # another port
+npm run mock-bridge -- --cable direct     # remote straight on the bridge (default: behind a hub)
+npm run mock-bridge -- --cable direct --never-back  # a send/restart never brings the remote back
+npm run mock-bridge -- --cable direct --no-reboot-remote  # firmware without ?reboot_remote=1
 ```
 
 It reports the device id `0123456789ab` (`MOCK_DEVICE=...` to change it) in
@@ -370,8 +399,8 @@ It reports the device id `0123456789ab` (`MOCK_DEVICE=...` to change it) in
 `/api/scripts`, `/api/frames`, `/api/version`,
 `/api/control/send`, `/api/restart`, the library (`/api/library`, in memory,
 with rev, `ETag`, `If-Match` and 409) and enough of drive mode for the send
-flow (`/api/drive/csv`, `/api/drive/start` with `"restart": false` only,
-`/api/drive/stop`, `/api/drive`), with an 18R2 in TEST, a 36M (banks A and B on channels
+flow (`/api/drive/csv`, `/api/drive/start` with `"restart": false` or
+`?reboot_remote=1`, `/api/drive/stop`, `/api/drive`), with an 18R2 in TEST, a 36M (banks A and B on channels
 0 and 1), an 18M on channel 2 with continuity on cue 1, and a 5-event
 script "BridgeTest". As on the real remote, `{"cmd":"mode","mode":"arm"}`
 is ignored and a fire in TEST is accepted but fires nothing. Type in its
@@ -381,6 +410,14 @@ over HTTP:
 `curl -X POST localhost:8787/mock/arm -d '{"armed":true}'`,
 `curl -X POST localhost:8787/mock/key -d '{"module":2,"key":"ARM"}'`,
 `curl -X POST localhost:8787/mock/usb -d '{"open":false}'`.
+The `usbdev` lines follow the cabling: `c` (or `POST /mock/cable
+{"cable":"direct"}` / `{"cable":"hub"}`) switches between the remote behind
+a hub and straight on the bridge; with the remote unplugged its line is
+gone. `?reboot_remote=1` plays the bridge's restart (down 8 s, drive mode,
+down 4 s, remote back at about 27 s holding the uploaded file's scripts)
+when the remote is direct; behind a hub, or after `POST /mock/never-back
+{"on":true}`, the remote stays off USB (as on the bench) until
+`/mock/usb {"open":true}`.
 `POST /mock/load` (or `l`) acts as the remote powering up with the bridge
 as its drive: the uploaded CSV becomes the script list. `POST
 /mock/library-touch` changes the library as another writer would (renames
@@ -671,6 +708,7 @@ scripts/verify-model.ts   unit checks (npm test)
 scripts/verify-library.ts library checks: CSV vs examples/cobra.csv, checks, rebase, engine,
                           device-id migration, wiped store
 scripts/verify-import.ts  stock, validation, paste import (and the examples/import fixtures)
+scripts/verify-send.ts    Send to remote: restart or manual (cabling, ARMED, old firmware), usbdev parsing
 ```
 
 ## Notes

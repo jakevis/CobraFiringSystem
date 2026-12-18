@@ -88,11 +88,21 @@ export interface ModulesEndMsg {
   ids: number[] | null;
 }
 
+/**
+ * One USB device the bridge's host stack has enumerated:
+ * {"t":"usbdev","addr":3,"vid":"2504","pid":"0300","class":2,"speed":"full","parent":0,"port":0,...,"cobra":true}.
+ * `parent` is the hub's address, 0 = the bridge's own port, null = unknown; a hub has class 9.
+ */
 export interface UsbDevMsg {
   t: "usbdev";
   addr: number | null;
   vid: string | null;
   pid: string | null;
+  /** bDeviceClass (9 = hub). */
+  class: number | null;
+  /** Address of the hub it hangs off; 0 = straight on the bridge's port; null = unknown or not sent. */
+  parent: number | null;
+  port: number | null;
   product: string | null;
   mfr: string | null;
   cobra: boolean;
