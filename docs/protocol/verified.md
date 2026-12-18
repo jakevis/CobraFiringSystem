@@ -272,6 +272,24 @@ All with the remote in TEST, sent through the bridge.
   like the next event index (`ffff` once the script has finished). The rest
   is not understood. Earlier notes listed 0x46 only as an unused host
   opcode.
+- **Pause at the remote (2026-12-18, 6.1.9, remote ARMED with the module
+  keys off, script started and paused with the remote's own buttons).**
+  While paused (about 20 s) the 0x46 frames kept coming (the bridge's
+  `show` line kept `running:true`, `age_ms` 10-80 and `count` rising) with
+  the elapsed time frozen: `elapsed_cs` read 6543 on every read, after
+  rising 6270 to 6543 while running; after resume it read 6582, 6892,
+  7222. The bridge's `remote` line, from the remote's status frame, as
+  observed (no meaning given to the bytes here):
+
+  | State | `mode_raw` | `status_hex` | `script` |
+  |---|---|---|---|
+  | running | 50 | `00 00 00 00 08 01 03 97` | started true, running true |
+  | paused | 18 | `00 00 00 00 09 01 01 76` | started true, running false |
+  | resumed | 50 | | started true, running true |
+
+  The bridge sends no `paused` field; the app works a pause out from these
+  (`app/src/lib/showPause.ts`). Whether the app's pause (0x69) and resume
+  (0x70) work on the remote is not yet tested.
 - **Fired-cue reads.** `6d ff` (walk from the start) returns a 14-byte 0x42
   whose byte 4 is `ff`: end of list, nothing recorded. A fire sent in TEST
   does not show up there: the walk always returns the end marker on 6.1.9.

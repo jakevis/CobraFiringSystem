@@ -63,6 +63,17 @@ export interface RemoteMsg {
   battery: number | null;
   status_hex: string | null;
   status_age_ms: number | null;
+  /** Script state from the remote's status frame (newer firmware), else null. */
+  script: RemoteScriptState | null;
+}
+
+/**
+ * `remote.script`: {"started":true,"running":false,...}. On 6.1.9 a paused
+ * script reads started true, running false (seen 2026-12-18).
+ */
+export interface RemoteScriptState {
+  started: boolean | null;
+  running: boolean | null;
 }
 
 export interface ModuleMsg {
@@ -165,7 +176,9 @@ export interface FiredSessionMsg {
 /**
  * Script playback on the remote (newer firmware):
  * {"t":"show","running":true,"script":0,"elapsed_cs":483,"next_event":3,"age_ms":40}.
- * Idle: running false, next_event null. `paused` is optional (the mock sends it).
+ * Idle: running false, next_event null. `count` is the number of 0x46 frames
+ * seen (keeps rising while paused). `paused` is optional: the real bridge does
+ * not send it (lib/showPause works it out); the mock can.
  */
 export interface ShowMsg {
   t: "show";
@@ -177,6 +190,8 @@ export interface ShowMsg {
   next_event: number | null;
   /** Age of this information at the bridge (ms). */
   age_ms: number | null;
+  /** 0x46 frames received so far; null when not sent. */
+  count?: number | null;
   paused: boolean | null;
 }
 

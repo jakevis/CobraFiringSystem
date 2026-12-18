@@ -22,6 +22,10 @@ export interface AppSettings {
   cueShowId: string | null;
   /** The show last uploaded with "Send to remote" (named on the "Load waiting for the remote" card). */
   driveShowId: string | null;
+  /** Live preview on the script page, phones (off until turned on). */
+  previewPhone: boolean;
+  /** Live preview on the script page, iPad and wide web windows (on until turned off). */
+  previewWide: boolean;
 }
 
 export const POLL_OPTIONS = [500, 1000, 2000, 5000] as const;
@@ -34,6 +38,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   units: "m",
   cueShowId: null,
   driveShowId: null,
+  previewPhone: false,
+  previewWide: true,
 };
 
 const KEY = "cobra-bridge.settings.v1";
@@ -69,6 +75,8 @@ export async function loadSettings(): Promise<AppSettings> {
         units: UNIT_OPTIONS.includes(v.units as Units) ? (v.units as Units) : DEFAULT_SETTINGS.units,
         cueShowId: typeof v.cueShowId === "string" ? v.cueShowId : null,
         driveShowId: typeof v.driveShowId === "string" ? v.driveShowId : null,
+        previewPhone: typeof v.previewPhone === "boolean" ? v.previewPhone : DEFAULT_SETTINGS.previewPhone,
+        previewWide: typeof v.previewWide === "boolean" ? v.previewWide : DEFAULT_SETTINGS.previewWide,
       };
     }
   } catch {

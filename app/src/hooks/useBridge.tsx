@@ -268,19 +268,29 @@ export function BridgeProvider({ children }: PropsWithChildren) {
     await pollOnceRef.current?.();
   }, []);
 
-  const logSend = useCallback(async (label: string, run: () => Promise<ControlReply>) => {
+  const logSend = useCallback(async (label: string, run: () => Promise<ControlReply>, onReply?: (reply: ControlReply) => void) => {
     const id = nextId.current++;
     setSent((prev) => [{ id, label, at: Date.now(), reply: null }, ...prev].slice(0, 20));
     // Exactly one request. No retry on any outcome.
     const reply = await run();
     setSent((prev) => prev.map((s) => (s.id === id ? { ...s, reply } : s)));
+    onReply?.(reply);
     // Show the effect sooner (a read, never a resend).
     void pollOnceRef.current?.();
     return reply;
   }, []);
 
   const send = useCallback(
-    (cmd: ControlCommand) => logSend(describeCommand(cmd), () => transport.sendControl(cmd)),
+    (cmd: ControlCommand) =>
+      logSend(
+        describeCommand(cmd),
+        () => transport.sendControl(cmd),
+        (reply) => {
+          // Show the state asked for until a status read agrees (max 3 s; lib/showPause).
+          if (reply.ok && (cmd.cmd === "pause" || cmd.cmd === "resume"))
+            dispatch({ type: "expect_show", paused: cmd.cmd === "pause", at: Date.now() });
+        },
+      ),
     [transport, logSend],
   );
 

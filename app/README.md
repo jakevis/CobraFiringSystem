@@ -124,6 +124,34 @@ ARMED). STOP is never dimmed, including when the status is out of date.
   script", the wording keeps the last known mode (a rehearsal stays
   REHEARSING and "Just passed", never "fired"), the clock and timeline dim,
   and STOP stays at full colour.
+  **Paused** (at the remote or from the app): PAUSED on the script, the
+  Scripts list and the run bar, the clock stands, "Next" says "Paused"
+  instead of a countdown, nothing flashes, and Resume is the button on
+  offer. The bridge sends no `paused`; `src/lib/showPause.ts` works it out
+  from the `show` line (elapsed standing still for 0.6 s while progress
+  frames keep coming) and the `remote` line (`script` started, not
+  running). After the app's Pause or Resume the new state shows at once,
+  until a status read agrees (at most 3 s).
+  **Preview** (live simulation): when the script matches a library show
+  (the whole show the remote holds, else this one scene in a show, by the
+  same comparison as "Check the remote"; `src/lib/livePreview.ts`), a
+  "Preview" switch on the script shows the show's simulation driven by the
+  remote's clock: it moves with the run, stands when it is paused, and
+  shows an empty sky ("Starts with the show") when this script is not
+  running. It has no controls of its own. Caption: "Simulation. The queue
+  shows what the remote has fired." iPad landscape and wide web windows:
+  the script list folds away (Preview off brings it back), the simulation
+  on the left, clock, controls and the queue on the right. iPad portrait:
+  the simulation on top (about a third of the screen), the rest below.
+  Phones: a 16:9 panel (at most 35% of the screen) between the controls and
+  the queue. On by default on iPad, off on phones, remembered per device
+  class (`previewWide` / `previewPhone` in settings). With no match: "No
+  preview: this script does not match a show in the Library."
+  The screen stays on while a script runs on the remote (running or
+  paused, from the app or the remote; up to 2 minutes with the bridge out
+  of reach) and while the show preview plays (`src/hooks/useKeepAwake.tsx`,
+  expo-keep-awake; the web build uses the browser's wake lock where there
+  is one).
 - **Library**: stock, shows, each show's cue map and scenes. Stock,
   planned modules and scenes are shared; each show has its own cue map
   (which firework is on which cue, the firing positions, where each module
@@ -392,6 +420,7 @@ npm run mock-bridge -- --port 8788        # another port
 npm run mock-bridge -- --cable direct     # remote straight on the bridge (default: behind a hub)
 npm run mock-bridge -- --cable direct --never-back  # a send/restart never brings the remote back
 npm run mock-bridge -- --cable direct --no-reboot-remote  # firmware without ?reboot_remote=1
+npm run mock-bridge -- --report-paused    # old mock: `paused` in the show line (the real bridge has none)
 ```
 
 It reports the device id `0123456789ab` (`MOCK_DEVICE=...` to change it) in
@@ -405,7 +434,11 @@ flow (`/api/drive/csv`, `/api/drive/start` with `"restart": false` or
 script "BridgeTest". As on the real remote, `{"cmd":"mode","mode":"arm"}`
 is ignored and a fire in TEST is accepted but fires nothing. Type in its
 terminal: `a` toggle ARMED, `k` toggle the 18M's key, `u` unplug / replug
-the remote's USB, `d` drop off the network for 10 s, `r` reset. The same
+the remote's USB, `d` drop off the network for 10 s, `r` reset, `p` start
+the first script from the remote's own button, `z` / `x` pause / resume
+at the remote (`POST /mock/remote-pause`, `/mock/remote-resume`). A pause
+is reported as the real bridge does: no `paused`, elapsed frozen, `count`
+rising, `remote.script` running false, `mode_raw` 18. The same
 over HTTP:
 `curl -X POST localhost:8787/mock/arm -d '{"armed":true}'`,
 `curl -X POST localhost:8787/mock/key -d '{"module":2,"key":"ARM"}'`,
@@ -723,9 +756,10 @@ scripts/verify-send.ts    Send to remote: restart or manual (cabling, ARMED, old
   older firmware: without `/api/scripts` the Scripts tab says so, without a
   `show` line the script view says the firmware does not report progress,
   and without `/api/restart` the Restart button reports `not_supported`.
-- The firmware's `show` line has no `paused` field; the mock's does, and the
-  app shows PAUSED only when it is present and true. Pause, resume and step
-  have not yet been tried on a real remote (see
+- The firmware's `show` line has no `paused` field (the mock's has one only
+  with `--report-paused`); the app works a pause out itself (Scripts,
+  above). A pause at the remote was seen on 6.1.9; the app's pause, resume
+  and step have not yet been tried on a real remote (see
   `../docs/protocol/verified.md`, "Not yet tested").
 - The bridge's control endpoint has no authentication yet (see the firmware
   README's security note); use it only on a trusted network.

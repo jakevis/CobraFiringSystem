@@ -9,7 +9,7 @@ real product looks like.
 Code: `app/src/sim/` (pure, tested by `app/scripts/verify-sim.ts`), the
 component `app/src/components/ShowSimulation(.web).tsx`, and the full-screen
 preview `app/src/screens/SimPreview.tsx` (the **Preview** button on the scene
-and show editors).
+and show editors), and the live preview beside a running script (below).
 
 ## From an event to an effect
 
@@ -233,6 +233,30 @@ the preview's own clock). Reports may come only a few times a second: while
 small differences over 0.25 s, jumps on big ones (seek), and stops 1 s past
 the last report if reports stop. Paused, it draws exactly `timeCs`. The
 preview's clock reports 10 times a second on purpose, like the remote would.
+
+### Live preview on the script page
+
+The script page (Scripts tab) can show the simulation beside the queue
+while the remote runs the script (`app/src/components/LivePreview.tsx`,
+`app/src/lib/livePreview.ts`, tested in `app/scripts/verify-show.ts`).
+
+- **Which show**: the library show the remote holds exactly (the Scripts
+  list's "Matches <show>"), the scene at the script's place in it; else a
+  scene in a show that matches this script on its own (name, events,
+  length, trigger; the Cues tab's show first). No match: no preview.
+- **Picture**: the whole show's timeline, so cues stand where they do in
+  the show's own preview, with the clock offset to the scene's start
+  (scene time 0 = script time 0).
+- **Clock**: the remote's. On each status read (250 ms while a script
+  runs) one report goes to the player: the reported `elapsed_cs` plus the
+  line's `age_ms`, playing unless the run is paused or its elapsed stands
+  still (`showPause().hold`), the same rule as the page's clock. The
+  player runs on smoothly between reports (at most 1 s past the last one),
+  eases small differences and jumps on big ones. Paused: it draws exactly
+  the reported time. Not running (or another script runs): the sky just
+  before the scene's start, "Starts with the show". The component is
+  memoised so the page's 50 ms redraws do not reach it: on native the
+  WebView gets one small `clock()` call per status read, not one per frame.
 
 ### Choice of renderer
 

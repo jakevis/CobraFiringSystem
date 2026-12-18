@@ -7,6 +7,7 @@
  */
 import type { BridgeStatus } from "../api/status";
 import { firedOnChannel } from "../api/status";
+import { IDLE_PAUSE, keepExpect, pausedNow, PauseTrack, ShowExpect, trackPause } from "./showPause";
 
 /** How long a newly reported fired cue flashes before it shows solid. */
 export const FLASH_MS = 3000;
@@ -24,12 +25,18 @@ export interface BridgeState {
   failures: number;
   /** "channel:cue" -> local time until which the cue flashes as firing. */
   flashUntil: Record<string, number>;
+  /** Whether the running script is paused, tracked across reads (lib/showPause). */
+  pause: PauseTrack;
+  /** Pause / Resume the app has just sent, shown until a read confirms it (max 3 s). */
+  expectShow: ShowExpect | null;
 }
 
 export type BridgeAction =
   | { type: "reset" }
   | { type: "poll_ok"; status: BridgeStatus }
-  | { type: "poll_error"; reason: string; at: number };
+  | { type: "poll_error"; reason: string; at: number }
+  /** The bridge accepted Pause (paused true) or Resume (false). */
+  | { type: "expect_show"; paused: boolean; at: number };
 
 export const initialBridgeState: BridgeState = {
   connection: "searching",
@@ -38,6 +45,8 @@ export const initialBridgeState: BridgeState = {
   lastAttemptAt: null,
   failures: 0,
   flashUntil: {},
+  pause: IDLE_PAUSE,
+  expectShow: null,
 };
 
 export const cueKey = (channel: number, cue: number) => `${channel}:${cue}`;
@@ -62,6 +71,7 @@ export function bridgeReducer(state: BridgeState, action: BridgeAction): BridgeS
           for (const cue of firedOnChannel(action.status, ch)) if (!before.has(cue)) flashUntil[cueKey(ch, cue)] = now + FLASH_MS;
         }
       }
+      const pause = trackPause(state.pause, action.status);
       return {
         connection: "connected",
         error: null,
@@ -69,6 +79,8 @@ export function bridgeReducer(state: BridgeState, action: BridgeAction): BridgeS
         lastAttemptAt: now,
         failures: 0,
         flashUntil,
+        pause,
+        expectShow: keepExpect(state.expectShow, pause, action.status.show?.running === true, now),
       };
     }
     case "poll_error":
@@ -79,6 +91,8 @@ export function bridgeReducer(state: BridgeState, action: BridgeAction): BridgeS
         lastAttemptAt: action.at,
         failures: state.failures + 1,
       };
+    case "expect_show":
+      return state.status?.show?.running === true ? { ...state, expectShow: { paused: action.paused, at: action.at } } : state;
     default:
       return state;
   }
@@ -93,4 +107,18 @@ export function flashingCues(state: BridgeState, channel: number, now: number): 
     if (ch === channel) out.add(cue);
   }
   return out;
+}
+
+/** The running script's pause state as the screens show it at `now`. */
+export interface ShowPauseView {
+  /** Paused (by the remote, by the app, or the app's request not yet confirmed). */
+  paused: boolean;
+  /** Do not run the clock on past the last report. */
+  hold: boolean;
+}
+
+export function showPause(state: BridgeState, now: number): ShowPauseView {
+  if (state.status?.show?.running !== true) return { paused: false, hold: false };
+  const paused = pausedNow(state.pause, state.expectShow, now);
+  return { paused, hold: paused || state.pause.stalled };
 }

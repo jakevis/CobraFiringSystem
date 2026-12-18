@@ -16,6 +16,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { formatScriptTime } from "../api/scripts";
 import ShowSimulation from "../components/ShowSimulation";
 import { Tap } from "../components/ui";
+import { KEEP_AWAKE_PREVIEW, useKeepAwakeWhile } from "../hooks/useKeepAwake";
 import { useLibrary } from "../hooks/useLibrary";
 import { showsWithScene, showView } from "../library/model";
 import { sceneTimeline, showTimeline } from "../sim/effects";
@@ -124,6 +125,8 @@ function PreviewBody({ target, onClose }: { target: PreviewTarget; onClose: () =
     [lib, scene, show, ctxId],
   );
   const clock = useClock(timeline.lengthCs);
+  // The screen stays on while the preview plays (released when paused, ended or closed).
+  useKeepAwakeWhile(KEEP_AWAKE_PREVIEW, clock.playing);
   const [labels, setLabels] = useState(true);
   const [barH, setBarH] = useState(0);
   const name = scene?.name ?? show?.name ?? "";

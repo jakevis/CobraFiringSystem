@@ -59,6 +59,11 @@ function pairDiffs(i: number, r: Script, s: Scene): string[] {
   return diffs;
 }
 
+/** One script on the remote matches one scene: name, events, length, trigger (and each event when sent). */
+export function scriptMatchesScene(r: Script, s: Scene): boolean {
+  return pairDiffs(0, r, s).length === 0;
+}
+
 export function compareWithRemote(scenes: Scene[], scripts: Script[]): RemoteCheck {
   const diffs: string[] = [];
   if (scripts.length !== scenes.length) {

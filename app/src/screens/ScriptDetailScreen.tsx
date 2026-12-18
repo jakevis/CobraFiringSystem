@@ -32,7 +32,8 @@ import { HoldButton } from "../components/HoldButton";
 import { FiredIcon, RehearseIcon, ScriptIcon, StopIcon } from "../components/icons";
 import { RestartRemoteButton, RestartRemoteLine, useRemoteRestart } from "../components/RemoteRestart";
 import { Screen } from "../components/Screen";
-import { Button, Chip, EmptyState, Section, SectionBlock } from "../components/ui";
+import { LivePreview, NO_PREVIEW_LINE } from "../components/LivePreview";
+import { Button, Chip, EmptyState, Section, SectionBlock, Tap } from "../components/ui";
 import { useBridge } from "../hooks/useBridge";
 import { useCommand } from "../hooks/useCommand";
 import { useLayout } from "../hooks/useLayout";
@@ -41,9 +42,11 @@ import { useLibrary } from "../hooks/useLibrary";
 import { useReducedMotion } from "../hooks/useReducedMotion";
 import { showsWithScene, showView as libShowView } from "../library/model";
 import { useNow } from "../hooks/useNow";
+import { useScriptPreview } from "../hooks/useScriptPreview";
 import { useScripts } from "../hooks/useScripts";
 import type { InventoryItem } from "../library/model";
 import type { FireMode } from "../lib/safety";
+import { showPause } from "../lib/bridgeState";
 import { remoteGate, showControlsGate, STALE_MS } from "../lib/safety";
 import type { CueGroup, GroupPhase, ShowProgress } from "../lib/showProgress";
 import {
@@ -81,6 +84,7 @@ function NowNext({
   inventory,
   compact,
   flashing,
+  paused,
 }: {
   prog: ShowProgress;
   test: boolean;
@@ -88,6 +92,8 @@ function NowNext({
   compact?: boolean;
   /** The just-fired group is still flashing (else it is steady, "Last fired"). */
   flashing: boolean;
+  /** The script is paused: no countdown. */
+  paused: boolean;
 }) {
   const reduced = useReducedMotion();
   const { justFired: last, next } = prog;
@@ -96,7 +102,9 @@ function NowNext({
   const lastMeta = [prog.justFiredAgoCs !== null ? `${formatSpan(prog.justFiredAgoCs)} ago` : null, lastWhere]
     .filter(Boolean)
     .join(" · ");
-  const nextLabel = prog.waitingForStep
+  const nextLabel = paused && next
+    ? "Paused"
+    : prog.waitingForStep
     ? "Waiting for STEP"
     : next?.step
       ? "On STEP"
@@ -133,7 +141,7 @@ function NowNext({
         <View style={styles.nnHeadRow}>
           <Text style={[styles.nnHead, next && { color: COLORS.accent }]}>Next</Text>
           {nextLabel ? (
-            <Text style={[styles.nnCount, compact && styles.nnCountCompact, prog.waitingForStep && { color: COLORS.warningText }]} numberOfLines={1}>
+            <Text style={[styles.nnCount, compact && styles.nnCountCompact, (prog.waitingForStep || paused) && { color: COLORS.warningText }]} numberOfLines={1}>
               {nextLabel}
             </Text>
           ) : null}
@@ -164,6 +172,7 @@ function Transport({
   inventory,
   compact,
   flashing,
+  paused,
 }: {
   script: Script;
   view: ShowView | null;
@@ -180,6 +189,8 @@ function Transport({
   compact?: boolean;
   /** The just-fired group is still flashing. */
   flashing: boolean;
+  /** The running script is paused (lib/showPause). */
+  paused: boolean;
 }) {
   const lengthCs = scriptLengthCs(script);
   const c = modeColors(view ? mode : null);
@@ -192,7 +203,7 @@ function Transport({
     : otherRunning !== null
       ? `Script #${otherRunning} is running on the remote.`
       : unknownElapsedCs !== null
-        ? `A script is running · ${formatScriptTime(Math.floor(unknownElapsedCs / 100) * 100).slice(0, 5)}. ${UNKNOWN_SCRIPT_LINE}`
+        ? `A script is ${paused ? "paused" : "running"} · ${formatScriptTime(Math.floor(unknownElapsedCs / 100) * 100).slice(0, 5)}. ${UNKNOWN_SCRIPT_LINE}`
         : supported
           ? "Not running."
           : "This bridge firmware does not report show progress.";
@@ -251,7 +262,7 @@ function Transport({
             )
           : null}
       </View>
-      {view && prog && groups.length ? <NowNext prog={prog} test={mode !== "live"} inventory={inventory} compact={compact} flashing={flashing} /> : null}
+      {view && prog && groups.length ? <NowNext prog={prog} test={mode !== "live"} inventory={inventory} compact={compact} flashing={flashing} paused={view?.paused === true} /> : null}
       {status ? (
         <Text style={styles.nextLine} numberOfLines={3}>
           {status}
@@ -345,20 +356,67 @@ function GroupRow({
   );
 }
 
+/** The Preview switch, or why there is none. */
+function PreviewBar({ preview, sceneName }: { preview: ReturnType<typeof useScriptPreview>; sceneName: string | null }) {
+  if (!preview.match) {
+    return (
+      <View style={styles.previewBar}>
+        <Ionicons name="eye-off-outline" size={18} color={COLORS.text3} />
+        <Text style={styles.previewNone} numberOfLines={2}>
+          {NO_PREVIEW_LINE}
+        </Text>
+      </View>
+    );
+  }
+  return (
+    <View style={styles.previewBar}>
+      <Text style={styles.previewWhat} numberOfLines={1}>
+        {preview.on
+          ? sceneName && sceneName !== preview.match.show.name
+            ? `${preview.match.show.name} · ${sceneName}`
+            : preview.match.show.name
+          : "Simulation of this script"}
+      </Text>
+      <Tap
+        style={[styles.previewPill, preview.on && styles.previewPillOn]}
+        onPress={() => preview.setOn(!preview.on)}
+        accessibilityRole="switch"
+        accessibilityState={{ checked: preview.on }}
+        accessibilityLabel="Preview"
+        hitSlop={6}
+      >
+        <Ionicons name={preview.on ? "eye" : "eye-outline"} size={16} color={preview.on ? COLORS.black : COLORS.text2} />
+        <Text style={[styles.previewPillText, preview.on && { color: COLORS.black }]}>Preview</Text>
+      </Tap>
+    </View>
+  );
+}
+
 /**
  * Used full screen on phones and beside the script list on iPad. `pinned`
  * (phones): the banner, clock, cards and controls stay at the top and only
- * the timeline scrolls below them.
+ * the timeline scrolls below them. With the live preview shown on a tablet
+ * the parent gives the panel a bounded height (`fill`): the simulation sits
+ * beside (landscape) or above (portrait) the pinned controls and the
+ * scrolling timeline.
  */
-export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?: boolean }) {
+export function ScriptDetailPanel({ id, pinned = false, fill = false }: { id: number; pinned?: boolean; fill?: boolean }) {
   const { state, settings } = useBridge();
+  // Paused at the remote or by the app (lib/showPause): the real bridge sends no `paused`.
   const { run } = useCommand();
   const { scripts, loading, error, load } = useScripts();
   const { lib } = useLibrary();
-  const { tablet } = useLayout();
+  const layout = useLayout();
+  const { tablet } = layout;
+  const preview = useScriptPreview(id);
+  // Tablet: shown only when the parent bounds the panel (else it scrolls with the page).
+  const previewShown = preview.shown && (pinned || fill);
+  const side = previewShown && !pinned && layout.landscape && layout.contentWidth >= 900;
+  const bounded = pinned || previewShown;
+  const compact = bounded;
   const outerScroll = useScrollHostContext();
   const listScroll = useScrollHost();
-  const scrollHost = pinned ? listScroll.host : outerScroll;
+  const scrollHost = bounded ? listScroll.host : outerScroll;
   const status = state.status;
   const running = status?.show?.running === true;
   const now = useNow(running ? 50 : 250);
@@ -403,12 +461,13 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
 
   // A run started at the remote has no number from the bridge; runningScript names it when it can.
   const rs = runningScript(status?.show, scripts);
-  const view = script && status ? showView(script, status.show, status.receivedAt, now, rs.id) : null;
+  const pause = showPause(state, now);
+  const view = script && status ? showView(script, status.show, status.receivedAt, now, rs.id, pause) : null;
   const elapsedKnown = status?.show?.elapsed_cs !== null && status?.show?.elapsed_cs !== undefined;
   const prog = view ? showProgress(groups, elapsedKnown ? view.elapsedCs : null, view.nextIndex) : null;
   const nextKey = prog?.next?.key ?? null;
   const lastKey = prog?.justFired?.key ?? null;
-  const flashing = useJustFiredFlash(lastKey, prog?.justFiredAgoCs ?? null, now);
+  const flashing = useJustFiredFlash(lastKey, prog?.justFiredAgoCs ?? null, now, pause.paused);
 
   // Keep the next event in view while the script runs.
   useEffect(() => {
@@ -439,7 +498,7 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
 
   const otherRunning = rs.id !== null && rs.id !== script.id ? rs.id : null;
   const unknownElapsedCs = rs.unknown ? (status?.show?.elapsed_cs ?? 0) : null;
-  const paused = status?.show?.paused === true;
+  const paused = pause.paused;
   const test = gate.ok && gate.mode === "test";
   const c = modeColors(gate.ok ? gate.mode : null);
   // While a show runs, Play stays off: stop it first rather than restart over it.
@@ -485,7 +544,9 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
             ? null
             : prog.waitingForStep
               ? "STEP"
-              : prog.nextInCs !== null
+              : pause.paused
+                ? "Paused"
+                : prog.nextInCs !== null
                 ? formatSpan(prog.nextInCs)
                 : null;
         return (
@@ -521,7 +582,8 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
 
   const header = (
     <>
-      <FireBanner gate={gate} kind="script" compact slim={pinned} />
+      <FireBanner gate={gate} kind="script" compact slim={compact} />
+      <PreviewBar preview={preview} sceneName={preview.match?.scene.name ?? null} />
       {lost ? (
         <View style={styles.lost} accessible accessibilityRole="alert" accessibilityLabel="Connection lost: the remote keeps running the script.">
           <Ionicons name="cloud-offline-outline" size={20} color={COLORS.warningText} />
@@ -540,12 +602,13 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
         prog={prog}
         source={source}
         inventory={inventory}
-        compact={pinned}
+        compact={compact}
         flashing={flashing}
+        paused={pause.paused}
       />
       </View>
 
-      <View style={[styles.controls, pinned && styles.controlsCompact]}>
+      <View style={[styles.controls, compact && styles.controlsCompact]}>
         <HoldButton
           accessibilityLabel={`${test ? "Rehearse" : "Play"} script ${script.name ?? script.id}${!gate.ok ? `, locked: ${gate.reason}` : ""}`}
           onConfirm={() =>
@@ -559,7 +622,7 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
           disabled={playDisabled}
           direction="right"
           fillColor="rgba(255,255,255,0.28)"
-          style={[styles.play, pinned && styles.playCompact, { backgroundColor: gate.ok ? c.main : COLORS.surface2 }, playDisabled && styles.dim]}
+          style={[styles.play, compact && styles.playCompact, { backgroundColor: gate.ok ? c.main : COLORS.surface2 }, playDisabled && styles.dim]}
           pressedStyle={styles.playPressed}
         >
           {test ? <RehearseIcon size={28} color={COLORS.onColor} /> : <Ionicons name={gate.ok ? "play" : "lock-closed"} size={26} color={gate.ok ? COLORS.onColor : COLORS.text2} />}
@@ -570,14 +633,14 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
             label="Pause"
             icon="pause"
             onPress={() => send("Pause", pauseCommand(), () => showControlsGate(status, Date.now()).ok)}
-            disabled={!showGate.ok || paused || busy}
+            disabled={!showGate.ok || !running || paused || busy}
             style={styles.flex}
           />
           <Button
             label="Resume"
             icon="play-forward"
             onPress={() => send("Resume", resumeCommand(), () => showControlsGate(status, Date.now()).ok)}
-            disabled={!showGate.ok || !paused || busy}
+            disabled={!showGate.ok || !running || !paused || busy}
             style={styles.flex}
           />
           {/* Never dimmed or disabled: STOP is sent even with the status out of date. */}
@@ -587,10 +650,38 @@ export function ScriptDetailPanel({ id, pinned = false }: { id: number; pinned?:
     </>
   );
 
-  if (pinned) {
+  // Phones: about 16:9, at most 35% of the screen. Tablet portrait: about a third of the screen.
+  const previewH = Math.round(
+    pinned ? Math.min((layout.width - 2 * SPACE.lg) * (9 / 16), layout.height * 0.35) : Math.min(layout.contentWidth * (9 / 16), layout.height / 3),
+  );
+  const sim = previewShown && preview.match ? (
+    <LivePreview match={preview.match} scriptId={id} style={side ? styles.previewSide : styles.previewFixed} height={side ? undefined : previewH} />
+  ) : null;
+
+  if (side) {
+    return (
+      <View style={styles.sideRoot}>
+        {sim}
+        <View style={styles.sideCol}>
+          <View style={styles.pinTop}>{header}</View>
+          <ScrollView {...listScroll.props} style={styles.pinList} contentContainerStyle={styles.pinListContent}>
+            <ScrollHostContext.Provider value={listScroll.host}>
+              {timeline}
+              {restartSection}
+            </ScrollHostContext.Provider>
+          </ScrollView>
+        </View>
+      </View>
+    );
+  }
+
+  if (bounded) {
     return (
       <View style={styles.pinRoot}>
+        {/* Tablet portrait: the simulation on top; phones: between the controls and the queue. */}
+        {pinned ? null : sim}
         <View style={styles.pinTop}>{header}</View>
+        {pinned ? sim : null}
         <ScrollView {...listScroll.props} style={styles.pinList} contentContainerStyle={styles.pinListContent}>
           <ScrollHostContext.Provider value={listScroll.host}>
             {timeline}
@@ -614,6 +705,7 @@ export default function ScriptDetailScreen({ route, navigation }: Props) {
   const { id } = route.params;
   const { scripts } = useScripts();
   const { tablet } = useLayout();
+  const preview = useScriptPreview(id);
   const script = scripts?.find((s) => s.id === id) ?? null;
   const back = () => (navigation.canGoBack() ? navigation.goBack() : navigation.navigate("ScriptList"));
   const title = script ? script.name || `Script ${script.id}` : `Script #${id}`;
@@ -622,6 +714,14 @@ export default function ScriptDetailScreen({ route, navigation }: Props) {
     return (
       <Screen title={title} subtitle={`Script #${id}`} onBack={back} scroll={false} contentStyle={styles.pinScreen}>
         <ScriptDetailPanel id={id} pinned />
+      </Screen>
+    );
+  }
+  if (preview.shown) {
+    // Tablet with the live preview: bounded, the timeline scrolls on its own.
+    return (
+      <Screen title={title} subtitle={`Script #${id}`} onBack={back} scroll={false} maxWidth={1400} contentStyle={styles.pinScreen}>
+        <ScriptDetailPanel id={id} fill />
       </Screen>
     );
   }
@@ -668,6 +768,16 @@ const styles = StyleSheet.create({
   pinRoot: { flex: 1, minHeight: 0, gap: SPACE.sm },
   pinTop: { gap: SPACE.sm },
   pinList: { flex: 1, minHeight: 0 },
+  sideRoot: { flex: 1, minHeight: 0, flexDirection: "row", gap: SPACE.lg },
+  sideCol: { flex: 1, minWidth: 0, minHeight: 0, gap: SPACE.sm },
+  previewSide: { flex: 1, minWidth: 0 },
+  previewFixed: { width: "100%" },
+  previewBar: { flexDirection: "row", alignItems: "center", gap: SPACE.sm, minHeight: 36 },
+  previewWhat: { ...TYPE.caption, color: COLORS.text3, flex: 1, minWidth: 0 },
+  previewNone: { ...TYPE.caption, color: COLORS.text3, flex: 1, minWidth: 0 },
+  previewPill: { flexDirection: "row", alignItems: "center", gap: 6, height: 34, paddingHorizontal: SPACE.md, borderRadius: 17, backgroundColor: COLORS.surface2 },
+  previewPillOn: { backgroundColor: COLORS.accent },
+  previewPillText: { ...TYPE.caption, color: COLORS.text2, fontWeight: "700" },
   pinListContent: { paddingBottom: SPACE.lg, gap: SPACE.lg },
   nnCard: {
     flexGrow: 1,

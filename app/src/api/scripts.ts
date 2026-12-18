@@ -86,7 +86,10 @@ export const SHOW_EXTRAPOLATE_MAX_MS = 1000;
 /**
  * The live view of `script`, from the bridge's `show` line received at local
  * time `receivedAt`. `runningId`: the running script (runningScript), by
- * default the bridge's number. Null when the script is not the one running.
+ * default the bridge's number. `pause`: from lib/bridgeState showPause (the
+ * real bridge sends no `paused`); by default the line's own `paused`. While
+ * paused or held the clock shows the reported time and does not run on.
+ * Null when the script is not the one running.
  */
 export function showView(
   script: Script,
@@ -94,11 +97,12 @@ export function showView(
   receivedAt: number,
   now: number,
   runningId: number | null = show?.script ?? null,
+  pause: { paused: boolean; hold: boolean } = { paused: show?.paused === true, hold: show?.paused === true },
 ): ShowView | null {
   if (!show || show.running !== true || runningId !== script.id) return null;
-  const paused = show.paused === true;
+  const paused = pause.paused;
   let elapsedCs = show.elapsed_cs ?? 0;
-  if (!paused) {
+  if (!paused && !pause.hold) {
     const ms = Math.max(0, (show.age_ms ?? 0) + (now - receivedAt));
     elapsedCs += Math.min(ms, SHOW_EXTRAPOLATE_MAX_MS) / 10;
   }

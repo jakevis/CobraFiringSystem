@@ -25,6 +25,7 @@ import { useBridge } from "../hooks/useBridge";
 import { RAIL_WIDTH, SIDEBAR_WIDTH, useLayout } from "../hooks/useLayout";
 import { useJustFiredFlash } from "../hooks/useJustFired";
 import { useNow } from "../hooks/useNow";
+import { showPause } from "../lib/bridgeState";
 import { haptics } from "../lib/haptics";
 import { STALE_MS } from "../lib/safety";
 import { groupEvents, groupTitle, showProgress } from "../lib/showProgress";
@@ -59,6 +60,8 @@ const mmss = (cs: number | null) => formatScriptTime(cs === null ? null : Math.f
 /** Phones: mode, the running script and its time, and STOP, above the tabs. */
 function RunBar({ status, stale, now, onOpenScript }: { status: BridgeStatus; stale: boolean; now: number; onOpenScript: (id: number) => void }) {
   const scripts = useScripts();
+  const { state } = useBridge();
+  const pause = showPause(state, now);
   const show = status.show;
   const running = show?.running === true;
   // A run started at the remote has no number from the bridge; runningScript names it when it can.
@@ -72,12 +75,12 @@ function RunBar({ status, stale, now, onOpenScript }: { status: BridgeStatus; st
   }, [needNames, load]);
   useEffect(() => () => setRunBarHeight(0), []);
 
-  const view = script ? showView(script, show, status.receivedAt, now, id) : null;
+  const view = script ? showView(script, show, status.receivedAt, now, id, pause) : null;
   const elapsed = view ? view.elapsedCs : (show?.elapsed_cs ?? null);
   const groups = script ? groupEvents(script.timeline) : [];
   const prog = view && groups.length ? showProgress(groups, show?.elapsed_cs != null ? view.elapsedCs : null, view.nextIndex) : null;
   const last = prog?.justFired ?? null;
-  const flashing = useJustFiredFlash(last?.key ?? null, prog?.justFiredAgoCs ?? null, now);
+  const flashing = useJustFiredFlash(last?.key ?? null, prog?.justFiredAgoCs ?? null, now, pause.paused);
   const test = status.remote?.mode !== "ARMED";
   const firedText = last
     ? `${flashing ? "Just" : "Last"} ${test ? "passed" : "fired"}: ${groupTitle(last, [])}`
@@ -85,7 +88,7 @@ function RunBar({ status, stale, now, onOpenScript }: { status: BridgeStatus; st
   const name = script ? script.name || `Script ${script.id}` : id !== null ? `Script #${id}` : "Script running";
   const title = running ? name : "Nothing running";
   const line = running
-    ? `${show?.paused ? "Paused · " : ""}${mmss(elapsed)}${script ? ` of ${mmss(scriptLengthCs(script))}` : rs.unknown ? " · from the remote" : ""}`
+    ? `${pause.paused ? "Paused · " : ""}${mmss(elapsed)}${script ? ` of ${mmss(scriptLengthCs(script))}` : rs.unknown ? " · from the remote" : ""}`
     : "Armed at the remote";
   return (
     <View style={styles.runBar} onLayout={(e) => setRunBarHeight(e.nativeEvent.layout.height)}>
@@ -103,7 +106,7 @@ function RunBar({ status, stale, now, onOpenScript }: { status: BridgeStatus; st
           <Text style={styles.runTitle} numberOfLines={1}>
             {title}
           </Text>
-          <Text style={[styles.runLine, show?.paused && running && { color: COLORS.warningText }]} numberOfLines={1}>
+          <Text style={[styles.runLine, pause.paused && running && { color: COLORS.warningText }]} numberOfLines={1}>
             {line}
           </Text>
           {firedText ? (

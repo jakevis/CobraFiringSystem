@@ -10,6 +10,7 @@
  *   npm run mock-bridge -- --cable direct --never-back   # a drive-route reboot never brings the remote back
  *   npm run mock-bridge -- --one-script      # the remote holds only one script (for remote-started runs)
  *   npm run mock-bridge -- --no-reboot-remote            # drive firmware that ignores ?reboot_remote=1
+ *   npm run mock-bridge -- --report-paused   # the old mock: `paused` in the show line (the real bridge has none)
  *
  * Serves the bridge's HTTP API (firmware/README.md, "HTTP API" and "Control")
  * with realistic lines: an 18R2 on firmware 6.1.9r in TEST, a 36M with banks
@@ -36,6 +37,12 @@
  *   (with the same rule as fire: remote ARMED and a module on the event's
  *   channel keyed to ARM). pause/resume hold and continue the clock, stop
  *   ends the run, and the run ends by itself after the last event;
+ * - a pause is reported as the real bridge does on 6.1.9 (2026-12-18): the
+ *   `show` line has no `paused` field, keeps running true with elapsed_cs
+ *   frozen while `count` (0x46 frames, about 10 a second) keeps rising and
+ *   age_ms stays small; the `remote` line's `script` reads started true,
+ *   running false and mode_raw 18 (50 while running), from the remote's
+ *   status frame, refreshed once a second (so up to 1 s behind);
  * - play (0x78, "play from row") mimics what the remote did on 6.1.9 with
  *   row 0 (2026-12-18): it skips the event at the given row and starts at
  *   the next one, fired at once, with the clock starting at that event's
@@ -59,6 +66,8 @@
  *   POST /mock/remote-play {"script":0} (the script started with the remote's own trigger button:
  *                       runs like play from the start, but the `show` line has "script":null, as the
  *                       real bridge reports a run it did not start; `p` on stdin plays the first script)
+ *   POST /mock/remote-pause, /mock/remote-resume (the remote's own pause / resume
+ *                       buttons; `z` on stdin pauses, `x` resumes)
  *   POST /mock/load    (as if the remote was powered on with the bridge as its
  *                       USB drive: the uploaded CSV becomes the scripts)
  *   GET  /mock         (state summary)
@@ -103,6 +112,8 @@ let cable: "hub" | "direct" = opt("--cable", "hub") === "direct" ? "direct" : "h
 let neverBack = flag("--never-back");
 // Drive firmware without ?reboot_remote=1: the query is ignored (only {"restart":false} arms).
 const NO_REBOOT_REMOTE = flag("--no-reboot-remote") || OLD_FIRMWARE;
+// The old mock behaviour: `paused` in the show line. The real bridge never sends it.
+const REPORT_PAUSED = flag("--report-paused");
 
 // ---------------------------------------------------------------- state
 
@@ -122,6 +133,9 @@ interface MockModule {
   cont: number[];
   heardAt: number;
 }
+
+/** Script state from the remote's last status frame (null: no script started). */
+let remoteScript: { started: boolean; running: boolean } | null = null;
 
 const remote = {
   channel: 0,
@@ -169,6 +183,8 @@ interface Show {
   updatedAt: number;
   /** Started with the remote's own trigger button: the bridge did not send the play, so it reports no script number. */
   fromRemote: boolean;
+  /** When the run began (for the 0x46 frame count, about 10 a second, paused or not). */
+  createdAt: number;
 }
 let show: Show | null = null;
 
@@ -286,6 +302,7 @@ function startShow(script: MockScript, first: number, paused: boolean, fromRemot
     done: at,
     updatedAt: now,
     fromRemote,
+    createdAt: now,
   };
   console.log(
     `[mock] script ${script.id} playing${at > 0 ? ` from event ${at}` : ""}${paused ? " (paused)" : ""}${fromRemote ? " (started at the remote: the show line gives no script number)" : ""}`,
@@ -301,6 +318,26 @@ function remotePlay(id: number): boolean {
     return false;
   }
   startShow(script, 0, false, true);
+  return true;
+}
+
+/** Pause (the remote's own button, or 0x69 from the bridge): the clock stands, frames keep coming. */
+function pauseShow(why: string): boolean {
+  if (!show || show.pausedAt !== null) return false;
+  show.pausedAt = Date.now();
+  console.log(`[mock] script ${show.script} paused (${why})`);
+  return true;
+}
+
+/** Resume (the remote's own button, or 0x70). */
+function resumeShow(why: string): boolean {
+  if (!show || show.pausedAt === null) return false;
+  const now = Date.now();
+  show.baseMs = showElapsedMs(show, now);
+  show.startedAt = now;
+  show.pausedAt = null;
+  if (show.heldAt !== null) show.heldAt = now;
+  console.log(`[mock] script ${show.script} resumed (${why})`);
   return true;
 }
 
@@ -449,6 +486,8 @@ setInterval(() => {
   logFrame("tx", [0x66]);
   logFrame("rx", [0x41, 0x10, 0x00, remote.channel, 0x01, 0x00, remote.battery, remote.mode === "ARMED" ? 2 : 1]);
   remote.statusAt = Date.now();
+  // The script state as the remote's status frame gives it, as of this frame.
+  remoteScript = show ? { started: true, running: show.pausedAt === null } : null;
   // modules report regularly
   for (const m of modules) m.heardAt = Date.now() - Math.floor(Math.random() * 1500);
 }, 1000);
@@ -531,11 +570,19 @@ function statusText(): string {
     fw: "6.1.9r",
     channel: remote.channel,
     mode: remote.mode,
-    mode_raw: remote.mode === "ARMED" ? 2 : 1,
+    // During a run: 50 running, 18 paused, as seen on 6.1.9 (2026-12-18); the status_hex there is the captured one.
+    mode_raw: remoteScript ? (remoteScript.running ? 50 : 18) : remote.mode === "ARMED" ? 2 : 1,
     battery: remote.battery,
-    status_hex: `00 00 00 00 0${remote.mode === "ARMED" ? 2 : 1} 00 65 c3`,
+    status_hex: remoteScript
+      ? remoteScript.running
+        ? "00 00 00 00 08 01 03 97"
+        : "00 00 00 00 09 01 01 76"
+      : `00 00 00 00 0${remote.mode === "ARMED" ? 2 : 1} 00 65 c3`,
     status_age_ms: now - remote.statusAt,
     hb: { device: 0, module: 2, fired: 0, extra: 32 },
+    script: remoteScript
+      ? { started: remoteScript.started, running: remoteScript.running, awaiting_timecode: false, awaiting_deadman: false, alt1: null, alt2: null, event_index: null }
+      : { started: false, running: false, awaiting_timecode: false, awaiting_deadman: false, alt1: null, alt2: null, event_index: null },
   });
   for (const m of shown) {
     out += line({
@@ -590,7 +637,11 @@ function statusText(): string {
       cobra: true,
     });
   if (!OLD_FIRMWARE) {
-    // Field names as in the brief for the firmware's `show` line; `paused` is mock-only.
+    // As the firmware's `show` line. No `paused` (the real bridge has none) unless --report-paused.
+    // While paused the 0x46 frames keep coming: count rises, age_ms stays small, elapsed_cs stands.
+    const count = show ? Math.floor((now - show.createdAt) / 100) + 1 : 0;
+    // The latest frame's time: elapsed moves in frame steps, as on the remote.
+    const frameAt = show ? Math.max(show.startedAt, show.createdAt + (count - 1) * 100) : now;
     out += line(
       show
         ? {
@@ -598,12 +649,13 @@ function statusText(): string {
             running: true,
             // As the real bridge: the script number is known only when the bridge sent the play.
             script: show.fromRemote ? null : show.script,
-            elapsed_cs: Math.floor(showElapsedMs(show, show.updatedAt) / 10),
+            elapsed_cs: Math.floor(showElapsedMs(show, frameAt) / 10),
             next_event: show.done,
-            age_ms: now - show.updatedAt,
-            paused: show.pausedAt !== null,
+            age_ms: now - frameAt,
+            count,
+            ...(REPORT_PAUSED ? { paused: show.pausedAt !== null } : {}),
           }
-        : { t: "show", running: false, script: null, elapsed_cs: 0, next_event: null, age_ms: 0, paused: false },
+        : { t: "show", running: false, script: null, elapsed_cs: 0, next_event: null, age_ms: 0, count, ...(REPORT_PAUSED ? { paused: false } : {}) },
     );
     const channels = [...new Set(shown.map((m) => m.channel))].sort((a, b) => a - b);
     for (const c of channels) {
@@ -821,16 +873,10 @@ function handleControl(raw: string, src: string): Reply {
       return sent(cmd, `play script ${r.script} row ${r.row}`, [0x78, r.script, r.paused ? 1 : 0, r.row >> 8, r.row & 0xff, 0], src);
     }
     case "pause":
-      if (show && show.pausedAt === null) show.pausedAt = Date.now();
+      pauseShow("pause command");
       return sent(cmd, "pause", [0x69], src);
     case "resume":
-      if (show && show.pausedAt !== null) {
-        const now = Date.now();
-        show.baseMs = showElapsedMs(show, now);
-        show.startedAt = now;
-        show.pausedAt = null;
-        if (show.heldAt !== null) show.heldAt = now;
-      }
+      resumeShow("resume command");
       return sent(cmd, "resume", [0x70], src);
     case "step":
       if (show && show.heldAt !== null) {
@@ -1119,7 +1165,11 @@ const server = createServer(async (req, res) => {
       if (!mockLoad()) return send(res, 409, '{"ok":false,"error":"not_armed"}', "application/json");
     } else if (path === "/mock/library-touch") touchLibrary();
     else if (path === "/mock/library-wipe") wipeLibrary();
-    else if (path === "/mock/remote-play") {
+    else if (path === "/mock/remote-pause") {
+      if (!pauseShow("at the remote")) return send(res, 409, '{"ok":false,"error":"not_running"}', "application/json");
+    } else if (path === "/mock/remote-resume") {
+      if (!resumeShow("at the remote")) return send(res, 409, '{"ok":false,"error":"not_paused"}', "application/json");
+    } else if (path === "/mock/remote-play") {
       if (!remotePlay(Number(body.script ?? SCRIPTS[0]?.id ?? 0))) return send(res, 404, '{"ok":false,"error":"no_such_script"}', "application/json");
     }
     else return send(res, 404, '{"ok":false}', "application/json");
@@ -1131,7 +1181,7 @@ const server = createServer(async (req, res) => {
 server.listen(PORT, () => {
   console.log(`Mock Cobra bridge on http://localhost:${PORT}${OLD_FIRMWARE ? " (old firmware: no scripts, no fired lines)" : ""}`);
   console.log(`Remote cabled ${cable === "direct" ? "straight to the bridge" : "behind a hub"}${neverBack ? "; after a reboot it never comes back" : ""}${NO_REBOOT_REMOTE ? "; drive start ignores ?reboot_remote=1" : ""}`);
-  console.log("Keys: a = toggle ARMED, k = toggle 18M key, u = unplug/replug remote, c = cable hub/direct, d = drop for 10 s, r = reset, p = play the first script from the remote's own button, l = remote loads the drive CSV, w = wipe the library store, q = quit");
+  console.log("Keys: a = toggle ARMED, k = toggle 18M key, u = unplug/replug remote, c = cable hub/direct, d = drop for 10 s, r = reset, p = play the first script from the remote's own button, z / x = pause / resume at the remote, l = remote loads the drive CSV, w = wipe the library store, q = quit");
 });
 
 if (process.stdin.isTTY) {
@@ -1149,6 +1199,8 @@ if (process.stdin.isTTY) {
     else if (k === "l") mockLoad();
     else if (k === "w") wipeLibrary();
     else if (k === "p") remotePlay(SCRIPTS[0]?.id ?? 0);
+    else if (k === "z") pauseShow("at the remote");
+    else if (k === "x") resumeShow("at the remote");
     else if (k === "q") process.exit(0);
   });
 }

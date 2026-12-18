@@ -319,9 +319,21 @@ check("no fallback without ip", fallbackAddress("cobra-bridge.local", null, "cob
     elapsed_cs: 483,
     next_event: 3,
     age_ms: 40,
+    count: null,
     paused: null,
   });
   check("no show line", parseStatus(statusLines(), 0).show, null);
+  // As the real bridge sends it (2026-12-18): count, and the remote line's script state.
+  const real = parseStatus(
+    [
+      `{"t":"remote","type":1,"type_name":"18R2","fw":"6.1.9r","channel":10,"mode":"ARMED","mode_raw":18,"battery":9,"status_hex":"00 00 00 00 09 01 01 76","status_age_ms":900,"hb":null,"script":{"started":true,"running":false,"awaiting_timecode":false,"awaiting_deadman":false,"alt1":null,"alt2":null,"event_index":null}}`,
+      `{"t":"show","running":true,"script":null,"elapsed_cs":6543,"next_event":9,"age_ms":30,"count":812,"raw":"00"}`,
+    ].join("\n"),
+    0,
+  );
+  check("show count parsed", real.show?.count, 812);
+  check("remote script state parsed", real.remote?.script, { started: true, running: false });
+  check("remote script state absent", parseStatus(REMOTE_TEST, 0).remote?.script, null);
   const idle = parseStatus(`{"t":"show","running":false,"script":null,"elapsed_cs":0,"next_event":null,"age_ms":0}`, 0).show;
   check("idle show", [idle?.running, idle?.next_event], [false, null]);
 

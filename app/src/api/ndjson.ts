@@ -127,6 +127,7 @@ export function normalizeMessage(o: Obj): BridgeMessage | null {
         battery: int(o.battery),
         status_hex: str(o.status_hex),
         status_age_ms: num(o.status_age_ms),
+        script: isObj(o.script) ? { started: bool(o.script.started), running: bool(o.script.running) } : null,
       } satisfies RemoteMsg;
     case "module": {
       const id = int(o.id);
@@ -230,6 +231,7 @@ export function normalizeMessage(o: Obj): BridgeMessage | null {
         elapsed_cs: num(o.elapsed_cs),
         next_event: int(o.next_event),
         age_ms: num(o.age_ms),
+        count: num(o.count),
         paused: bool(o.paused),
       } satisfies ShowMsg;
     case "frame": {

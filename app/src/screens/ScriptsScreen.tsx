@@ -19,9 +19,11 @@ import { useCommand } from "../hooks/useCommand";
 import { useLayout } from "../hooks/useLayout";
 import { useLibrary } from "../hooks/useLibrary";
 import { useNow } from "../hooks/useNow";
+import { useScriptPreview } from "../hooks/useScriptPreview";
 import { useScripts } from "../hooks/useScripts";
 import { showScenes } from "../library/csv";
 import { matchingShow } from "../library/remoteCheck";
+import { showPause } from "../lib/bridgeState";
 import { STALE_MS } from "../lib/safety";
 import type { ScriptsStackParamList } from "../navigation/ScriptsStack";
 import { COLORS, RADIUS, SPACE, TYPE } from "../theme";
@@ -51,6 +53,8 @@ export default function ScriptsScreen({ navigation }: Props) {
   const list = scripts ?? [];
   const split = tablet && contentWidth >= 680;
   const selectedId = selected !== null && list.some((s) => s.id === selected) ? selected : (runningId ?? list[0]?.id ?? null);
+  // With the live preview on, the script list folds away so the simulation and the queue get the width.
+  const preview = useScriptPreview(selectedId);
 
   // Asks the bridge to read the list from the remote again, then reloads it.
   const reread = async () => {
@@ -131,7 +135,8 @@ export default function ScriptsScreen({ navigation }: Props) {
     </View>
   ) : null;
 
-  const runChip = show?.paused ? (
+  const paused = showPause(state, now).paused;
+  const runChip = paused ? (
     <Chip text="PAUSED" icon="pause" tone="warning" />
   ) : mode === "ARMED" ? (
     <Chip text="LIVE" icon="warning" tone="live" solid />
@@ -169,7 +174,7 @@ export default function ScriptsScreen({ navigation }: Props) {
             key={s.id}
             accessibilityRole="button"
             accessibilityState={{ selected: active }}
-            accessibilityLabel={`${s.name || `Script ${s.id}`}, ${s.events ?? s.timeline.length} events${isRunning ? ", running" : ""}`}
+            accessibilityLabel={`${s.name || `Script ${s.id}`}, ${s.events ?? s.timeline.length} events${isRunning ? (paused ? ", paused" : ", running") : ""}`}
             onPress={() => (split ? setSelected(s.id) : navigation.navigate("ScriptDetail", { id: s.id }))}
             style={[styles.item, active && styles.itemActive]}
             pressedStyle={styles.itemPressed}
@@ -222,6 +227,14 @@ export default function ScriptsScreen({ navigation }: Props) {
         {libraryLine}
         {listSection}
         {removeSection}
+      </Screen>
+    );
+  }
+
+  if (preview.shown && selectedId !== null) {
+    return (
+      <Screen title="Scripts" right={right} scroll={false} maxWidth={1400} contentStyle={styles.bounded}>
+        <ScriptDetailPanel id={selectedId} fill />
       </Screen>
     );
   }

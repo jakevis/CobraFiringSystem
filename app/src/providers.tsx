@@ -2,6 +2,7 @@ import { PropsWithChildren } from "react";
 
 import { ToastProvider } from "./components/Toast";
 import { BridgeProvider } from "./hooks/useBridge";
+import { KeepAwakeDuringRun } from "./hooks/useKeepAwake";
 import { LibraryProvider } from "./hooks/useLibrary";
 
 /**
@@ -11,6 +12,8 @@ import { LibraryProvider } from "./hooks/useLibrary";
 export default function AppProviders({ children }: PropsWithChildren) {
   return (
     <BridgeProvider>
+      {/* The screen stays on while a script runs on the remote. */}
+      <KeepAwakeDuringRun />
       <LibraryProvider>
         <ToastProvider>{children}</ToastProvider>
       </LibraryProvider>
