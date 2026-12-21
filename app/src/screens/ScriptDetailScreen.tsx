@@ -356,11 +356,48 @@ function GroupRow({
   );
 }
 
-/** The Preview switch, or why there is none. */
-function PreviewBar({ preview, sceneName }: { preview: ReturnType<typeof useScriptPreview>; sceneName: string | null }) {
+/**
+ * The Preview switch, or why there is none. On the Scripts tab with the list
+ * folded away (`onShowList`), it starts with a "Scripts" button that brings
+ * the list back, and names the script. With the list shown over the preview
+ * (`onShowPreview`), the switch reads off and brings the preview back.
+ */
+function PreviewBar({
+  preview,
+  sceneName,
+  scriptTitle,
+  onShowList,
+  onShowPreview,
+}: {
+  preview: ReturnType<typeof useScriptPreview>;
+  sceneName: string | null;
+  scriptTitle: string;
+  onShowList?: () => void;
+  onShowPreview?: () => void;
+}) {
+  const back = onShowList ? (
+    <Tap
+      style={styles.listButton}
+      onPress={onShowList}
+      accessibilityRole="button"
+      accessibilityLabel="Scripts"
+      accessibilityHint="Shows the list of scripts on the remote"
+      hitSlop={6}
+    >
+      <Ionicons name="chevron-back" size={20} color={COLORS.accent} />
+      <Text style={styles.listButtonText}>Scripts</Text>
+    </Tap>
+  ) : null;
+  const name = onShowList ? (
+    <Text style={styles.previewScript} numberOfLines={1}>
+      {scriptTitle}
+    </Text>
+  ) : null;
   if (!preview.match) {
     return (
       <View style={styles.previewBar}>
+        {back}
+        {name}
         <Ionicons name="eye-off-outline" size={18} color={COLORS.text3} />
         <Text style={styles.previewNone} numberOfLines={2}>
           {NO_PREVIEW_LINE}
@@ -368,25 +405,29 @@ function PreviewBar({ preview, sceneName }: { preview: ReturnType<typeof useScri
       </View>
     );
   }
+  // Switched on but hidden behind the script list: the pill brings it back.
+  const on = preview.on && !onShowPreview;
   return (
     <View style={styles.previewBar}>
+      {back}
+      {name}
       <Text style={styles.previewWhat} numberOfLines={1}>
-        {preview.on
+        {on
           ? sceneName && sceneName !== preview.match.show.name
             ? `${preview.match.show.name} · ${sceneName}`
             : preview.match.show.name
           : "Simulation of this script"}
       </Text>
       <Tap
-        style={[styles.previewPill, preview.on && styles.previewPillOn]}
-        onPress={() => preview.setOn(!preview.on)}
+        style={[styles.previewPill, on && styles.previewPillOn]}
+        onPress={onShowPreview ?? (() => preview.setOn(!preview.on))}
         accessibilityRole="switch"
-        accessibilityState={{ checked: preview.on }}
+        accessibilityState={{ checked: on }}
         accessibilityLabel="Preview"
         hitSlop={6}
       >
-        <Ionicons name={preview.on ? "eye" : "eye-outline"} size={16} color={preview.on ? COLORS.black : COLORS.text2} />
-        <Text style={[styles.previewPillText, preview.on && { color: COLORS.black }]}>Preview</Text>
+        <Ionicons name={on ? "eye" : "eye-outline"} size={16} color={on ? COLORS.black : COLORS.text2} />
+        <Text style={[styles.previewPillText, on && { color: COLORS.black }]}>Preview</Text>
       </Tap>
     </View>
   );
@@ -400,7 +441,21 @@ function PreviewBar({ preview, sceneName }: { preview: ReturnType<typeof useScri
  * beside (landscape) or above (portrait) the pinned controls and the
  * scrolling timeline.
  */
-export function ScriptDetailPanel({ id, pinned = false, fill = false }: { id: number; pinned?: boolean; fill?: boolean }) {
+export function ScriptDetailPanel({
+  id,
+  pinned = false,
+  fill = false,
+  onShowList,
+  onShowPreview,
+}: {
+  id: number;
+  pinned?: boolean;
+  fill?: boolean;
+  /** Scripts tab, list folded away: a "Scripts" button at the top brings it back. */
+  onShowList?: () => void;
+  /** Scripts tab, list shown with the preview switched on: the Preview pill brings the preview back. */
+  onShowPreview?: () => void;
+}) {
   const { state, settings } = useBridge();
   // Paused at the remote or by the app (lib/showPause): the real bridge sends no `paused`.
   const { run } = useCommand();
@@ -583,7 +638,13 @@ export function ScriptDetailPanel({ id, pinned = false, fill = false }: { id: nu
   const header = (
     <>
       <FireBanner gate={gate} kind="script" compact slim={compact} />
-      <PreviewBar preview={preview} sceneName={preview.match?.scene.name ?? null} />
+      <PreviewBar
+        preview={preview}
+        sceneName={preview.match?.scene.name ?? null}
+        scriptTitle={`${script.name || `Script ${script.id}`}  #${script.id}`}
+        onShowList={onShowList}
+        onShowPreview={onShowPreview}
+      />
       {lost ? (
         <View style={styles.lost} accessible accessibilityRole="alert" accessibilityLabel="Connection lost: the remote keeps running the script.">
           <Ionicons name="cloud-offline-outline" size={20} color={COLORS.warningText} />
@@ -775,6 +836,9 @@ const styles = StyleSheet.create({
   previewBar: { flexDirection: "row", alignItems: "center", gap: SPACE.sm, minHeight: 36 },
   previewWhat: { ...TYPE.caption, color: COLORS.text3, flex: 1, minWidth: 0 },
   previewNone: { ...TYPE.caption, color: COLORS.text3, flex: 1, minWidth: 0 },
+  listButton: { flexDirection: "row", alignItems: "center", gap: 2, height: 36, paddingLeft: 4, paddingRight: SPACE.md, borderRadius: 18, backgroundColor: COLORS.surface2 },
+  listButtonText: { ...TYPE.callout, color: COLORS.accent, fontWeight: "700" },
+  previewScript: { ...TYPE.headline, color: COLORS.text, fontWeight: "700", flexShrink: 1, minWidth: 0 },
   previewPill: { flexDirection: "row", alignItems: "center", gap: 6, height: 34, paddingHorizontal: SPACE.md, borderRadius: 17, backgroundColor: COLORS.surface2 },
   previewPillOn: { backgroundColor: COLORS.accent },
   previewPillText: { ...TYPE.caption, color: COLORS.text2, fontWeight: "700" },

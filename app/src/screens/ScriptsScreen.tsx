@@ -41,6 +41,8 @@ export default function ScriptsScreen({ navigation }: Props) {
   const [rereading, setRereading] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [selected, setSelected] = useState<number | null>(null);
+  // Wide screens with the preview on: the list folds away; "Scripts" on the script page brings it back.
+  const [listOpen, setListOpen] = useState(false);
   const detailScroll = useScrollHost();
   const status = state.status;
   const now = useNow(1000);
@@ -55,6 +57,7 @@ export default function ScriptsScreen({ navigation }: Props) {
   const selectedId = selected !== null && list.some((s) => s.id === selected) ? selected : (runningId ?? list[0]?.id ?? null);
   // With the live preview on, the script list folds away so the simulation and the queue get the width.
   const preview = useScriptPreview(selectedId);
+  const folded = preview.shown && selectedId !== null && !listOpen;
 
   // Asks the bridge to read the list from the remote again, then reloads it.
   const reread = async () => {
@@ -175,7 +178,14 @@ export default function ScriptsScreen({ navigation }: Props) {
             accessibilityRole="button"
             accessibilityState={{ selected: active }}
             accessibilityLabel={`${s.name || `Script ${s.id}`}, ${s.events ?? s.timeline.length} events${isRunning ? (paused ? ", paused" : ", running") : ""}`}
-            onPress={() => (split ? setSelected(s.id) : navigation.navigate("ScriptDetail", { id: s.id }))}
+            onPress={() => {
+              if (split) {
+                setSelected(s.id);
+                setListOpen(false);
+              } else {
+                navigation.navigate("ScriptDetail", { id: s.id });
+              }
+            }}
             style={[styles.item, active && styles.itemActive]}
             pressedStyle={styles.itemPressed}
           >
@@ -231,26 +241,46 @@ export default function ScriptsScreen({ navigation }: Props) {
     );
   }
 
-  if (preview.shown && selectedId !== null) {
+  if (folded) {
     return (
       <Screen title="Scripts" right={right} scroll={false} maxWidth={1400} contentStyle={styles.bounded}>
-        <ScriptDetailPanel id={selectedId} fill />
+        <ScriptDetailPanel id={selectedId} fill onShowList={() => setListOpen(true)} />
       </Screen>
     );
   }
+
+  // The list shown in place of the preview: a way back to it at the top of the list.
+  const backToPreview = preview.shown ? () => setListOpen(false) : undefined;
+  // In this split the script page never shows the simulation: its Preview pill (re)opens it.
+  const showPreview = () => {
+    setListOpen(false);
+    if (!preview.on) preview.setOn(true);
+  };
 
   return (
     <Screen title="Scripts" right={right} scroll={false} maxWidth={1400} contentStyle={styles.bounded}>
       <View style={styles.split}>
         {/* Not dimmed as a whole: the script panel keeps STOP at full colour and dims the rest itself. */}
         <ScrollView style={[styles.listCol, stale && styles.dim]} contentContainerStyle={styles.colContent} refreshControl={refresh}>
+          {backToPreview ? (
+            <Tap
+              style={styles.previewBack}
+              onPress={backToPreview}
+              accessibilityRole="button"
+              accessibilityLabel="Show the preview"
+              hitSlop={6}
+            >
+              <Ionicons name="eye" size={18} color={COLORS.accent} />
+              <Text style={styles.previewBackText}>Show the preview</Text>
+            </Tap>
+          ) : null}
           {libraryLine}
           {listSection}
           {removeSection}
         </ScrollView>
         <ScrollView {...detailScroll.props} style={styles.detailCol} contentContainerStyle={styles.colContent}>
           <ScrollHostContext.Provider value={detailScroll.host}>
-            {selectedId !== null ? <ScriptDetailPanel id={selectedId} /> : null}
+            {selectedId !== null ? <ScriptDetailPanel id={selectedId} onShowPreview={showPreview} /> : null}
           </ScrollHostContext.Provider>
         </ScrollView>
       </View>
@@ -282,6 +312,17 @@ const styles = StyleSheet.create({
   detailCol: { flex: 7, minWidth: 0 },
   colContent: { gap: SPACE.lg, paddingBottom: SPACE.xl },
   dim: { opacity: 0.45 },
+  previewBack: {
+    flexDirection: "row",
+    alignItems: "center",
+    alignSelf: "flex-start",
+    gap: SPACE.xs + 2,
+    height: 36,
+    paddingHorizontal: SPACE.md,
+    borderRadius: 18,
+    backgroundColor: COLORS.surface2,
+  },
+  previewBackText: { ...TYPE.callout, color: COLORS.accent, fontWeight: "700" },
   match: { flexDirection: "row", alignItems: "center", gap: SPACE.sm, paddingHorizontal: SPACE.xs },
   matchText: { ...TYPE.headline, color: COLORS.text2, flex: 1 },
 });

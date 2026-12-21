@@ -140,8 +140,12 @@ ARMED). STOP is never dimmed, including when the status is out of date.
   shows an empty sky ("Starts with the show") when this script is not
   running. It has no controls of its own. Caption: "Simulation. The queue
   shows what the remote has fired." iPad landscape and wide web windows:
-  the script list folds away (Preview off brings it back), the simulation
-  on the left, clock, controls and the queue on the right. iPad portrait:
+  the script list folds away, the simulation on the left, clock, controls
+  and the queue on the right. "Scripts" at the top of the script page
+  (beside its name) shows the list again, with "Matches ..." and Remove all
+  scripts, in place of the simulation; "Show the preview" above the list,
+  the Preview switch or picking a script folds it away again. Preview off
+  keeps the list beside the script. iPad portrait:
   the simulation on top (about a third of the screen), the rest below.
   Phones: a 16:9 panel (at most 35% of the screen) between the controls and
   the queue. On by default on iPad, off on phones, remembered per device
