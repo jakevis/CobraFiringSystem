@@ -30,6 +30,7 @@ import { FireBanner } from "../components/BridgeBits";
 import { Pulse } from "../components/Cues";
 import { HoldButton } from "../components/HoldButton";
 import { FiredIcon, RehearseIcon, ScriptIcon, StopIcon } from "../components/icons";
+import { RemoveScriptsSection } from "../components/RemoveScripts";
 import { RestartRemoteButton, RestartRemoteLine, useRemoteRestart } from "../components/RemoteRestart";
 import { Screen } from "../components/Screen";
 import { LivePreview, NO_PREVIEW_LINE } from "../components/LivePreview";
@@ -634,6 +635,14 @@ export function ScriptDetailPanel({
       </SectionBlock>
     </Section>
   );
+  // Also on the Scripts list; here too when that list is not beside this page (folded away for
+  // the preview, or a separate screen on a phone). `onShowPreview` is only passed beside the list.
+  const remoteSections = (
+    <>
+      {restartSection}
+      {onShowPreview ? null : <RemoveScriptsSection running={running} />}
+    </>
+  );
 
   const header = (
     <>
@@ -722,16 +731,17 @@ export function ScriptDetailPanel({
   if (side) {
     return (
       <View style={styles.sideRoot}>
-        {sim}
         <View style={styles.sideCol}>
           <View style={styles.pinTop}>{header}</View>
           <ScrollView {...listScroll.props} style={styles.pinList} contentContainerStyle={styles.pinListContent}>
             <ScrollHostContext.Provider value={listScroll.host}>
               {timeline}
-              {restartSection}
+              {remoteSections}
             </ScrollHostContext.Provider>
           </ScrollView>
         </View>
+        {/* The simulation on the right: controls and queue sit next to the navigation, where the hands are. */}
+        {sim}
       </View>
     );
   }
@@ -746,7 +756,7 @@ export function ScriptDetailPanel({
         <ScrollView {...listScroll.props} style={styles.pinList} contentContainerStyle={styles.pinListContent}>
           <ScrollHostContext.Provider value={listScroll.host}>
             {timeline}
-            {restartSection}
+            {remoteSections}
           </ScrollHostContext.Provider>
         </ScrollView>
       </View>
@@ -757,7 +767,7 @@ export function ScriptDetailPanel({
     <>
       {header}
       {timeline}
-      {restartSection}
+      {remoteSections}
     </>
   );
 }

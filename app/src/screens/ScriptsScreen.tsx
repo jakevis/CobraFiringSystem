@@ -7,13 +7,14 @@ import { useEffect, useState } from "react";
 import { RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 
-import { clearScriptsCommand, readScriptsCommand } from "../api/commands";
+import { readScriptsCommand } from "../api/commands";
 import { formatScriptTime, runningScript, scriptLengthCs, UNKNOWN_SCRIPT_LINE } from "../api/scripts";
 import { ScrollHostContext, useScrollHost } from "../components/AutoScroll";
 import { bridgeProblem } from "../components/BridgeBits";
 import { RehearseIcon, ScriptIcon } from "../components/icons";
+import { RemoveScriptsSection } from "../components/RemoveScripts";
 import { Screen, useOpenSettings } from "../components/Screen";
-import { Chip, ConfirmButton, EmptyState, IconButton, Section, SectionBlock, Tap } from "../components/ui";
+import { Chip, EmptyState, IconButton, Section, Tap } from "../components/ui";
 import { useBridge } from "../hooks/useBridge";
 import { useCommand } from "../hooks/useCommand";
 import { useLayout } from "../hooks/useLayout";
@@ -39,7 +40,6 @@ export default function ScriptsScreen({ navigation }: Props) {
   const { lib } = useLibrary();
   const openSettings = useOpenSettings();
   const [rereading, setRereading] = useState(false);
-  const [clearing, setClearing] = useState(false);
   const [selected, setSelected] = useState<number | null>(null);
   // Wide screens with the preview on: the list folds away; "Scripts" on the script page brings it back.
   const [listOpen, setListOpen] = useState(false);
@@ -67,21 +67,6 @@ export default function ScriptsScreen({ navigation }: Props) {
       if (reply.ok) setTimeout(() => void load(), 2000);
     } finally {
       setRereading(false);
-    }
-  };
-
-  // Erases every script on the remote. The bridge reads the list again by
-  // itself about 10 s later; reload then, and once sooner in case it is quick.
-  const clearAll = async () => {
-    setClearing(true);
-    try {
-      const reply = await run("Remove all scripts", clearScriptsCommand());
-      if (reply.ok) {
-        setTimeout(() => void load(), 3000);
-        setTimeout(() => void load(), 12000);
-      }
-    } finally {
-      setClearing(false);
     }
   };
 
@@ -208,28 +193,7 @@ export default function ScriptsScreen({ navigation }: Props) {
     </Section>
   );
 
-  const removeSection = (
-    <Section
-      title="Remove from the remote"
-      footer={
-        rs.running
-          ? "Stop the running script first."
-          : "Erases every script stored on the remote. The library is not touched, so a show can be sent again. Tap, then tap again within 4 s."
-      }
-    >
-      <SectionBlock>
-        <ConfirmButton
-          label="Remove all scripts"
-          confirmLabel="Tap again to remove all"
-          icon="trash-outline"
-          onConfirm={clearAll}
-          loading={clearing}
-          disabled={rs.running}
-          accessibilityHint="Erases every script stored on the remote. Tap twice."
-        />
-      </SectionBlock>
-    </Section>
-  );
+  const removeSection = <RemoveScriptsSection running={rs.running} />;
 
   if (!split) {
     return (
