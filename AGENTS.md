@@ -152,8 +152,12 @@ hard way:
 - 0x23 (remote channel) and 0x27 (module mode) work on 6.1.9; 0x80/0x81
   need remote firmware 7.2+.
 - 0x67 fires when armed by hand; 0x22 (arm) is ignored.
-- Script play (0x78) and stop (0x71) work; the remote sends 0x46 progress
-  frames about 10 times a second.
+- Start a script with play (0x68, control command `play_legacy`). 0x78 is a
+  jump to a row: with row 0 it skipped the first event on 6.1.9. Stop is
+  0x71.
+- While a script runs the remote sends 0x46 progress frames about 10 times a
+  second, also when it was started at the remote (the bridge then has no
+  script number). While paused they continue with the elapsed time frozen.
 - Fired cues: read each channel with 0x6B (1-byte channel on 6.1.9). The
   14-byte 0x42 reply has channel BE16 in bytes 4-5, fired cues in bytes 6-8
   and the last fired cue (one for the whole remote) in 9-11, six cues per
