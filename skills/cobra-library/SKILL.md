@@ -125,6 +125,7 @@ import. (Without it the app uses the person's only show, or asks them.)
 | `price` | no | A number per piece, if the sheet shows prices, rounded to cents, no currency sign. When the line shows "N ×" and a line total, price = total / (N x units per case x `per_pack`); otherwise the unit price divided by the pieces it buys. Order-wide discounts are not applied. Say how you worked it out in the summary. |
 | `per_pack` | no | Whole number 1 or more. Only for a box of shells fired one per cue (identical or assorted, contents known or not). Then `qty` counts boxes bought and pieces owned = `qty` x `per_pack` (16 packs of 6 = 96 shells); the app counts shells one by one. Not for single shots (multiply into `qty`, as in the worked example), cakes or compounds. See "Shell boxes". |
 | effect fields | no | `colours`, `burst`, `rising`, `pattern`, `breaks`, `height_m`, `segments`, `variants`: what the firework looks like, for the app's preview. See "Effect fields". |
+| `fired` | no | Never write it from an order sheet. Whole number 0 or more: pieces already fired and gone, kept by the app when a show is archived as fired. Keep it as it is when updating an item the person already has. |
 
 #### Effect fields (all optional, only what the sheet or name states)
 
@@ -234,9 +235,13 @@ inch (44 mm) canister shells. Set `calibre_mm` 44 only when the listing
 says 1.75" or the product family is known to be 1.75" shells, and put
 "advertised 6 inch break" in `notes`. Never write 125 or 150 for them.
 
-Stock is one pile shared by every show. The app counts, per show, the cues
-in that show's cue map that use an item; one show cannot use more than is
-owned, but two shows may reuse the same pieces.
+Stock is shared by every show, and every show fires for real: what is on
+a cue in one show is used up and is not there for another. The app adds up
+the pieces on the cues of all shows; together they cannot use more than is
+owned (a warning names the shows). Left = owned - `fired` - the pieces on
+cues in shows that are not archived: a show with `"archived": true` claims
+no stock. Never add or change `archived`, `fired`, `fired_pieces` or
+`last_fired` on a show; the app sets them.
 
 ### positions: where things stand (only from a person's layout)
 

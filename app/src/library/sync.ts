@@ -83,7 +83,7 @@ function parseKey(key: ItemKey): Ref | null {
   const showId = slash >= 0 ? rest.slice(0, slash) : null;
   const id = slash >= 0 ? rest.slice(slash + 1) : rest;
   if (kind === "scene") return top("scenes", (x) => (x as Scene).id === rest);
-  if (kind === "show") return { ...top("shows", (x) => (x as Show).id === rest), core: showCore, merge: (old, item) => ({ ...showCore(item), ...pick(old as Show) }) };
+  if (kind === "show") return { ...top("shows", (x) => (x as Show).id === rest), core: showCore, merge: (old, item) => ({ ...(showCore(item) as Show), ...pick(old as Show) }) };
   if (kind === "mod") return top("modules", (x) => (x as PlannedModule).channel === Number(rest));
   if (kind === "stock") return top("stock", (x) => (x as StockItem).id === rest);
   if (kind === "inv") return showId === null ? top("inventory", (x) => (x as InventoryItem).id === id) : inShow(showId, "inventory", (x) => (x as InventoryItem).id === id);

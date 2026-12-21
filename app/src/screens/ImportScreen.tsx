@@ -1,5 +1,8 @@
 /**
- * Paste import: the person asks an AI assistant to turn an order sheet (or
+ * Import: a file (an export of a show or the whole library, picked with the
+ * document picker, chosen or dropped on the web) or pasted text. An export
+ * file, as a file or pasted, goes through the export merge
+ * (components/ExportImport.tsx). Otherwise it is a paste import: the person asks an AI assistant to turn an order sheet (or
  * a wiring plan, or scene ideas) into a Cobra Bridge import, and pastes the
  * answer here. The import is found in the text, applied as "Add items" or
  * "Replace with" to a copy, previewed per section with warnings and
@@ -8,10 +11,13 @@
  */
 import Ionicons from "@expo/vector-icons/Ionicons";
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Platform, StyleSheet, Text, TextInput, View } from "react-native";
 
+import { ExportImportPanel } from "../components/ExportImport";
 import { ChipGrid, ConflictBanner, SaveState } from "../components/LibraryBits";
+import { droppedFile, pickTextFile, PickedFile } from "../lib/files";
+import { kbText, readExport } from "../library/exportDoc";
 import { Screen } from "../components/Screen";
 import { Button, Chip, Section, Tap } from "../components/ui";
 import { useLayout } from "../hooks/useLayout";
@@ -87,13 +93,53 @@ function Done({ summary, hasStock, onStock, onAnother }: { summary: string; hasS
   );
 }
 
-export function ImportPanel({ onDone }: { onDone: (openStock: boolean) => void }) {
+export function ImportPanel({ onDone, onShows, pickAtOnce }: { onDone: (openStock: boolean) => void; onShows: () => void; pickAtOnce?: boolean }) {
   const { lib, mutate } = useLibrary();
-  const [text, setText] = useState("");
+  const [typed, setTyped] = useState("");
+  const [file, setFile] = useState<PickedFile | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const text = file ? file.text : typed;
+  const setText = (t: string) => {
+    setFile(null);
+    setTyped(t);
+  };
+  const openPicker = () =>
+    pickTextFile().then(
+      (f) => {
+        if (f) setFile(f);
+      },
+      (e: unknown) => setFileError(`Could not open the file: ${e instanceof Error ? e.message : String(e)}`),
+    );
+  const pickFile = () => {
+    setFileError(null);
+    void openPicker();
+  };
+  useEffect(() => {
+    if (pickAtOnce) void openPicker();
+    // once, when opened with Import file
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  // Web: a file dropped anywhere on the page.
+  useEffect(() => {
+    if (Platform.OS !== "web" || typeof window === "undefined") return;
+    const over = (e: DragEvent) => e.preventDefault();
+    const drop = (e: DragEvent) => {
+      e.preventDefault();
+      void droppedFile(e).then((f) => f && setFile(f));
+    };
+    window.addEventListener("dragover", over);
+    window.addEventListener("drop", drop);
+    return () => {
+      window.removeEventListener("dragover", over);
+      window.removeEventListener("drop", drop);
+    };
+  }, []);
+  const exported = useMemo(() => (text.trim() ? readExport(text) : null), [text]);
+  const isExport = exported !== null && exported.ok !== "not-export";
   const [mode, setMode] = useState<ImportMode>("add");
   const [clipError, setClipError] = useState<string | null>(null);
   const [done, setDone] = useState<{ summary: string; hasStock: boolean } | null>(null);
-  const found = useMemo(() => (text.trim() ? findImport(text) : null), [text]);
+  const found = useMemo(() => (text.trim() && !isExport ? findImport(text) : null), [text, isExport]);
   const doc: ImportDoc | null = found?.ok ? found.doc : null;
   // Cue maps (inventory, positions, module positions) go into one show: the import's, or picked here.
   const [showChoice, setShowChoice] = useState<string | null>(null);
@@ -143,30 +189,55 @@ export function ImportPanel({ onDone }: { onDone: (openStock: boolean) => void }
 
   return (
     <>
-      <Section title="1 · Paste">
+      <Section title="1 · A file, or paste">
         <View style={styles.block}>
-          <TextInput
-            value={text}
-            onChangeText={setText}
-            multiline
-            placeholder="Paste the assistant's whole answer here"
-            placeholderTextColor={COLORS.text3}
-            autoCorrect={false}
-            autoCapitalize="none"
-            spellCheck={false}
-            accessibilityLabel="Import text"
-            style={styles.box}
-            textAlignVertical="top"
-          />
           <View style={styles.buttons}>
-            {clipboard ? <Button label="Paste from clipboard" icon="clipboard-outline" onPress={() => void paste()} /> : null}
-            {text ? <Button label="Clear" variant="plain" onPress={() => setText("")} /> : null}
+            <Button label="Choose a file" icon="document-outline" variant={file ? "tinted" : "filled"} onPress={pickFile} />
+            {Platform.OS === "web" ? <Text style={styles.hint}>or drop one on this page</Text> : null}
           </View>
-          {clipError ? <Text style={styles.error}>{clipError}</Text> : null}
-          <Text style={styles.hint}>
-            Ask any AI assistant to turn your order sheet into a Cobra Bridge import (it can use the cobra-library skill in the project on GitHub), then paste its
-            answer here.
-          </Text>
+          {fileError ? <Text style={styles.error}>{fileError}</Text> : null}
+          {file ? (
+            <View style={styles.fileRow}>
+              <Ionicons name="document-text-outline" size={20} color={COLORS.text2} />
+              <Text style={styles.fileName} numberOfLines={2}>
+                {file.name} · {kbText(file.text.length)}
+              </Text>
+              <Button label="Clear" variant="plain" size="sm" onPress={() => setFile(null)} />
+            </View>
+          ) : null}
+          {file ? null : (
+            <>
+              <Text style={styles.hint}>A file exported from this app (a show or the whole library), or paste an AI assistant&apos;s answer or an export below.</Text>
+              <TextInput
+                value={typed}
+                onChangeText={setText}
+                multiline
+                placeholder="Paste the assistant's whole answer here"
+                placeholderTextColor={COLORS.text3}
+                autoCorrect={false}
+                autoCapitalize="none"
+                spellCheck={false}
+                accessibilityLabel="Import text"
+                style={styles.box}
+                textAlignVertical="top"
+              />
+              <View style={styles.buttons}>
+                {clipboard ? <Button label="Paste from clipboard" icon="clipboard-outline" onPress={() => void paste()} /> : null}
+                {typed && !file ? <Button label="Clear" variant="plain" onPress={() => setText("")} /> : null}
+              </View>
+              {clipError ? <Text style={styles.error}>{clipError}</Text> : null}
+              <Text style={styles.hint}>
+                Ask any AI assistant to turn your order sheet into a Cobra Bridge import (it can use the cobra-library skill in the project on GitHub), then paste its
+                answer here.
+              </Text>
+            </>
+          )}
+          {exported && exported.ok === false ? (
+            <View style={styles.errorBox} accessibilityRole="alert">
+              <Ionicons name="close-circle" size={18} color={COLORS.armedText} />
+              <Text style={styles.error}>{exported.error}</Text>
+            </View>
+          ) : null}
           {found && !found.ok ? (
             <View style={styles.errorBox} accessibilityRole="alert">
               <Ionicons name="close-circle" size={18} color={COLORS.armedText} />
@@ -182,6 +253,18 @@ export function ImportPanel({ onDone }: { onDone: (openStock: boolean) => void }
         </View>
       </Section>
 
+      {exported && exported.ok === true ? (
+        <ExportImportPanel
+          key={text.length + (file?.name ?? "")}
+          file={exported.file}
+          fileName={file?.name ?? null}
+          onDone={onShows}
+          onAnother={() => {
+            setFile(null);
+            setTyped("");
+          }}
+        />
+      ) : null}
       {doc && result ? (
         <>
           <Section title="2 · How">
@@ -285,13 +368,17 @@ function WarningList({ warnings }: { warnings: string[] }) {
   );
 }
 
-export default function ImportScreen({ navigation }: Props) {
+export default function ImportScreen({ navigation, route }: Props) {
   const { tablet } = useLayout();
+  const [pickAtOnce] = useState(() => route.params?.pick === true);
   const back = () => (navigation.canGoBack() ? navigation.goBack() : navigation.navigate("LibraryHome", undefined));
   return (
-    <Screen title="Paste import" subtitle="From an AI assistant's answer" onBack={back} maxWidth={tablet ? 900 : undefined}>
+    <Screen title="Import" subtitle="A file, or an AI assistant's answer" onBack={back} maxWidth={tablet ? 900 : undefined}>
       <ConflictBanner />
-      <ImportPanel onDone={(stock) => navigation.navigate("LibraryHome", { tab: stock ? "Stock" : "Scenes" })} />
+      <ImportPanel
+        pickAtOnce={pickAtOnce}
+        onDone={(stock) => navigation.navigate("LibraryHome", { tab: stock ? "Stock" : "Scenes" })}
+        onShows={() => navigation.navigate("LibraryHome", { tab: "Shows" })} />
     </Screen>
   );
 }
@@ -311,6 +398,8 @@ const styles = StyleSheet.create({
     fontSize: 13,
   },
   buttons: { flexDirection: "row", gap: SPACE.sm, flexWrap: "wrap", alignItems: "center" },
+  fileRow: { flexDirection: "row", gap: SPACE.sm, alignItems: "center", padding: SPACE.sm, borderRadius: RADIUS.md, backgroundColor: COLORS.surface2 },
+  fileName: { ...TYPE.callout, color: COLORS.text, flex: 1 },
   hint: { ...TYPE.caption, color: COLORS.text3, fontWeight: "400" },
   found: { ...TYPE.callout, color: COLORS.continuityText },
   errorBox: { flexDirection: "row", gap: SPACE.sm, alignItems: "flex-start" },

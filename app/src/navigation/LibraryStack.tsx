@@ -11,7 +11,8 @@ export type LibraryStackParamList = {
   SceneEdit: { id: string };
   ShowEdit: { id: string };
   PackingList: { id: string };
-  Import: undefined;
+  /** pick: open the file chooser at once (Import file). */
+  Import: { pick?: boolean } | undefined;
 };
 
 const Stack = createNativeStackNavigator<LibraryStackParamList>();
@@ -23,7 +24,7 @@ export default function LibraryStack() {
       <Stack.Screen name="SceneEdit" options={{ title: "Scene" }} component={SceneEditScreen} />
       <Stack.Screen name="ShowEdit" options={{ title: "Show" }} component={ShowEditScreen} />
       <Stack.Screen name="PackingList" options={{ title: "Packing list" }} component={PackingListScreen} />
-      <Stack.Screen name="Import" options={{ title: "Paste import" }} component={ImportScreen} />
+      <Stack.Screen name="Import" options={{ title: "Import" }} component={ImportScreen} />
     </Stack.Navigator>
   );
 }

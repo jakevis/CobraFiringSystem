@@ -45,13 +45,15 @@ import {
   setCueQty,
   setPosition,
   stockById,
-  stockUsage,
+  isArchived,
+  leftText,
+  stockUsageByShow,
   stockVariants,
 } from "../library/model";
 import { COLORS, RADIUS, SPACE, TYPE } from "../theme";
-import { leftText, stockDetails } from "./StockPanel";
+import { stockDetails } from "./StockPanel";
 
-/** Pick the firework for a cue from stock: search, each with how many are left. */
+/** Pick the firework for a cue from stock: search, each with how many are left (after every show's cues). */
 function StockPick({
   stockId,
   ownId,
@@ -61,7 +63,7 @@ function StockPick({
   onClear,
 }: {
   stockId: string | null;
-  /** The stock item and piece count this cue has saved now (counted in `left` already). */
+  /** The stock item and piece count this cue has saved now (counted in `left` already, with every other show's cues). */
   ownId: string | null;
   ownQty: number;
   /** Pieces this cue will carry once saved. */
@@ -69,14 +71,18 @@ function StockPick({
   onPick: (id: string) => void;
   onClear: () => void;
 }) {
-  const { view: lib } = useCueShow();
-  const uses = stockUsage(lib);
+  const { view: lib, show } = useCueShow();
+  // the view holds every show: left counts the pieces on cues in all of them
+  const uses = stockUsageByShow(lib);
   const [q, setQ] = useState("");
   const [open, setOpen] = useState(stockId === null);
   if (!uses.length) return <Text style={styles.hint}>Fireworks listed under Stock can be picked here, with how many are left.</Text>;
   const chosen = uses.find((u) => u.item.id === stockId) ?? null;
   // Left once this cue is saved: the cue counts its pieces against what it carries.
-  const leftAfter = (id: string, left: number) => left + (id === ownId ? ownQty : 0) - qty;
+  // An archived show claims no stock: its cues do not change what is left.
+  const claims = !isArchived(show);
+  const leftAfter = (id: string, left: number) => (claims ? left + (id === ownId ? ownQty : 0) - qty : left);
+  const otherShows = (u: (typeof uses)[number]) => u.shows.filter((x) => x.show.id !== show?.id);
   const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const hits = uses.filter((u) => {
     const hay = [u.item.name, u.item.category, u.item.sku, u.item.supplier].filter((x) => typeof x === "string").join(" ").toLowerCase();
@@ -93,7 +99,10 @@ function StockPick({
               {chosen.item.name}
             </Text>
             <Text style={[styles.meta, leftAfter(chosen.item.id, chosen.left) < 0 && { color: COLORS.armedText }]}>
-              {leftText({ left: leftAfter(chosen.item.id, chosen.left) })} after this cue · {chosen.units} owned
+              {leftText({ left: leftAfter(chosen.item.id, chosen.left) })}
+              {claims ? " after this cue" : " (archived show: not counted)"} · {chosen.units} owned
+              {chosen.fired ? `, ${chosen.fired} fired` : ""}
+              {otherShows(chosen).length ? ` · also in ${otherShows(chosen).map((x) => `${x.show.name}: ${x.used}`).join(", ")}` : ""}
             </Text>
           </View>
           <Button label="Not from stock" size="sm" variant="plain" onPress={onClear} />

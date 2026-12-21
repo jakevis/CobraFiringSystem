@@ -90,7 +90,8 @@ export interface StockVariant extends EffectFields {
 /**
  * A firework owned, before (or apart from) being put on a cue. `qty`
  * absent means 1. Used and left are derived from the inventory entries
- * whose `stock_id` is this id (the sum of their `qty`), never stored.
+ * whose `stock_id` is this id, in every show's cue map (the sum of their
+ * `qty`), never stored.
  */
 export interface StockItem extends EffectFields {
   id: string;
@@ -105,6 +106,12 @@ export interface StockItem extends EffectFields {
   notes?: string;
   /** Pieces per pack (shells in an assortment): `qty` counts packs, used and left count pieces. */
   per_pack?: number;
+  /**
+   * Pieces already fired (gone), counted when a show is archived as fired
+   * and corrected by hand in the stock editor. Left = owned - fired - the
+   * pieces on cues in shows that are not archived. Absent means 0.
+   */
+  fired?: number;
   /** Effect details (EffectFields, all optional; anything missing is guessed from the name and notes). */
   /** Break height in metres, overriding the height worked out from the calibre. */
   height_m?: number;
@@ -155,6 +162,14 @@ export interface Show {
   inventory?: InventoryItem[];
   positions?: FiringPosition[];
   module_positions?: ModulePosition[];
+  /** Archived: kept and viewable, but claims no stock (left out of used, left and the over warnings). */
+  archived?: boolean;
+  /** Archived as fired on this date (YYYY-MM-DD): its pieces were added to the stock items' `fired`. */
+  fired?: string;
+  /** With `fired`: the pieces added to each stock item's `fired` then (stock id -> pieces), so they can be put back exactly. */
+  fired_pieces?: Record<string, number>;
+  /** The date it was last fired, kept when it is unarchived to fire again. */
+  last_fired?: string;
   [extra: string]: unknown;
 }
 
@@ -486,8 +501,8 @@ export function stockPerPack(item: StockItem): number {
 }
 
 /**
- * Used and left over one cue map: call it on a show view (showView) for one
- * show; stockUsageByShow gives every show.
+ * Pieces of each stock item on one cue map: call it on a show view
+ * (showView) for one show. What is left takes every show: stockUsageByShow.
  */
 export interface StockUse {
   item: StockItem;
@@ -500,8 +515,6 @@ export interface StockUse {
   cues: InventoryItem[];
   /** Pieces on those cues: the sum of each cue's qty (cueQty). */
   used: number;
-  /** units - used; below 0 means more on cues than owned. */
-  left: number;
 }
 
 /** Pieces of its stock item on one cue: the entry's `qty` when a whole number 1 or more, else 1. */
@@ -529,7 +542,7 @@ export function cueName(item: { name?: unknown; qty?: unknown }): string {
   return `${n} × ${name}`;
 }
 
-/** Used and left for every stock item, in stock order. */
+/** Pieces on one cue map's cues for every stock item, in stock order. */
 export function stockUsage(lib: Library): StockUse[] {
   const byId = new Map<string, InventoryItem[]>();
   for (const i of lib.inventory) {
@@ -541,26 +554,30 @@ export function stockUsage(lib: Library): StockUse[] {
     const qty = stockQty(item);
     const perPack = stockPerPack(item);
     const used = cues.reduce((n, c) => n + cueQty(c), 0);
-    return { item, qty, perPack, units: qty * perPack, cues, used, left: qty * perPack - used };
+    return { item, qty, perPack, units: qty * perPack, cues, used };
   });
 }
 
-/** One stock item's use in each show that uses it. Stock is one pile; nothing is consumed between shows. */
+/**
+ * One stock item across every show. Every show fires for real and uses up
+ * what is on its cues, so a piece on a cue in one show is not there for
+ * another: left = owned - fired - the pieces on cues in all shows that are
+ * not archived (an archived show claims nothing). */
 export interface StockShowUse {
   item: StockItem;
   qty: number;
   perPack: number;
   units: number;
-  /** Shows with at least one cue carrying the item, in show order. */
+  /** Shows (not archived) with at least one cue carrying the item, in show order. */
   shows: { show: Show; used: number; cues: InventoryItem[] }[];
-  /** The most any one show uses. */
-  maxUsed: number;
-  /** units - maxUsed: what the busiest show leaves. */
+  /** Pieces already fired (stock `fired`). */
+  fired: number;
+  /** Archived shows with cues carrying the item: shown, but they claim nothing. */
+  archived: { show: Show; used: number; cues: InventoryItem[] }[];
+  /** Pieces on cues across all shows that are not archived. */
+  used: number;
+  /** units - fired - used: what no show has claimed. Below 0: the shows together need more than is left unfired. */
   left: number;
-  /** Shows that need more than owned. */
-  over: Show[];
-  /** Pieces on cues across all shows together (not consumed: a show reuses what another used). */
-  total: number;
 }
 
 export function stockUsageByShow(lib: Library): StockShowUse[] {
@@ -569,10 +586,132 @@ export function stockUsageByShow(lib: Library): StockShowUse[] {
     const qty = stockQty(item);
     const perPack = stockPerPack(item);
     const units = qty * perPack;
-    const shows = per.map((p) => ({ show: p.show, used: p.uses[i].used, cues: p.uses[i].cues })).filter((x) => x.used > 0);
-    const maxUsed = shows.reduce((m, x) => Math.max(m, x.used), 0);
-    return { item, qty, perPack, units, shows, maxUsed, left: units - maxUsed, over: shows.filter((x) => x.used > units).map((x) => x.show), total: shows.reduce((n, x) => n + x.used, 0) };
+    const fired = stockFired(item);
+    const all = per.map((p) => ({ show: p.show, used: p.uses[i].used, cues: p.uses[i].cues })).filter((x) => x.used > 0);
+    const shows = all.filter((x) => !isArchived(x.show));
+    const used = shows.reduce((n, x) => n + x.used, 0);
+    return { item, qty, perPack, units, fired, shows, archived: all.filter((x) => isArchived(x.show)), used, left: units - fired - used };
   });
+}
+
+/** "4 left", "none left", "over by 2". */
+export function leftText(u: { left: number }): string {
+  return u.left > 0 ? `${u.left} left` : u.left === 0 ? "none left" : `over by ${-u.left}`;
+}
+
+/** "over by 2: Christmas 3 + New Years 1, you own 2" (for an item whose shows together need more than owned), ", 4 fired" when some are fired. */
+export function overText(u: StockShowUse): string {
+  const claims = u.shows.map((x) => `${x.show.name} ${x.used}`).join(" + ");
+  return `over by ${-u.left}: ${claims ? `${claims}, ` : ""}you own ${u.units}${u.fired ? `, ${u.fired} fired` : ""}`;
+}
+
+// ---------------------------------------------------------------- archived and fired shows
+
+/** An archived show: kept and viewable, but it claims no stock. */
+export function isArchived(show: { archived?: unknown } | null | undefined): boolean {
+  return show?.archived === true;
+}
+
+/** Pieces of a stock item already fired: `fired` when a whole number 0 or more, else 0. */
+export function stockFired(item: StockItem): number {
+  return typeof item.fired === "number" && Number.isInteger(item.fired) && item.fired >= 0 ? item.fired : 0;
+}
+
+/** Today as YYYY-MM-DD, local time. */
+export function todayIso(now = new Date()): string {
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}`;
+}
+
+/** "25 Dec 2026" for a YYYY-MM-DD date (the text as is when it is not one). */
+export function dateText(iso: unknown): string {
+  if (typeof iso !== "string") return "";
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (!m) return iso;
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return `${Number(m[3])} ${months[Number(m[2]) - 1] ?? m[2]} ${m[1]}`;
+}
+
+/** Pieces of each stock item on one show's cues (stock id -> pieces; only items in the stock, only above 0). */
+export function showStockPieces(lib: Library, showId: string): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const u of stockUsage(showView(lib, showId))) if (u.used > 0) out[u.item.id] = u.used;
+  return out;
+}
+
+const setFired = (item: StockItem, n: number): StockItem => {
+  const next = { ...item };
+  if (n > 0) next.fired = n;
+  else delete next.fired;
+  return next;
+};
+
+/**
+ * Archives a show: it keeps everything but claims no stock. With `firedOn`
+ * (a date), it was fired: the pieces on its cues are added to each stock
+ * item's `fired`, so stock stays true once the fireworks are gone, and the
+ * show remembers the date and the pieces. Returns the stock ids changed too.
+ */
+export function archiveShow(lib: Library, showId: string, firedOn?: string | null): { lib: Library; stockChanged: string[] } {
+  const show = showById(lib, showId);
+  if (!show) return { lib, stockChanged: [] };
+  const next: Show = { ...show, archived: true };
+  let stock = lib.stock;
+  const stockChanged: string[] = [];
+  if (firedOn) {
+    const pieces = showStockPieces(lib, showId);
+    next.fired = firedOn;
+    if (Object.keys(pieces).length) next.fired_pieces = pieces;
+    else delete next.fired_pieces;
+    stock = (lib.stock ?? []).map((s) => {
+      if (!pieces[s.id]) return s;
+      stockChanged.push(s.id);
+      return setFired(s, stockFired(s) + pieces[s.id]);
+    });
+  }
+  const out: Library = { ...lib, shows: lib.shows.map((s) => (s.id === showId ? next : s)) };
+  if (stock) out.stock = stock;
+  return { lib: out, stockChanged };
+}
+
+/**
+ * Unarchives a show: it claims stock again. For a show archived as fired,
+ * `putBack` true takes its pieces off the stock items' `fired` again (never
+ * below 0; a mistaken "archive as fired"); false keeps them fired and keeps
+ * the date as `last_fired` (it was fired, and firing it again needs new
+ * fireworks: the stock page shows what is short).
+ */
+export function unarchiveShow(lib: Library, showId: string, putBack = false): { lib: Library; stockChanged: string[] } {
+  const show = showById(lib, showId);
+  if (!show) return { lib, stockChanged: [] };
+  const next: Show = { ...show };
+  delete next.archived;
+  let stock = lib.stock;
+  const stockChanged: string[] = [];
+  if (typeof show.fired === "string") {
+    if (putBack) {
+      const raw = show.fired_pieces;
+      const pieces: Record<string, number> =
+        raw && typeof raw === "object" && !Array.isArray(raw)
+          ? Object.fromEntries(Object.entries(raw).filter(([, n]) => Number.isInteger(n) && n > 0))
+          : showStockPieces(lib, showId);
+      stock = (lib.stock ?? []).map((s) => {
+        if (!pieces[s.id] || !stockFired(s)) return s;
+        stockChanged.push(s.id);
+        return setFired(s, Math.max(0, stockFired(s) - pieces[s.id]));
+      });
+    } else next.last_fired = show.fired;
+    delete next.fired;
+    delete next.fired_pieces;
+  }
+  const out: Library = { ...lib, shows: lib.shows.map((s) => (s.id === showId ? next : s)) };
+  if (stock) out.stock = stock;
+  return { lib: out, stockChanged };
+}
+
+/** Active shows first, then the archived ones, each in library order. */
+export function showsActiveFirst(lib: Library): { active: Show[]; archived: Show[] } {
+  return { active: lib.shows.filter((s) => !isArchived(s)), archived: lib.shows.filter(isArchived) };
 }
 
 /** A compound cake: `compound: true`, or the word "compound" in its name. Its `segments` are its chained cakes. */

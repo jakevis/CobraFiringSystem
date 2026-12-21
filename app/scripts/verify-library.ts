@@ -27,7 +27,7 @@ import {
   setModulePosition,
   stockUsage,
 } from "../src/library/model";
-import { applyView, cueName, cueQty, editShow, setCueQty, isCompound, emptyLibrary, Library, moduleAt, moduleOverlaps, newShow, parseLibrary, plannedModules, removedChannels, removeModule, removeScene, removeStockItem, Scene, setScene, setShow, showView, sortedEvents, stockUsageByShow } from "../src/library/model";
+import { applyView, cueName, cueQty, editShow, setCueQty, isCompound, emptyLibrary, Library, moduleAt, moduleOverlaps, newShow, parseLibrary, plannedModules, removedChannels, removeModule, removeScene, removeStockItem, Scene, setScene, setShow, showView, sortedEvents, stockUsageByShow, leftText, overText } from "../src/library/model";
 import { compareWithRemote, matchingShow, remoteHolds, remoteHoldsText } from "../src/library/remoteCheck";
 import { describeKey, differingKeys, invKey, mergeStored, mposKey, posKey, posOrderKey, rebase, resolve, sceneKey, showKey, stableStringify } from "../src/library/sync";
 import { emptyStored, StoredLibrary } from "../src/storage/library";
@@ -247,7 +247,7 @@ check("time: bad", [parseTimeInput("x"), parseTimeInput("1.234"), parseTimeInput
   }));
   const busy2 = editShow(busy, "a", (x) => ({ ...x, inventory: [{ ...x.inventory[0], stock_id: "st1" }] }));
   const u = stockUsageByShow(busy2)[0];
-  check("stock by show", [u.shows.map((x) => [x.show.id, x.used]), u.maxUsed, u.left, u.over.map((x) => x.id), u.total], [[["a", 1], ["b", 3]], 3, -1, ["b"], 4]);
+  check("stock by show: left is owned minus every show together", [u.shows.map((x) => [x.show.id, x.used]), u.used, u.left, leftText(u), overText(u)], [[["a", 1], ["b", 3]], 4, -2, "over by 2", "over by 2: A 1 + B 3, you own 2"]);
   const gone = removeStockItem(busy2, "st1");
   check("remove stock unlinks in every show", [gone.cuesChanged.length, gone.lib.shows.flatMap((x) => x.inventory ?? []).some((i) => i.stock_id)], [4, false]);
 
@@ -652,7 +652,7 @@ check("units: foot constant", M_PER_FT, 0.3048);
   const odd = validateLibrary(lib({ colours: ["mauve"], burst: "sparkle", rising: "loud", pattern: "spiral", shots: 30, segments: [{ shots: 10 }, { shots: 10 }] }, { variant: "x" }));
   check("stock effect: unknown words and a sum that differs are warnings", [odd.errors, ["mauve", "sparkle", "loud", "spiral", "add up to 20", 'variant "x"'].map((k) => odd.warnings.some((w) => w.includes(k)))], [[], Array(6).fill(true)]);
   const packs = lib({ qty: 2, per_pack: 6 });
-  check("per pack: used and left count pieces", stockUsage(packs).map((u) => [u.qty, u.perPack, u.units, u.used, u.left]), [[2, 6, 12, 1, 11]]);
+  check("per pack: owned and used count pieces", stockUsage(packs).map((u) => [u.qty, u.perPack, u.units, u.used]), [[2, 6, 12, 1]]);
   check("per pack: more cues than pieces warns in pieces", validateLibrary(lib({ qty: 0, per_pack: 6 })).warnings.some((w) => w.includes("only 0 are owned")), true);
   const v = { variants: [{ name: "Red peony" }, { name: "Green ring" }] } as never;
   check("variant: by name, by notes, else the first (assumed)", [pickVariant(v, { variant: "GREEN RING", name: "x" }), pickVariant(v, { name: "x", notes: "red peony here" }), pickVariant(v, { name: "x" })].map((p) => p && [p.variant.name, p.assumed]), [
@@ -688,17 +688,73 @@ check("units: foot constant", M_PER_FT, 0.3048);
     "4 × 2x Red",
   ]);
   const a = stockUsage(showView(lib, "a"));
-  check("qty: used is the sum of qty, not the count of cues", a.map((u) => [u.item.id, u.cues.length, u.used, u.left]), [
-    ["sh", 3, 9, 3],
-    ["ck", 1, 2, -1],
+  check("qty: used is the sum of qty, not the count of cues", a.map((u) => [u.item.id, u.cues.length, u.used]), [
+    ["sh", 3, 9],
+    ["ck", 1, 2],
   ]);
   const by = stockUsageByShow(lib);
-  check("qty: per show, busiest show, total", [by[0].shows.map((x) => [x.show.id, x.used]), by[0].maxUsed, by[0].left, by[0].total, by[1].over.map((x) => x.id)], [[["a", 9], ["b", 3]], 9, 3, 12, ["a"]]);
+  check("qty: per show and all shows together (9 + 3 of 12: none left)", [by[0].shows.map((x) => [x.show.id, x.used]), by[0].used, by[0].left, leftText(by[0])], [[["a", 9], ["b", 3]], 12, 0, "none left"]);
+  check("qty: one show over on its own", [by[1].used, by[1].left, overText(by[1])], [2, -1, "over by 1: A 2, you own 1"]);
   const v = validateLibrary(lib);
-  check("qty: valid, over-stock warning counts pieces", [v.errors, v.warnings.filter((w) => w.includes("Stock"))], [[], ['Show "A": Stock "Cake": 2 are on cues but only 1 is owned.']]);
+  check("qty: valid, over-stock warning counts pieces", [v.errors, v.warnings.filter((w) => w.includes("Stock"))], [[], ['Stock "Cake" is over by 1: A 2, you own 1.']]);
   const bad = validateLibrary(editShow(lib, "a", (x) => ({ ...x, inventory: [inv("1", 1, { qty: 0 }), inv("2", 2, { qty: 1.5 }), inv("3", 3, { qty: "4" })] })));
   check("qty: 0, fractions and text are errors", bad.errors.filter((e) => e.includes(" qty: ")).length, 3);
   check("qty: unknown fields kept (shells)", showView(lib, "a").inventory[2].shells, 9);
+}
+
+// ---------------------------------------------------------------- stock left across shows (every show uses up its cues)
+{
+  const cue = (id: string, channel: number, cue: number, stock_id?: string, qty?: number) => ({ id, channel, cue, name: id, ...(stock_id ? { stock_id } : {}), ...(qty ? { qty } : {}) });
+  // the owner's numbers: two shows, the same stock
+  const lib = {
+    v: 1,
+    stock: [
+      { id: "gc", name: "49s Gold Crown", qty: 2, category: "cake" },
+      { id: "db", name: "Double Break", qty: 4, per_pack: 24, category: "shell" },
+      { id: "mh", name: "Mine to Huge", qty: 5, per_pack: 24, category: "shell" },
+      { id: "as", name: "Assorted", qty: 4, per_pack: 24, category: "shell" },
+      { id: "fn", name: "Fountain", qty: 3, category: "fountain" },
+      { id: "tw", name: "Twin cake", qty: 2, category: "cake" },
+    ],
+    inventory: [],
+    scenes: [],
+    shows: [
+      {
+        id: "xmas",
+        name: "Christmas",
+        scene_ids: [],
+        inventory: [cue("x1", 0, 1, "gc"), cue("x2", 0, 2, "db", 28), cue("x3", 0, 3, "mh", 36), cue("x4", 0, 4, "as", 36), cue("x5", 0, 5, "tw", 3), cue("x6", 0, 6), cue("x7", 0, 7)],
+      },
+      { id: "nye", name: "New Years", scene_ids: [], inventory: [cue("n1", 0, 1, "gc"), cue("n2", 0, 2, "db", 52), cue("n3", 0, 3, "mh", 54), cue("n4", 0, 4, "as", 44), cue("n5", 0, 5, "tw"), cue("n6", 0, 6, undefined, 4)] },
+    ],
+  } as unknown as Library;
+  const by = stockUsageByShow(lib);
+  check(
+    "left across shows: owned minus every show's cues",
+    by.map((u) => [u.item.id, u.units, u.shows.map((x) => `${x.show.name}: ${x.used}`), u.used, u.left, leftText(u)]),
+    [
+      ["gc", 2, ["Christmas: 1", "New Years: 1"], 2, 0, "none left"],
+      ["db", 96, ["Christmas: 28", "New Years: 52"], 80, 16, "16 left"],
+      ["mh", 120, ["Christmas: 36", "New Years: 54"], 90, 30, "30 left"],
+      ["as", 96, ["Christmas: 36", "New Years: 44"], 80, 16, "16 left"],
+      ["fn", 3, [], 0, 3, "3 left"],
+      ["tw", 2, ["Christmas: 3", "New Years: 1"], 4, -2, "over by 2"],
+    ],
+  );
+  check("left across shows: over names each show", overText(by[5]), "over by 2: Christmas 3 + New Years 1, you own 2");
+  check("left across shows: cues without stock_id count for nothing", by.reduce((n, u) => n + u.used, 0), 2 + 80 + 90 + 80 + 4);
+  // the show checks: each show that uses an over item warns, naming every show
+  const warn = (id: string) => showCheck(lib, lib.shows.find((s) => s.id === id)!).warnings.filter((w) => w.startsWith("Stock"));
+  check("show check: over across shows warns in each show using it", [warn("xmas"), warn("nye")], [
+    ['Stock "Twin cake" is over by 2: Christmas 3 + New Years 1, you own 2.'],
+    ['Stock "Twin cake" is over by 2: Christmas 3 + New Years 1, you own 2.'],
+  ]);
+  const fine = { ...lib, stock: lib.stock!.map((s) => (s.id === "tw" ? { ...s, qty: 4 } : s)) } as Library;
+  check("show check: shared exactly is no warning", showCheck(fine, fine.shows[0]).warnings.filter((w) => w.startsWith("Stock")), []);
+  check("show check: a show not using the over item does not warn", showCheck(lib, { id: "other", name: "Other", scene_ids: [] }).warnings.filter((w) => w.startsWith("Stock")), []);
+  const v = validateLibrary(lib);
+  check("validate: over across shows is one warning naming the shows", v.warnings.filter((w) => w.includes("Stock")), ['Stock "Twin cake" is over by 2: Christmas 3 + New Years 1, you own 2.']);
+  check("validate: shared exactly is no warning", validateLibrary(fine).warnings.filter((w) => w.includes("Stock")), []);
 }
 
 // ---------------------------------------------------------------- packing list

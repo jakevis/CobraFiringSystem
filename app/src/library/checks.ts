@@ -3,7 +3,7 @@
  * sending a show to the remote. Pure functions, tested in npm test.
  */
 import { showScenes } from "./csv";
-import { CHANNEL_MAX, CUES_PER_CHANNEL, inventoryAt, Library, MAX_SCRIPTS, Scene, Show, showView, TriggerButton, triggerLabel } from "./model";
+import { CHANNEL_MAX, CUES_PER_CHANNEL, inventoryAt, Library, MAX_SCRIPTS, overText, Scene, Show, showView, stockUsageByShow, TriggerButton, triggerLabel } from "./model";
 
 /** Characters the script file cannot hold in a name or note. */
 export function textProblem(s: string): string | null {
@@ -111,6 +111,8 @@ export function showCheck(lib: Library, show: Show): ShowCheck {
     if (iss.notInInventory.size)
       warnings.push(`"${s.name}": ${iss.notInInventory.size} event${iss.notInInventory.size > 1 ? "s" : ""} on a cue with nothing in this show's cue map.`);
   }
+  // stock: every show uses up what is on its cues, so the shows together must not need more than owned
+  for (const u of stockUsageByShow(lib)) if (u.left < 0 && u.shows.some((x) => x.show.id === show.id)) warnings.push(`Stock "${u.item.name}" is ${overText(u)}.`);
   return { blockers, warnings };
 }
 

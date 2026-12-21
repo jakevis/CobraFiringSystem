@@ -1,8 +1,11 @@
 /**
  * Stock: the fireworks owned, before they are on a cue. Grouped by
- * category, each with how many are owned, on cues (used) and left; left
- * below 0 means more cues than fireworks. Usually loaded from an order
- * sheet with Paste import; add, edit and delete here.
+ * category, each with how many are owned, fired, on cues in each show (used)
+ * and left. Every show uses up what is on its cues, so left is owned minus
+ * fired minus the pieces on cues in all shows that are not archived; below 0
+ * the shows are over by that. Usually loaded from an order sheet with Paste
+ * import; add, edit and delete here. The fired count is set when a show is
+ * archived as fired, and corrected here by hand.
  */
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { useState } from "react";
@@ -25,7 +28,7 @@ import { Button, Chip, ConfirmButton, EmptyState, Section, Segmented, Tap } from
 import { useLibrary } from "../hooks/useLibrary";
 import { useUnits } from "../hooks/useUnits";
 import { textProblem } from "../library/checks";
-import { EffectFields, isCompound, newId, removeStockItem, setStockItem, STOCK_CATEGORIES, StockItem, StockSegment, StockShowUse, stockUsageByShow, StockUse, StockVariant } from "../library/model";
+import { EffectFields, isCompound, leftText, newId, overText, removeStockItem, setStockItem, STOCK_CATEGORIES, StockItem, StockSegment, StockShowUse, stockUsageByShow, StockVariant } from "../library/model";
 import { HEIGHT_M_PER_MM } from "../sim/effects";
 import { calibreText, lengthText, lengthValue, parseLength, unitLabel, Units } from "../lib/units";
 import { stockKey } from "../library/sync";
@@ -69,11 +72,6 @@ function effectSummary(fx: Record<string, unknown>, heightM: number | undefined,
   return parts.length ? parts.join(" · ") : "Not set: guessed from the name and notes";
 }
 
-/** "4 left", "none left", "2 short". */
-export function leftText(u: Pick<StockUse, "left">): string {
-  return u.left > 0 ? `${u.left} left` : u.left === 0 ? "none left" : `${-u.left} short`;
-}
-
 type Num = { text: string; value: number | undefined; error: string | null };
 function num(text: string, rule: "whole0" | "num0" | "whole1" | "pos", what: string): Num {
   const t = text.trim();
@@ -103,6 +101,7 @@ function StockSheet({ existing, use, onClose }: { existing: StockItem | null; us
   const [notes, setNotes] = useState(asText(existing?.notes));
   const units = useUnits();
   const [perPack, setPerPack] = useState(asText(existing?.per_pack));
+  const [firedText, setFiredText] = useState(asText(existing?.fired));
   const [fx, setFx] = useState<Record<string, unknown>>(() => {
     const o: Record<string, unknown> = {};
     for (const k of EFFECT_KEYS) if (existing && existing[k] !== undefined) o[k] = existing[k];
@@ -115,11 +114,12 @@ function StockSheet({ existing, use, onClose }: { existing: StockItem | null; us
   const nPack = num(perPack, "whole1", "per pack");
   const fxProblems = effectProblems(fx);
   const nQty = num(qty, "whole0", "how many you have");
+  const nFired = num(firedText, "whole0", "pieces fired");
   const nDur = num(dur, "num0", "seconds");
   const nShots = num(shots, "whole1", "shots");
   const nCal = num(cal, "pos", "mm");
   const texts = [name, category, supplier, sku, notes];
-  const ok = name.trim() !== "" && texts.every((t) => !textProblem(t)) && [nQty, nDur, nShots, nCal, nPack].every((n) => !n.error) && height.ok && fxProblems.length === 0;
+  const ok = name.trim() !== "" && texts.every((t) => !textProblem(t)) && [nQty, nDur, nShots, nCal, nPack, nFired].every((n) => !n.error) && height.ok && fxProblems.length === 0;
 
   const save = () => {
     if (!ok) return;
@@ -137,6 +137,7 @@ function StockSheet({ existing, use, onClose }: { existing: StockItem | null; us
     put("sku", sku.trim());
     put("notes", notes.trim());
     put("per_pack", nPack.value);
+    put("fired", nFired.value ? nFired.value : undefined);
     // the effect fields: what the section holds, nothing else (cleared ones are removed)
     for (const k of EFFECT_KEYS) delete item[k];
     for (const [k, v] of Object.entries(fx)) if (v !== undefined && !(Array.isArray(v) && v.length === 0)) item[k] = v;
@@ -191,6 +192,19 @@ function StockSheet({ existing, use, onClose }: { existing: StockItem | null; us
           hint={nPack.value && nPack.value > 1 && nQty.value !== undefined ? `${nQty.value * nPack.value} pieces; each cue uses one` : undefined}
         />
       </View>
+      <Field
+        label="Fired (pieces, optional)"
+        value={firedText}
+        format={(v) => v}
+        parse={raw}
+        onCommit={setFiredText}
+        error={nFired.error}
+        placeholder="0"
+        keyboardType="number-pad"
+        hint={`Pieces already fired and gone: archiving a show as fired adds its pieces here. Correct it by hand if it is wrong.${
+          nFired.value && nQty.value !== undefined ? ` Leaves ${Math.max(0, nQty.value * (nPack.value ?? 1) - nFired.value)} of ${nQty.value * (nPack.value ?? 1)} unfired.` : ""
+        }`}
+      />
       <View style={styles.row}>
         <Field label="Seconds (optional)" value={dur} format={(v) => v} parse={raw} onCommit={setDur} error={nDur.error} placeholder="18" keyboardType="decimal-pad" style={styles.cell} />
         <Field label="Shots (optional)" value={shots} format={(v) => v} parse={raw} onCommit={setShots} error={nShots.error} placeholder="25" keyboardType="number-pad" style={styles.cell} />
@@ -275,10 +289,16 @@ function StockSheet({ existing, use, onClose }: { existing: StockItem | null; us
 const ORDER: string[] = [...STOCK_CATEGORIES];
 const catRank = (c: string) => (c === "" ? 1000 : ORDER.includes(c) ? ORDER.indexOf(c) : 500);
 
-/** "used by Bench: 3, Evening: 2", or "not on any cue". */
+/** "used by Bench: 3, Evening: 2", or "not on any cue"; archived shows are named but claim nothing. */
 export function usedText(u: StockShowUse): string {
-  if (u.shows.length === 0) return "not on any cue";
-  return `used by ${u.shows.map((x) => `${x.show.name}: ${x.used}`).join(", ")}`;
+  const arch = u.archived.length ? `archived (not counted): ${u.archived.map((x) => `${x.show.name} ${x.used}`).join(", ")}` : "";
+  if (u.shows.length === 0) return arch ? `not used by a current show · ${arch}` : "not on any cue";
+  return `used by ${u.shows.map((x) => `${x.show.name}: ${x.used}`).join(", ")}${arch ? ` · ${arch}` : ""}`;
+}
+
+/** "you own 96", "you own 48 (2 × 24)". */
+export function ownedText(u: StockShowUse): string {
+  return `you own ${u.units}${u.perPack > 1 ? ` (${u.qty} × ${u.perPack})` : ""}`;
 }
 
 export default function StockPanel() {
@@ -294,9 +314,8 @@ export default function StockPanel() {
   const cats = [...groups.keys()].sort((a, b) => catRank(a) - catRank(b) || a.localeCompare(b));
   const units = useUnits();
   const owned = uses.reduce((n, u) => n + u.units, 0);
-  const short = uses.filter((u) => u.over.length > 0);
-  const several = lib.shows.length > 1;
-  const across = uses.filter((u) => u.shows.length > 1);
+  const fired = uses.reduce((n, u) => n + u.fired, 0);
+  const over = uses.filter((u) => u.left < 0);
 
   return (
     <>
@@ -305,22 +324,20 @@ export default function StockPanel() {
         {uses.length ? (
           <Text style={styles.summary}>
             {uses.length} product{uses.length === 1 ? "" : "s"} · {owned} owned
+            {fired ? ` · ${fired} fired` : ""}
           </Text>
         ) : null}
       </View>
       {uses.length ? (
         <Text style={styles.note}>
-          {several
-            ? "One pile for every show. Each show has its own cue map, so \"used by\" counts the pieces on each show's cues and \"left\" is what the busiest show leaves."
-            : "One pile for every show: \"used by\" counts the pieces on the show's cues (Cues tab), so a cue with four shells counts four."}
+          Every show uses up what is on its cues. Left is what is not fired and no show has claimed; archived shows claim nothing.
         </Text>
       ) : null}
-      {short.length ? (
-        <Text style={styles.warn}>
-          <Ionicons name="alert-circle" size={14} color={COLORS.armedText} /> More used than owned:{" "}
-          {short.map((u) => `${u.item.name} (${u.over.map((s) => s.name).join(", ")})`).join("; ")}.
+      {over.map((u) => (
+        <Text key={u.item.id} style={styles.warn}>
+          <Ionicons name="alert-circle" size={14} color={COLORS.armedText} /> {u.item.name} is {overText(u)}.
         </Text>
-      ) : null}
+      ))}
       {uses.length === 0 ? (
         <EmptyState
           compact
@@ -338,7 +355,7 @@ export default function StockPanel() {
                 key={u.item.id}
                 onPress={() => setEditing({ use: u })}
                 accessibilityRole="button"
-                accessibilityLabel={`${u.item.name}, ${usedText(u)}, you own ${u.units}, ${leftText(u)}`}
+                accessibilityLabel={`${u.item.name}, ${usedText(u)}, ${ownedText(u)}${u.fired ? `, ${u.fired} fired` : ""}, ${leftText(u)}`}
                 style={styles.item}
                 pressedStyle={{ opacity: 0.6 }}
               >
@@ -349,7 +366,7 @@ export default function StockPanel() {
                   <Text style={styles.meta} numberOfLines={1}>
                     {[details, u.item.supplier, u.item.notes].filter(Boolean).join(" · ") || " "}
                   </Text>
-                  <Text style={[styles.meta, u.over.length > 0 && styles.overText]} numberOfLines={2}>
+                  <Text style={[styles.meta, u.left < 0 && styles.overText]} numberOfLines={3}>
                     {usedText(u)}
                   </Text>
                 </View>
@@ -359,21 +376,14 @@ export default function StockPanel() {
                   ) : (
                     <Text style={[styles.left, u.left === 0 && styles.none]}>{leftText(u)}</Text>
                   )}
-                  <Text style={styles.of}>
-                    you own {u.units}
-                    {u.perPack > 1 ? ` (${u.qty} × ${u.perPack})` : ""}
-                  </Text>
+                  <Text style={styles.of}>{ownedText(u)}</Text>
+                  {u.fired ? <Text style={styles.of}>fired {u.fired}</Text> : null}
                 </View>
               </Tap>
             );
           })}
         </Section>
       ))}
-      {across.length ? (
-        <Text style={styles.note}>
-          Used across shows (not consumed, each show uses the same pile): {across.map((u) => `${u.item.name} ${u.total}`).join(", ")}.
-        </Text>
-      ) : null}
       {editing ? <StockSheet existing={editing.use?.item ?? null} use={editing.use} onClose={() => setEditing(null)} /> : null}
     </>
   );

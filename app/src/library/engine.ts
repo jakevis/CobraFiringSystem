@@ -52,6 +52,8 @@ export interface EngineState extends StoredLibrary {
   /** The bridge refused the document (400/413): not retried until the next edit. */
   refused: string | null;
   conflict: Conflict | null;
+  /** The most the bridge stores (bytes), from GET /api/library/info; null until known. */
+  maxBytes: number | null;
 }
 
 export type ClientLike = Pick<LibraryClient, "get" | "put" | "info">;
@@ -76,6 +78,7 @@ export class LibraryEngine {
     error: null,
     refused: null,
     conflict: null,
+    maxBytes: null,
   };
   /**
    * Called when the bridge reports a device id other than the one this copy
@@ -116,7 +119,7 @@ export class LibraryEngine {
     this.generation++;
     this.client = client;
     this.lastAttempt = 0;
-    this.state = { ...stored, device, wiped: null, loaded: true, busy: false, reach: "unknown", error: null, refused: null, conflict: null };
+    this.state = { ...stored, device, wiped: null, loaded: true, busy: false, reach: "unknown", error: null, refused: null, conflict: null, maxBytes: this.state.maxBytes };
     this.listeners.forEach((l) => l());
   }
 
@@ -196,6 +199,7 @@ export class LibraryEngine {
     try {
       const info = await this.client.info();
       if (gen !== this.generation) return;
+      if (info.maxBytes !== null && info.maxBytes !== this.state.maxBytes) this.set({ maxBytes: info.maxBytes });
       if (info.device && info.device !== this.state.device) {
         if (this.onDevice) await this.onDevice(info.device, { ...this.stored(), device: this.state.device });
         else this.set({ device: info.device });

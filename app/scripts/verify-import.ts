@@ -48,11 +48,11 @@ const base: Library = {
 };
 
 check(
-  "stock: used and left (qty absent = 1)",
-  stockUsage(base).map((u) => [u.item.id, u.qty, u.used, u.left]),
+  "stock: used on one cue map (qty absent = 1)",
+  stockUsage(base).map((u) => [u.item.id, u.qty, u.units, u.used]),
   [
-    ["cake25", 2, 2, 0],
-    ["comet", 1, 0, 1],
+    ["cake25", 2, 2, 2],
+    ["comet", 1, 1, 0],
   ],
 );
 check("stock: parse keeps stock and unknown fields", parseLibrary(JSON.parse(JSON.stringify(base))).stock?.[0].price, 30);

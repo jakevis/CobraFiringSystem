@@ -199,7 +199,7 @@ export function validateLibrary(lib: unknown): Validation {
 
   // stock
   const stockIds = new Map<string, number>();
-  const stockQty = new Map<string, { name: string; qty: number; perPack: number }>();
+  const stockQty = new Map<string, { name: string; qty: number; perPack: number; fired: number }>();
   list("stock").forEach((s, i) => {
     if (!isObj(s)) return errors.push(`Stock item ${i + 1}: not an object.`);
     const w = label("Stock", i, s);
@@ -217,16 +217,24 @@ export function validateLibrary(lib: unknown): Validation {
     if ("duration_s" in s && !(isNum(s.duration_s) && s.duration_s >= 0)) errors.push(`${w} duration_s: ${show(s.duration_s)} is not a number 0 or more.`);
     if ("shots" in s && !(isInt(s.shots) && s.shots >= 1)) errors.push(`${w} shots: ${show(s.shots)} is not a whole number 1 or more.`);
     if ("calibre_mm" in s && !(isNum(s.calibre_mm) && s.calibre_mm > 0)) errors.push(`${w} calibre_mm: ${show(s.calibre_mm)} is not a number above 0.`);
+    let fired = 0;
+    if ("fired" in s) {
+      if (!isInt(s.fired) || s.fired < 0) errors.push(`${w} fired: ${show(s.fired)} is not a whole number 0 or more.`);
+      else fired = s.fired;
+    }
     effectParts(w, s);
     const perPack = isInt(s.per_pack) && s.per_pack >= 1 ? s.per_pack : 1;
-    if (typeof s.id === "string" && !stockQty.has(s.id)) stockQty.set(s.id, { name: typeof s.name === "string" ? s.name : s.id, qty, perPack });
+    if (typeof s.id === "string" && !stockQty.has(s.id)) stockQty.set(s.id, { name: typeof s.name === "string" ? s.name : s.id, qty, perPack, fired });
   });
 
-  // a cue map: a show's (or the legacy global one); returns the channel/cue keys it holds
-  const cueMap = (scope: string, raw: unknown, posIds: Set<string>): Set<string> => {
+  // pieces of each stock item on each show's own cue map, for the check across shows
+  const showUse: { name: string; used: Map<string, number> }[] = [];
+  // a cue map: a show's (or the legacy global one); returns the channel/cue keys it holds.
+  // `used` given: the pieces per stock item go there; else a map over owned warns here.
+  const cueMap = (scope: string, raw: unknown, posIds: Set<string>, usedOut?: Map<string, number>): Set<string> => {
     const inv = new Map<string, string>();
     const invIds = new Set<string>();
-    const used = new Map<string, number>();
+    const used = usedOut ?? new Map<string, number>();
     if (raw !== undefined && !Array.isArray(raw)) {
       errors.push(`${scope}inventory: not a list.`);
       return new Set();
@@ -265,7 +273,7 @@ export function validateLibrary(lib: unknown): Validation {
       }
       if ("qty" in e && !(isInt(e.qty) && e.qty >= 1)) errors.push(`${where} qty: ${show(e.qty)} is not a whole number 1 or more.`);
     });
-    for (const [id, n] of used) {
+    if (!usedOut) for (const [id, n] of used) {
       const s = stockQty.get(id)!;
       const owned = s.qty * s.perPack;
       if (n > owned) warnings.push(`${scope}Stock "${s.name}": ${n} ${n === 1 ? "is" : "are"} on cues but only ${owned} ${owned === 1 ? "is" : "are"} owned.`);
@@ -318,6 +326,15 @@ export function validateLibrary(lib: unknown): Validation {
       showIds.add(sh.id);
     }
     text(`${w} name`, sh.name, true);
+    if ("archived" in sh && typeof sh.archived !== "boolean") errors.push(`${w} archived: ${show(sh.archived)} is not true or false.`);
+    for (const f of ["fired", "last_fired"])
+      if (f in sh) {
+        if (typeof sh[f] !== "string") errors.push(`${w} ${f}: ${show(sh[f])} is not a date.`);
+        else if (!/^\d{4}-\d{2}-\d{2}$/.test(sh[f] as string)) warnings.push(`${w} ${f}: "${sh[f] as string}" is not a date like 2026-12-31.`);
+      }
+    if ("fired_pieces" in sh && !(isObj(sh.fired_pieces) && Object.values(sh.fired_pieces).every((n) => isInt(n) && n >= 0)))
+      errors.push(`${w} fired_pieces: not an object of whole numbers 0 or more.`);
+    if ("fired" in sh && sh.archived !== true) warnings.push(`${w}: has a fired date but is not archived.`);
     if (!Array.isArray(sh.scene_ids)) return errors.push(`${w} scene_ids: missing or not a list.`);
     for (const sid of sh.scene_ids) if (typeof sid !== "string" || !sceneIds.has(sid)) errors.push(`${w}: scene ${show(sid)} does not exist.`);
     if (sh.scene_ids.length > SCRIPTS_MAX) errors.push(`${w}: ${sh.scene_ids.length} scenes; the remote holds at most ${SCRIPTS_MAX} scripts.`);
@@ -340,13 +357,31 @@ export function validateLibrary(lib: unknown): Validation {
         });
       }
     }
-    const cues = "inventory" in sh ? cueMap(scope, sh.inventory, posIds) : legacyInv;
+    let cues = legacyInv;
+    if ("inventory" in sh) {
+      const used = new Map<string, number>();
+      cues = cueMap(scope, sh.inventory, posIds, used);
+      // an archived show claims no stock
+      if (sh.archived !== true) showUse.push({ name: typeof sh.name === "string" ? sh.name : String(sh.id), used });
+    }
     for (const sid of sh.scene_ids) {
       if (typeof sid !== "string") continue;
       for (const e of sceneCues.get(sid) ?? []) if (!cues.has(e.key)) missing.add(`${e.where}: channel ${e.channel} cue ${e.cue} is not in the cue map of show ${JSON.stringify(sh.name ?? sh.id)}.`);
     }
   });
   warnings.push(...missing);
+
+  // stock across shows: every show uses up what is on its cues, so left is owned minus fired minus the
+  // pieces on cues in all shows that are not archived
+  for (const [id, s] of stockQty) {
+    const by = showUse.filter((x) => (x.used.get(id) ?? 0) > 0);
+    const n = by.reduce((t, x) => t + x.used.get(id)!, 0);
+    const owned = s.qty * s.perPack;
+    if (n + s.fired > owned) {
+      const claims = by.map((x) => `${x.name} ${x.used.get(id)}`).join(" + ");
+      warnings.push(`Stock "${s.name}" is over by ${n + s.fired - owned}: ${claims ? `${claims}, ` : ""}you own ${owned}${s.fired ? `, ${s.fired} fired` : ""}.`);
+    }
+  }
 
   return { errors, warnings };
 }

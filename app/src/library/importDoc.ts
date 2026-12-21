@@ -112,6 +112,16 @@ function tryParse(s: string): { ok: true; value: unknown } | { ok: false; error:
  * import's shape. A clear error when there is none or it is not valid JSON.
  */
 export function findImport(text: string): FindResult {
+  const found = findV1Object(text);
+  return found.ok ? checkShape(found.value) : found;
+}
+
+/**
+ * The first top-level JSON object in the text with "v":1 (an import, a
+ * library or an export file), or a clear error when there is none or it is
+ * not valid JSON.
+ */
+export function findV1Object(text: string): { ok: true; value: Obj } | { ok: false; error: string } {
   let firstBad: string | null = null;
   let sawVOther = false;
   let i = text.indexOf("{");
@@ -124,7 +134,7 @@ export function findImport(text: string): FindResult {
     const chunk = text.slice(i, end);
     const p = tryParse(chunk);
     if (p.ok && isObj(p.value)) {
-      if (p.value.v === 1) return checkShape(p.value);
+      if (p.value.v === 1) return { ok: true, value: p.value };
       sawVOther = sawVOther || "v" in p.value;
       i = text.indexOf("{", end);
       continue;

@@ -15,7 +15,7 @@
     "prebuild": "expo prebuild",
     "typecheck": "tsc --noEmit",
     "lint": "expo lint",
-    "test": "tsx scripts/verify-model.ts && tsx scripts/verify-library.ts && tsx scripts/verify-import.ts && tsx scripts/verify-show.ts && tsx scripts/verify-sim.ts && tsx scripts/verify-send.ts",
+    "test": "tsx scripts/verify-model.ts && tsx scripts/verify-library.ts && tsx scripts/verify-import.ts && tsx scripts/verify-export.ts && tsx scripts/verify-show.ts && tsx scripts/verify-sim.ts && tsx scripts/verify-send.ts",
     "build:sim": "tsx scripts/build-sim-bundle.ts",
     "mock-bridge": "tsx scripts/mock-bridge.ts"
   },
@@ -28,6 +28,8 @@
     "@react-navigation/native-stack": "^7.17.6",
     "expo": "^56.0.0",
     "expo-dev-client": "~56.0.20",
+    "expo-document-picker": "~56.0.4",
+    "expo-file-system": "~56.0.11",
     "expo-font": "~56.0.7",
     "expo-haptics": "~56.0.3",
     "expo-keep-awake": "~56.0.3",

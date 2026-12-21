@@ -165,17 +165,29 @@ ARMED). STOP is never dimmed, including when the status is out of date.
   on this device, **not on the remote**: the Scripts tab shows what the
   remote holds now. Four parts, picked at the top in the order the work is
   done (Stock, Shows, Cues, Scenes; Stock when none is given), and **Paste
-  import** beside the saved-state line on every part:
+  import**, **Import file** and **Export library** beside the saved-state
+  line on every part. The note at the bottom says how much of the bridge's
+  store the library takes ("On the bridge: 28 KB of 124 KB used"; the limit
+  from `GET /api/library/info`), with a hint to export and delete shows once
+  it is over 80%:
   - *Stock*: the fireworks owned before they are on a cue (`stock`
     section), grouped by category, each with how many are owned and how
     many each show's cue map uses ("used by Bench: 3, Evening: 2 · you own
     10": the pieces on the cues whose `stock_id` is its id, each cue
-    counting its `qty`, so a cue with four shells counts four); "left" is what the busiest show
-    leaves, a show needing more than owned is flagged "N short" and named,
-    and a line lists what is used across shows (not consumed). Add, edit (name, category with suggestions,
-    how many, seconds, shots, calibre, supplier, product code, notes) and
-    delete (tap twice); deleting an item that cues use keeps the firework
-    name on those cues and removes only their `stock_id`.
+    counting its `qty`, so a cue with four shells counts four). Every show
+    fires for real and uses up what is on its cues, so "left" is owned
+    minus what is already fired minus the pieces on cues in all shows that
+    are not archived: "none left", "N left" or "over by N", and an item the
+    shows together need more of than owned is flagged at the top ("49s Gold
+    Crown is over by 2: Christmas 3 + New Years 1, you own 2, 1 fired").
+    An archived show is named ("archived (not counted): Christmas 28") but
+    claims nothing. Each row: "you own 96 (4 × 24)" and, when some are
+    fired, "fired 36"; the count line at the top adds "· 102 fired". Add,
+    edit (name, category with suggestions, how many, **Fired (pieces)**,
+    seconds, shots, calibre, supplier, product code, notes) and delete (tap
+    twice); deleting an item that cues use keeps the firework name on those
+    cues and removes only their `stock_id`. The Fired field is where a
+    mistaken "Archive as fired" can be corrected by hand.
   - *Shows*: a named, ordered set of scenes, each with its own cue map.
     The show page is the show's hub: with a bridge there, whether the
     remote holds it ("On the remote", "Remote has a different version (N
@@ -185,6 +197,27 @@ ARMED). STOP is never dimmed, including when the status is out of date.
     wired" (opens Modules Wire up with this show picked), "Packing list"
     and "New scene in this show" (creates one, adds it at the end, opens
     it). Delete show is at the bottom.
+    **Archive and export** (`src/components/ShowArchive.tsx`): **Archive
+    show** asks "Did you fire it?" with **Archive** and **Archive as fired**.
+    An archived show keeps its scenes, cue map and packing list (and can
+    still be changed and sent; Send warns "Archived: its fireworks are not
+    reserved in Stock") but claims no stock; its page starts with
+    "Archived" (or "Archived · fired 21 Dec 2026") and **Unarchive**.
+    Archive as fired adds the show's pieces to each stock item's `fired`
+    and stamps the show (`fired`, `fired_pieces`). Unarchiving a fired show
+    asks "Put its fireworks back in stock?": **Yes, put them back** (a
+    mistake: `fired` goes down again, never below 0) or **No, they were
+    fired** (they stay fired, the date is kept as "Last fired"; the show
+    claims its fireworks again, so Stock shows what to buy to fire it
+    again). The Shows list puts archived shows in their own "Archived"
+    group below, folded. **Export show** saves one file with the show, its
+    scenes, the stock items it uses and the modules it needs
+    (`cobra-show-<name>-<date>.json`; iPhone/iPad: written to the cache
+    folder and handed to the share sheet with React Native's Share, so Save
+    to Files, AirDrop or Mail; web: a download). After exporting an
+    archived show, **Delete from the bridge** (tap twice) removes it and
+    the scenes only it uses, saying how much room that frees and that the
+    file is the only way back.
     **Packing list** (`/Library/show/<id>/packing`): what to pull from
     stock for the show, from its cue map (`src/library/packing.ts`). One
     row per stock item, grouped by category (cakes, shells, then the rest),
@@ -254,7 +287,8 @@ ARMED). STOP is never dimmed, including when the status is out of date.
     on N and N+1 is read as one. Then per channel the 18 cues with the
     firework on each (name, optional duration in seconds, notes). The
     firework can be picked from stock (search; each shows how many are
-    left): that sets `stock_id` and copies the name and the duration; a
+    left after every show's cues, and the picked one what is left after
+    this cue and which other shows use it): that sets `stock_id` and copies the name and the duration; a
     free name still works, and "Not from stock" removes the link. With a
     stock item picked, "How many on this cue" (default 1) sets the cue's
     `qty` (several pieces fired together, e.g. four shells; left out when
@@ -279,7 +313,22 @@ ARMED). STOP is never dimmed, including when the status is out of date.
     **Preview** (on a scene, and on a show) plays it full screen as a rough
     fireworks picture from the library, with play/pause, scrub and names on
     or off ([../docs/simulation.md](../docs/simulation.md)).
-  - **Paste import** (`/Library/import`): paste an AI assistant's answer
+  - **Import** (`/Library/import`; **Import file** opens the file picker at
+    once): **Choose a file** (iPhone/iPad: the document picker,
+    expo-document-picker, read with expo-file-system; web: a file chooser,
+    or drop a file anywhere on the page) or paste. An export file (a show
+    or the whole library, as a file or pasted) is recognised by its
+    `"cobra_export"` header and previewed item by item
+    (`src/components/ExportImport.tsx`, rules in `src/library/exportDoc.ts`,
+    docs/scene-library.md "Export files"): New (added), Already here
+    (skipped), or different from the one here: a show or scene is added as
+    a copy ("Christmas (imported)"), a stock item or module keeps yours,
+    each with a **Replace** button. A library file onto a non-empty
+    library also offers **Replace the whole library**, behind its own
+    confirm ("Replace everything"). The result is validated (warnings
+    shown, errors block) and checked against the bridge's size limit
+    before anything is written; then one library edit.
+    **Paste import**: paste an AI assistant's answer
     (prose and a ```` ```json ```` fence are fine; on the web a "Paste from
     clipboard" button too). The app takes the first JSON object with
     `"v":1` (docs/scene-library.md, "Import"), then offers **Add items**
@@ -718,8 +767,10 @@ src/api/                  bridge protocol: types, NDJSON parser, status model,
                           library.ts (library store and drive mode over HTTP)
 src/library/              scenes, shows, inventory, stock: model, CSV, checks, channels,
                           rebase and migration (sync.ts), the sync engine (engine.ts),
-                          full validation (validate.ts), paste import (importDoc.ts)
-src/lib/                  can-fire rule (safety.ts), connection reducer, formatting
+                          full validation (validate.ts), paste import (importDoc.ts),
+                          export files and their merge (exportDoc.ts)
+src/lib/                  can-fire rule (safety.ts), connection reducer, formatting,
+                          saving / opening a file (files.ts: share sheet, document picker, web download)
 src/theme.ts              colours, spacing, radii, type scale, mode colours (TEST / LIVE)
 src/hooks/                useBridge (context: settings, polling, fallback IP, send), useScripts,
                           useNow, useLayout (tabs / rail / sidebar breakpoints), useCommand
@@ -731,7 +782,8 @@ src/components/icons/     custom SVG icons (24 pt grid, rounded strokes, current
 src/lib/haptics.ts        haptics (no-op on web)
 src/screens/              Status, Modules (Modules / Wire up), Module detail, Fire, Scripts, Script detail, Settings,
                           Library (Stock / Shows / Cues / Scenes), Scene editor, Show editor, Packing list,
-                          Paste import,
+                          Import (file or paste; ExportImport.tsx for export files), ShowArchive.tsx
+                          (archive / unarchive / export / delete from the bridge),
                           IconGallery (/Icons, not in the tabs)
 src/navigation/           custom tab bar / sidebar (TabBar.tsx), Modules, Scripts and Library stacks,
                           web URLs (linking.ts)
@@ -745,6 +797,8 @@ scripts/verify-model.ts   unit checks (npm test)
 scripts/verify-library.ts library checks: CSV vs examples/cobra.csv, checks, rebase, engine,
                           device-id migration, wiped store
 scripts/verify-import.ts  stock, validation, paste import (and the examples/import fixtures)
+scripts/verify-export.ts  archived and fired shows (stock left, the archive story), export files: contents,
+                          merge rules, round trips, whole-library replace, size limit
 scripts/verify-send.ts    Send to remote: restart or manual (cabling, ARMED, old firmware), usbdev parsing
 ```
 
@@ -769,3 +823,9 @@ scripts/verify-send.ts    Send to remote: restart or manual (cabling, ARMED, old
   README's security note); use it only on a trusted network.
 - Working name "Cobra Bridge", bundle id `io.woofy.cobrabridge` (both in
   `app.json`).
+- Native modules: expo-document-picker (Import file) was added in December
+  2026; expo-file-system was already in the build (a dependency of expo)
+  and is now listed directly. A native build after pulling this needs the
+  pods installed: `scripts/testflight.sh` does it (`expo prebuild` runs
+  `pod install`); for an Xcode or dev-client build run
+  `cd ios && pod install` first.

@@ -53,12 +53,13 @@ Every response carries `Access-Control-Allow-Origin: *` and
 ```
 {"v":1,
  "stock":[{"id":"str","name":"str","qty":12,"category":"cake","duration_s":18,
-           "shots":25,"calibre_mm":30,"supplier":"str","sku":"str","notes":"str"}],
+           "shots":25,"calibre_mm":30,"supplier":"str","sku":"str","notes":"str","fired":0}],
  "modules":[{"channel":0,"type":"18M","name":"str"}],
  "inventory":[],
  "scenes":[{"id":"str","name":"str","trigger_channel":0,"trigger_button":1,"return_channel":0,
             "events":[{"t":100,"channel":0,"cue":1,"note":"str"}]}],
  "shows":[{"id":"str","name":"str","scene_ids":["..."],
+           "archived":true,"fired":"2026-12-25","fired_pieces":{"stock id":36},"last_fired":"2025-12-25",
            "positions":[{"id":"str","name":"str","x_m":15,"depth_m":3}],
            "module_positions":[{"channel":0,"position_id":"str"}],
            "inventory":[{"id":"str","channel":0,"cue":1,"name":"str","duration_s":3.5,"notes":"str","wired":true,
@@ -95,6 +96,10 @@ device.
   - `per_pack` (whole number 1 or more, absent means 1): pieces in each
     pack, for packs whose pieces go on separate cues (a box of assorted
     shells). The item then owns `qty x per_pack` pieces.
+  - `fired` (whole number 0 or more, absent means 0): pieces already fired
+    and gone. The app adds a show's pieces here when the show is archived
+    as fired (below) and the owner can correct it by hand in the stock
+    editor. It counts pieces, not packs.
   - Effect fields, all optional, read only by the preview
     (docs/simulation.md): `colours` (list of red, green, blue, gold,
     silver, white, purple, orange, pink, yellow, aqua); `burst` (one word
@@ -146,12 +151,28 @@ device.
   to another position (a cable or breakout); otherwise the cue fires from
   its module's position. Not stored but worked out: a stock item's `used`
   is the sum of `qty` over the inventory entries whose `stock_id` is its
-  id (an entry without `qty` counts 1), and its
-  `left` is `qty x per_pack - used`, both **per show** (a show's cues
-  that carry it). Stock is one pile: a show cannot use more than is owned
-  (a warning), but two shows may reuse the same pieces, so the app shows
-  "used by Bench: 3, Evening: 2 · you own 10", `left` is what the busiest
-  show leaves, and "used across shows" is a total that is not consumed.
+  id (an entry without `qty` counts 1), counted per show and added up
+  over **all shows**. Every show fires for real and uses up what is on
+  its cues, so a piece on a cue in one show is not there for another:
+  `left` is `qty x per_pack` minus `fired` minus the pieces on cues in all
+  shows that are **not archived**. The app shows "used by Bench: 3,
+  Evening: 2 · you own 10" (and "fired 4" when some are fired) and "5
+  left", "none left" or "over by N"; when the shows together need more
+  than is owned and not fired that is a warning naming them ("over by 2:
+  Bench 3 + Evening 1, you own 6, 4 fired").
+- A show's `archived` (true / false, optional, absent means false): the
+  show is kept, viewable and editable (and can still be sent), but claims
+  no stock: its cues are left out of used, left and the over warnings.
+  `fired` (optional, a date `YYYY-MM-DD`): the show was archived as fired
+  that day; `fired_pieces` (optional, `{"stock id": pieces}`): what was
+  added to each stock item's `fired` then, so a mistaken "archive as
+  fired" can be put back exactly. `last_fired` (optional, a date): when an
+  archived-as-fired show is unarchived to fire again, its `fired` date
+  moves here (history only) and its pieces stay fired. A `fired` date on a
+  show that is not archived is a warning. The story: fire Christmas (36
+  shells of 96), archive it as fired: fired 36, left 60 minus what the
+  other shows claim; next year unarchive it ("No, they were fired"): it
+  claims 36 again on top of the 36 fired, so Stock says what is short.
 - `scenes`: one scene is one script on the remote. `trigger_button` is
   1-18 or the strings `"STEP"` / `"AUTO-FIRE"`. `trigger_channel` and
   `return_channel` (0-199) are optional; in the CSV a missing trigger
@@ -165,7 +186,10 @@ device.
   must not contain commas, double quotes or line breaks (they end up in a CSV that is not quoted). They are refused, not
   escaped.
 - Fields not listed here are allowed and must be kept by anything that
-  rewrites the document (the app and the tool both do).
+  rewrites the document (the app and the tool both do). An app from
+  before archiving keeps `archived`, `fired`, `fired_pieces`, `last_fired`
+  and a stock item's `fired` when it saves, but ignores them: it counts an
+  archived show's cues as claims and does not take `fired` off "left".
 
 `tools/scenes.py validate` checks all of this, plus: ids unique (scenes,
 shows, stock; and within each show its inventory and positions), every
@@ -251,6 +275,64 @@ library write (one rev).
 against `examples/library.json`; `examples/import/README.md` explains
 them. The app and `tools/scenes.py --selftest` both check against them.
 
+## Export files
+
+An export file is a library document with a small header, so it is also a
+valid library (`tools/scenes.py validate` reads it) and the same JSON can
+be pasted into the app's import box:
+
+```
+{"cobra_export":1,"kind":"show","exported":"2026-12-21","app_version":"0.1.0",
+ "source_rev":12,"show_name":"Christmas",
+ "v":1,"stock":[...],"modules":[...],"scenes":[...],"shows":[{...}],"inventory":[]}
+```
+
+- `cobra_export`: the export format version, 1. A file with another
+  version is refused ("Update the app").
+- `kind`: `"show"` (one show) or `"library"` (the whole document).
+- `exported` (date), `app_version` (the app's version, or
+  `tools/scenes.py`), `source_rev` (the bridge rev the library was read
+  at, null if never saved there), and for a show `show_name`. None of the
+  header fields is ever copied into a library.
+- A show export holds the show as it is (cue map, positions, module
+  positions, `archived` / `fired` / `fired_pieces` / `last_fired`), its
+  scenes in show order, the stock items its cues use (whole, with `qty`
+  and `fired`) and the planned modules covering any channel its cues,
+  module positions or scenes use. A library export is the whole document.
+- File names: `cobra-show-<name>-<date>.json`,
+  `cobra-library-<date>.json`. The app writes indented JSON.
+
+Importing an export never overwrites without being asked. Each item in the
+file is matched with the library: stock, scenes and shows by id, then by
+name (case ignored); modules by channel, and any module covering one of
+its channels. Then:
+
+- **the same** (stock: the same definition, the owned `qty` and `fired`
+  not compared): skipped. Matched by name, the file's references follow
+  to the library's id.
+- **new**: added with its own id (a new stock item with the file's `qty`
+  and `fired`).
+- **different show or scene** (same id or name): added as a copy, " (imported)"
+  on its name ("(imported 2)" if that is taken) and, when the id was
+  the clash, a new id; the copied show points at the copied scenes.
+  Unless Replace is picked for it: the library's item is replaced in place
+  and keeps its id.
+- **different stock item** (same id): the library's is kept. Replace takes
+  the file's definition but keeps the library's `qty` and `fired` (an
+  import never changes owned counts).
+- **different module** (same channel, or overlapping channels): the
+  library's is kept. Replace puts the file's in place of the ones it
+  overlaps.
+- A library export onto a library that is not empty can instead **replace
+  the whole library** (the file's document, header removed), behind a
+  separate confirm.
+
+The result is validated (errors block, warnings are shown, for example
+stock over-allocated once a copy claims it), checked against the bridge's
+size limit (`max_bytes`), and written as one library edit. A round trip is
+lossless: export a show, delete it and its scenes, import the file, and
+the show and scenes come back the same, with the same ids.
+
 ## CSV for a show
 
 For each scene in show order: a header row
@@ -311,7 +393,10 @@ python3 tools/scenes.py --host <ip> get -o lib.json         # prints the rev
 python3 tools/scenes.py validate lib.json                   # offline; also takes an import document
 python3 tools/scenes.py --host <ip> import order.json --add      # preview only (or --replace); --show S for a cue map
 python3 tools/scenes.py --host <ip> import order.json --add --yes   # apply: one write with the rev it read
-python3 tools/scenes.py --host <ip> stock                   # stock with qty, used (per show) and left; --show S for one show
+python3 tools/scenes.py --host <ip> stock                   # stock with qty, used, left and fired (archived shows claim nothing); --show S: used in S
+python3 tools/scenes.py --host <ip> export christmas -o xmas.json   # one show as an export file (or --all: the whole library)
+python3 tools/scenes.py --host <ip> import xmas.json        # an export file: preview (new / already here / copy / kept)
+python3 tools/scenes.py --host <ip> import xmas.json --overwrite shows:christmas --yes   # Replace that item; --whole: a library file replaces everything
 python3 tools/scenes.py --host <ip> put lib.json --rev 7    # refused if the bridge is no longer at rev 7
 python3 tools/scenes.py --host <ip> add-scene scene.json    # add, or replace the scene with that id
 python3 tools/scenes.py --host <ip> remove-scene finale     # also drops it from every show
@@ -331,7 +416,15 @@ python3 tools/scenes.py --selftest                          # offline, fake brid
 - `import` reads FILE as text (pasted prose and a ```` ```json ```` fence
   are fine), prints the preview, and refuses if the import or the result
   has errors. It writes only with `--yes`; without it, it is a dry run.
-  With `--file LIB` it works on a local file.
+  With `--file LIB` it works on a local file. An import document needs
+  `--add` or `--replace`; an export file (it has `"cobra_export"`) takes
+  neither: it follows the export rules above, `--overwrite KEY` (as the
+  preview prints it, e.g. `shows:christmas`, `stock:cake25`, `modules:4`)
+  picks Replace for one item, and `--whole` replaces the whole library
+  with a library export.
+- `export` writes indented JSON to `-o FILE` (default
+  `cobra-show-<name>-<date>.json` / `cobra-library-<date>.json`), from the
+  bridge or from `--file LIB`.
 - `--show` takes a show id or name. Commands that change a cue map
   (`set-inventory`, `set-modules` with positions, `import` with inventory or
   positions) need it when the library has more than one show.

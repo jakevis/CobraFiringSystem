@@ -15,8 +15,16 @@ Usage:
                                                          skills/cobra-library): preview; writes only with --yes.
                                                          Its cue map goes into SHOW (else the import's "show",
                                                          else the only show)
+    tools/scenes.py [--host H] import EXPORT [--overwrite KEY]... [--whole] [--file LIB] [--yes]
+                                                         load an export file (below): preview; writes only
+                                                         with --yes. Nothing is overwritten unless asked
+    tools/scenes.py [--host H] export SHOW -o FILE [--file LIB]
+    tools/scenes.py [--host H] export --all -o FILE [--file LIB]
+                                                         one show (with its scenes, the stock it uses and its
+                                                         modules), or the whole library, as an export file
     tools/scenes.py [--host H] stock [--show SHOW] [--file LIB]
-                                                         stock items with used / left (in SHOW, or per show)
+                                                         stock items with used / fired / left (left counts
+                                                         every show that is not archived)
     tools/scenes.py [--host H] csv SHOW [-o FILE] [--file LIB]
                                                          the show's CSV, from the bridge's library or LIB
     tools/scenes.py [--host H] send SHOW [--file LIB]    build the show's CSV and store it on the bridge
@@ -154,7 +162,8 @@ sys.path.insert(0, os.path.join(HERE, "..", "skills", "cobra-library"))
 from validate_import import (BUTTON_WORDS, EVENTS_MAX, IMPORT_KIND, SCRIPTS_MAX, SECTIONS, T_MAX,  # noqa: E402,F401
                              NotFound, find_import, is_import, is_int, is_num, module_channels, stock_qty,
                              stock_per_pack, stock_units, migrate_cue_maps, show_view, apply_view,
-                             stock_usage, stock_usage_by_show, validate, DEFAULT_SHOW_ID, DEFAULT_SHOW_NAME)
+                             stock_usage, stock_usage_by_show, validate, DEFAULT_SHOW_ID, DEFAULT_SHOW_NAME,
+                             stock_fired, is_archived)
 
 
 def parse(data, where):
@@ -571,6 +580,12 @@ def describe_report(report, mode):
 
 def do_import(a, say):
     doc = read_import(a.import_file)
+    if read_export(doc) is not None:
+        return do_import_export(a, doc, say)
+    if getattr(a, "overwrite", None) or getattr(a, "whole", False):
+        raise LibraryError("--overwrite and --whole are for export files; this is an import document")
+    if not (a.add or a.replace):
+        raise LibraryError("an import document needs --add or --replace")
     errs, warns = validate(doc, partial=True)
     if errs:
         raise LibraryError(f"{a.import_file}: {len(errs)} error(s) in the import:\n" +
@@ -616,38 +631,50 @@ def do_import(a, say):
 
 
 def stock_lines(lib, show=None):
-    """Stock with used / left: in SHOW's cue map, or (no show) the busiest show's use and who uses what.
-    Stock is one pile shared by the shows; a cue in one show does not use up stock for another."""
+    """Stock with used / fired / left. Every show fires for real and uses up what is on its cues, and an archived
+    show claims nothing, so left = owned - fired - the pieces on cues in all shows that are not archived. With
+    SHOW, used is that show's; left still counts every show."""
     lib = migrate_cue_maps(lib)
     rows_by = stock_usage_by_show(lib)
     if not rows_by:
         return ["no stock"]
+    arch_by = stock_usage_by_show(lib, archived=True)
     sh = find_show(lib, show) if show else None
     single = stock_usage(show_view(lib, sh["id"])) if sh else None
     w = max(len(str(s.get("id"))) for s, _, _ in rows_by)
-    out = [f"{'id':<{w}}  {'qty':>4} {'used':>4} {'left':>4}  name"]
-    tq = tu = 0
-    for i, (s, uses, most) in enumerate(rows_by):
+    out = [f"{'id':<{w}}  {'qty':>4} {'used':>4} {'left':>4} {'fired':>5}  name"]
+    tq = tu = tl = tf = 0
+    for i, (s, uses, total) in enumerate(rows_by):
         q = stock_units(s)
-        used = single[i][1] if single else most
-        left = q - used
-        tq, tu = tq + q, tu + used
+        fired = stock_fired(s)
+        used = single[i][1] if single else total
+        left = q - fired - total
+        tq, tu, tl, tf = tq + q, tu + used, tl + max(left, 0), tf + fired
         packs = f"{stock_qty(s)} packs of {stock_per_pack(s)}" if stock_per_pack(s) > 1 else None
         extra = ", ".join(str(x) for x in (s.get("category"), packs,
                                            f"{s['shots']} shot{'' if s['shots'] == 1 else 's'}" if "shots" in s else None,
                                            f"{s['duration_s']} s" if "duration_s" in s else None,
                                            f"{s['calibre_mm']} mm" if "calibre_mm" in s else None) if x)
-        over = [x.get("id") for x, n in uses if n > q]
-        flag = ("  (more used than owned in " + ", ".join(repr(o) for o in over) + ")") if over and not sh else \
-            ("  (more used than owned)" if left < 0 else "")
-        by = "" if sh or not uses else "  {" + ", ".join(f"{x.get('id')}: {n}" for x, n in uses) + "}"
-        out.append(f"{str(s.get('id')):<{w}}  {q:>4} {used:>4} {left:>4}  {s.get('name')}"
-                   + (f"  [{extra}]" if extra else "") + by + flag)
+        shown = [(x, n) for x, n in uses if not sh or x.get("id") != sh.get("id")]
+        by = "" if not shown else "  {" + ("also " if sh else "") + ", ".join(f"{x.get('id')}: {n}" for x, n in shown) + "}"
+        if sh and is_archived(sh):
+            used = next((n for x, n in arch_by[i][1] if x.get("id") == sh.get("id")), 0)
+        claims = " + ".join(f"{x.get('name', x.get('id'))} {n}" for x, n in uses)
+        flag = ("  (over by " + str(-left) + ": " + (f"{claims}, " if claims else "") + f"you own {q}"
+                + (f", {fired} fired" if fired else "") + ")") if left < 0 else ""
+        arch = arch_by[i][1]
+        note = ("  (archived, not counted: " + ", ".join(f"{x.get('id')}: {n}" for x, n in arch) + ")") if arch else ""
+        out.append(f"{str(s.get('id')):<{w}}  {q:>4} {used:>4} {left:>4} {fired:>5}  {s.get('name')}"
+                   + (f"  [{extra}]" if extra else "") + by + flag + note)
+    fired_txt = f", {tf} fired" if tf else ""
     if sh:
-        out.append(f"{len(rows_by)} items, {tq} pieces, {tu} on cues in show {sh.get('id')!r}, {tq - tu} left")
+        out.append(f"{len(rows_by)} items, {tq} pieces{fired_txt}, {tu} on cues in show {sh.get('id')!r}"
+                   + (" (archived: claims nothing)" if is_archived(sh) else "")
+                   + "; left counts the cues of every show that is not archived")
     else:
-        out.append(f"{len(rows_by)} items, {tq} pieces; used = the most any one show uses (stock is one pile: "
-                   "shows reuse it, nothing is consumed between them)")
+        out.append(f"{len(rows_by)} items, {tq} pieces{fired_txt}, {tu} on cues in all shows, {tl} left (every show "
+                   "uses up what is on its cues; left is what is not fired and no show has claimed; archived shows "
+                   "claim nothing)")
     ids = {s.get("id") for s, _, _ in rows_by}
     for x in lib.get("shows") or []:
         if not isinstance(x, dict) or (sh and x is not sh and x.get("id") != sh.get("id")):
@@ -657,6 +684,331 @@ def stock_lines(lib, show=None):
                 out.append(f"show {x.get('id')!r} inventory {e.get('id')} (channel {e.get('channel')} cue "
                            f"{e.get('cue')}): stock_id {e['stock_id']!r} is not in the stock")
     return out
+
+
+# ------------------------------------------------------------- export files
+# The same format and merge rules as the app (app/src/library/exportDoc.ts, docs/scene-library.md "Export
+# files"): a library document with a small header; nothing is overwritten unless asked.
+
+EXPORT_VERSION = 1
+HEADER_KEYS = ("cobra_export", "kind", "exported", "app_version", "source_rev", "show_name")
+COPY_SUFFIX = "(imported)"
+EXPORT_SECTIONS = ("shows", "scenes", "stock", "modules")
+
+
+def _stable(x):
+    return json.dumps(x, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _same(a, b):
+    return _stable(a) == _stable(b)
+
+
+def _norm(v):
+    return v.strip().lower() if isinstance(v, str) else ""
+
+
+def today_iso():
+    import datetime
+    return datetime.date.today().isoformat()
+
+
+def export_header(kind, rev, date=None):
+    return {"cobra_export": EXPORT_VERSION, "kind": kind, "exported": date or today_iso(),
+            "app_version": "tools/scenes.py", "source_rev": rev}
+
+
+def export_show(lib, show, rev=None, date=None):
+    """One show and everything needed to recreate it elsewhere: the show (cue map, positions, module positions,
+    archived / fired fields), its scenes, the stock items its cues use (whole) and the planned modules it needs."""
+    lib = migrate_cue_maps(lib)
+    sh = find_show(lib, show)
+    ids = list(dict.fromkeys(x for x in sh.get("scene_ids", []) if isinstance(x, str)))
+    scenes = [s for i in ids for s in lib.get("scenes", []) if isinstance(s, dict) and s.get("id") == i]
+    used = {e.get("stock_id") for e in sh.get("inventory") or [] if isinstance(e, dict)}
+    stock = [s for s in lib.get("stock") or [] if isinstance(s, dict) and s.get("id") in used]
+    chans = {e.get("channel") for e in sh.get("inventory") or [] if isinstance(e, dict)}
+    chans |= {m.get("channel") for m in sh.get("module_positions") or [] if isinstance(m, dict)}
+    chans |= {e.get("channel") for s in scenes for e in s.get("events", []) if isinstance(e, dict)}
+    modules = [m for m in lib.get("modules") or [] if isinstance(m, dict) and is_int(m.get("channel"))
+               and any(c in chans for c in module_channels(m))]
+    doc = export_header("show", rev, date)
+    doc.update({"show_name": sh.get("name"), "v": 1, "stock": stock, "modules": modules, "scenes": scenes,
+                "shows": [sh], "inventory": []})
+    return json.loads(json.dumps(doc))
+
+
+def export_library(lib, rev=None, date=None):
+    body = {k: v for k, v in migrate_cue_maps(lib).items() if k not in HEADER_KEYS}
+    doc = export_header("library", rev, date)
+    doc.update(body)
+    doc["v"] = 1
+    return json.loads(json.dumps(doc))
+
+
+def export_file_name(kind, name=None, date=None):
+    import re
+    import unicodedata
+    date = date or today_iso()
+    slug = unicodedata.normalize("NFKD", (name or "").lower())
+    slug = re.sub(r"[^a-z0-9]+", "-", slug).strip("-")[:40]
+    return f"cobra-show-{slug or 'show'}-{date}.json" if kind == "show" else f"cobra-library-{date}.json"
+
+
+def read_export(obj):
+    """(kind, header dict, library) for an export file's object; None when it is not an export file."""
+    if not isinstance(obj, dict) or "cobra_export" not in obj:
+        return None
+    if obj["cobra_export"] != EXPORT_VERSION:
+        raise LibraryError(f"export version {obj['cobra_export']!r}; this tool reads version {EXPORT_VERSION}")
+    if obj.get("kind") not in ("show", "library"):
+        raise LibraryError(f"export kind {obj.get('kind')!r} is not \"show\" or \"library\"")
+    for k in ("scenes", "shows"):
+        if not isinstance(obj.get(k), list):
+            raise LibraryError(f'the export file has no "{k}" list')
+    if obj["kind"] == "show" and len(obj["shows"]) != 1:
+        raise LibraryError("a show export should hold exactly one show")
+    body = {k: v for k, v in obj.items() if k not in HEADER_KEYS}
+    body.setdefault("inventory", [])
+    return obj["kind"], {k: obj.get(k) for k in HEADER_KEYS if k in obj}, migrate_cue_maps(body)
+
+
+def _free_name(name, taken):
+    used = {_norm(t) for t in taken}
+    n = 1
+    while True:
+        c = f"{name} {COPY_SUFFIX if n == 1 else f'(imported {n})'}"
+        if _norm(c) not in used:
+            return c
+        n += 1
+
+
+def _free_id(prefix, taken):
+    while True:
+        c = f"{prefix}-{os.urandom(5).hex()}"
+        if c not in taken:
+            return c
+
+
+def _mod_name(m):
+    return " ".join(str(x) for x in (f"Ch {m.get('channel')}", m.get("type"), m.get("name")) if x not in (None, ""))
+
+
+def merge_export(lib, src, replace=()):
+    """(merged library, items) for an export file's library `src` imported into `lib`. items: [dict(section, key,
+    name, status: new|same|differs, action: add|skip|keep|copy|replace, existing, copy_name)]. Neither argument
+    is changed. `replace`: keys ("shows:<id>", "scenes:<id>", "stock:<id>", "modules:<channel>") to replace."""
+    replace = set(replace)
+    out = json.loads(json.dumps(migrate_cue_maps(lib)))
+    src = json.loads(json.dumps(src))
+    items, stock_map, scene_map = [], {}, {}
+
+    def item(section, key, name, status, action, **kw):
+        items.append(dict(section=section, key=key, name=name, status=status, action=action, **kw))
+
+    def defn(x):   # a stock item without its owned and fired counts
+        return {k: v for k, v in x.items() if k not in ("qty", "fired")}
+
+    def no_id(x):
+        return {k: v for k, v in x.items() if k != "id"}
+
+    for s in src.get("stock") or []:
+        stock = out.setdefault("stock", [])
+        key = f"stock:{s.get('id')}"
+        by_id = next((x for x in stock if x.get("id") == s.get("id")), None)
+        by_name = None if by_id else next((x for x in stock if _norm(x.get("name")) == _norm(s.get("name"))
+                                            and _same(no_id(defn(x)), no_id(defn(s)))), None)
+        if by_id and _same(defn(by_id), defn(s)):
+            item("stock", key, s.get("name"), "same", "skip")
+            stock_map[s["id"]] = by_id["id"]
+        elif by_name:
+            item("stock", key, s.get("name"), "same", "skip", existing=by_name.get("name"))
+            stock_map[s["id"]] = by_name["id"]
+        elif by_id:
+            take = key in replace
+            item("stock", key, s.get("name"), "differs", "replace" if take else "keep", existing=by_id.get("name"))
+            stock_map[s["id"]] = by_id["id"]
+            if take:
+                nxt = defn(s)
+                for k in ("qty", "fired"):
+                    if k in by_id:
+                        nxt[k] = by_id[k]
+                stock[stock.index(by_id)] = nxt
+        else:
+            item("stock", key, s.get("name"), "new", "add")
+            stock_map[s["id"]] = s["id"]
+            stock.append(s)
+
+    for m in src.get("modules") or []:
+        if not is_int(m.get("channel")):
+            continue
+        mods = out.setdefault("modules", [])
+        key = f"modules:{m['channel']}"
+        covers = set(module_channels(m))
+        over = [x for x in mods if is_int(x.get("channel")) and covers & set(module_channels(x))]
+        same = next((x for x in mods if x.get("channel") == m["channel"]), None)
+        if same is not None and _same(same, m) and len(over) == 1:
+            item("modules", key, _mod_name(m), "same", "skip")
+        elif not over:
+            item("modules", key, _mod_name(m), "new", "add")
+            mods.append(m)
+        else:
+            take = key in replace
+            item("modules", key, _mod_name(m), "differs", "replace" if take else "keep",
+                 existing=", ".join(_mod_name(x) for x in over))
+            if take:
+                at = mods.index(over[0])
+                rest = [x for x in mods if not any(x is o for o in over)]
+                rest.insert(min(at, len(rest)), m)
+                out["modules"] = rest
+
+    def place(section, inc, prefix, id_map):
+        lst = out.setdefault(section, [])
+        key = f"{section}:{inc.get('id')}"
+        by_id = next((x for x in lst if x.get("id") == inc.get("id")), None)
+        by_name = None if by_id else next((x for x in lst if _norm(x.get("name")) == _norm(inc.get("name"))), None)
+        match = by_id or by_name
+        if match is None:
+            item(section, key, inc.get("name"), "new", "add")
+            if id_map is not None:
+                id_map[inc["id"]] = inc["id"]
+            lst.append(inc)
+            return
+        if _same(by_id, inc) if by_id else _same(no_id(match), no_id(inc)):
+            item(section, key, inc.get("name"), "same", "skip", existing=match.get("name"))
+            if id_map is not None:
+                id_map[inc["id"]] = match["id"]
+            return
+        if key in replace:
+            item(section, key, inc.get("name"), "differs", "replace", existing=match.get("name"))
+            if id_map is not None:
+                id_map[inc["id"]] = match["id"]
+            lst[lst.index(match)] = dict(inc, id=match["id"])
+            return
+        new_id = _free_id(prefix, {x.get("id") for x in lst}) if by_id else inc["id"]
+        name = _free_name(inc.get("name", ""), [x.get("name") for x in lst])
+        item(section, key, inc.get("name"), "differs", "copy", existing=match.get("name"), copy_name=name)
+        if id_map is not None:
+            id_map[inc["id"]] = new_id
+        lst.append(dict(inc, id=new_id, name=name))
+
+    for sc in src.get("scenes") or []:
+        place("scenes", sc, "sc", scene_map)
+    for sh in src.get("shows") or []:
+        sh = dict(sh, scene_ids=[scene_map.get(i, i) for i in sh.get("scene_ids", [])])
+        if isinstance(sh.get("inventory"), list):
+            sh["inventory"] = [dict(e, stock_id=stock_map[e["stock_id"]]) if isinstance(e, dict) and
+                               e.get("stock_id") in stock_map else e for e in sh["inventory"]]
+        place("shows", sh, "sh", None)
+    return out, items
+
+
+def describe_export_items(items):
+    """Preview lines, per section: what happens to each item that is not already here."""
+    lines = []
+    words = {"add": "added", "copy": "added as a copy", "replace": "replaced", "keep": "kept as it is here",
+             "skip": "already here"}
+    for sec in EXPORT_SECTIONS:
+        its = [i for i in items if i["section"] == sec]
+        if not its:
+            continue
+        counts = {}
+        for i in its:
+            counts[words[i["action"]]] = counts.get(words[i["action"]], 0) + 1
+        lines.append(f"{sec}: " + ", ".join(f"{n} {w}" for w, n in counts.items()))
+        for i in its:
+            if i["action"] == "add":
+                lines.append(f"    + {i['name']}")
+            elif i["action"] == "copy":
+                lines.append(f"    + {i['name']}: different from {i['existing']!r} here, added as {i['copy_name']!r}"
+                             f"  (--overwrite {i['key']} to replace it instead)")
+            elif i["action"] == "keep":
+                lines.append(f"    = {i['name']}: different from {i['existing']!r} here, yours kept"
+                             f"  (--overwrite {i['key']} to take the file's" +
+                             (", keeping your qty and fired)" if sec == "stock" else ")"))
+            elif i["action"] == "replace":
+                lines.append(f"    ! {i['name']}: replaces {i['existing']!r}" +
+                             (" (your qty and fired kept)" if sec == "stock" else ""))
+    return lines
+
+
+def do_import_export(a, obj, say):
+    kind, head, src = read_export(obj)
+    if getattr(a, "add", False) or getattr(a, "replace", False) or getattr(a, "show", None):
+        raise LibraryError("an export file is imported without --add, --replace or --show (see --overwrite, --whole)")
+    errs, _ = validate(src)
+    if errs:
+        raise LibraryError(f"{a.import_file}: {len(errs)} error(s) in the export file:\n" +
+                           "\n".join(f"  {e}" for e in errs))
+    if a.file:
+        lib, rev, target = read_json_file(a.file), None, a.file
+    else:
+        data, rev = fetch(a.host)
+        lib, target = parse(data, "the bridge's library"), f"the bridge's library (rev {rev})"
+    what = f"show {head.get('show_name')!r}" if kind == "show" else "a whole library"
+    say(f"{a.import_file}: {what}, exported {head.get('exported')} by {head.get('app_version')}: "
+        f"{len(src.get('shows', []))} shows, {len(src.get('scenes', []))} scenes, {len(src.get('stock') or [])} stock "
+        f"items, {len(src.get('modules') or [])} modules; into {target}")
+    whole, overwrite = getattr(a, "whole", False), getattr(a, "overwrite", None) or ()
+    if whole:
+        if kind != "library":
+            raise LibraryError("--whole takes a library export, not a show")
+        merged = src
+        say("  replace the whole library with the file's (anything not in the file is gone)")
+    else:
+        merged, items = merge_export(lib, src, overwrite)
+        unknown = set(overwrite) - {i["key"] for i in items if i["status"] == "differs"}
+        if unknown:
+            raise LibraryError("--overwrite " + ", ".join(sorted(unknown)) + ": not an item that differs here")
+        for line in describe_export_items(items):
+            say(f"  {line}")
+        if all(i["action"] in ("skip", "keep") for i in items) and _same(merged, migrate_cue_maps(lib)):
+            say("nothing to import: everything in the file is already here")
+            return merged
+    had = set(validate(migrate_cue_maps(lib))[1])
+    errs, warns = validate(merged)
+    for w in warns:
+        if w not in had:
+            say(f"  warning: {w}")
+    if errs:
+        raise LibraryError(f"the library after the import would have {len(errs)} error(s); nothing was "
+                           "written:\n" + "\n".join(f"  {e}" for e in errs))
+    body = encode(merged)
+    if len(body) > MAX_BYTES:
+        raise LibraryError(f"the library after the import would be {len(body)} bytes; the bridge stores at most "
+                           f"{MAX_BYTES}. Nothing was written.")
+    if not a.yes:
+        say(f"dry run, nothing written ({len(body)} bytes after). Run again with --yes to apply.")
+        return merged
+    if a.file:
+        with open(a.file, "w", encoding="utf-8") as f:
+            f.write(json.dumps(merged, indent=2, ensure_ascii=False) + "\n")
+        say(f"written to {a.file}")
+    else:
+        new = store(a.host, body, rev)
+        say(f"imported: rev {rev} -> {new}, {len(body)} bytes")
+    return merged
+
+
+def do_export(a, say):
+    if a.file:
+        lib, rev = read_json_file(a.file), None
+    else:
+        data, rev = fetch(a.host)
+        lib = parse(data, "the bridge's library")
+    if a.all:
+        doc = export_library(lib, rev)
+    elif a.show:
+        doc = export_show(lib, a.show, rev)
+    else:
+        raise LibraryError("say which show to export, or --all")
+    text = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+    out = a.o or export_file_name(doc["kind"], doc.get("show_name"))
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(text)
+    say(f"{doc['kind']} export: {len(doc.get('shows', []))} shows, {len(doc.get('scenes', []))} scenes, "
+        f"{len(doc.get('stock') or [])} stock items, {len(doc.get('modules') or [])} modules -> {out}")
+    return doc
 
 
 # ------------------------------------------------------------------ run
@@ -714,6 +1066,8 @@ def run(a, say=print):
                 f"{len(encode(lib))} bytes compact)")
     elif a.cmd == "import":
         do_import(a, say)
+    elif a.cmd == "export":
+        do_export(a, say)
     elif a.cmd == "stock":
         for line in stock_lines(load(a), getattr(a, "show", None)):
             say(line)
@@ -778,8 +1132,10 @@ def run(a, say=print):
 
 def selftest():
     fails = []
+    checks = [0]
 
     def check(cond, what):
+        checks[0] += 1
         if not cond:
             fails.append(what)
 
@@ -928,31 +1284,42 @@ def selftest():
     check(not errs and any("'nope' is not in the stock" in w for w in warns) and
           any("stock 'cake25': the cue map uses 1 but qty is 0" in w for w in warns), f"stock warnings {warns}")
     lines = stock_lines(lib)
-    check(lines[1].split()[:4] == ["cake25", "0", "1", "-1"] and "more used than owned" in lines[1] and
+    # the legacy cue map is read as a copy in each of the two shows: both use it up
+    check(lines[1].split()[:4] == ["cake25", "0", "2", "-2"] and
+          "(over by 2: Bench test 1 + Evening show 1, you own 0)" in lines[1] and
           "'nope' is not in the stock" in lines[-1], f"stock listing {lines}")
     check(stock_lines(lib0) == ["no stock"], "stock listing, none")
     packs = with_stock(json.loads(json.dumps(legacy)))
     packs["stock"][1].update(qty=2, per_pack=6)
     lines = stock_lines(packs)
-    check(lines[2].split()[:4] == ["salute", "12", "0", "12"] and "2 packs of 6" in lines[2] and "one pile" in lines[-1],
-          f"stock listing counts pieces per pack {lines}")
+    check(lines[2].split()[:4] == ["salute", "12", "0", "12"] and "2 packs of 6" in lines[2] and
+          "14 pieces, 2 on cues in all shows, 12 left" in lines[-1], f"stock listing counts pieces per pack {lines}")
     errs, warns = validate(packs)
     check(not errs and not warns, f"per_pack valid {errs} {warns}")
-    # per show: a cue in one show does not use up stock for another
+    # across shows: every show uses up what is on its cues, so left = owned - all shows together
     per = migrate_cue_maps(with_stock(json.loads(json.dumps(legacy))))
-    per["stock"][0]["qty"] = 1
-    per["shows"][0]["inventory"][7]["stock_id"] = "cake25"   # bench now uses it too (evening already does)
+    per["stock"][0]["qty"] = 2
+    per["shows"][0]["inventory"][7]["stock_id"] = "cake25"   # bench uses one (evening already does)
     rows = stock_usage_by_show(per)
-    check([(x["id"], n) for x, n in rows[0][1]] == [("bench", 1), ("evening", 1)] and rows[0][2] == 1,
+    check([(x["id"], n) for x, n in rows[0][1]] == [("bench", 1), ("evening", 1)] and rows[0][2] == 2,
           f"stock per show {rows[0]}")
-    check(not any("cake25" in w for w in validate(per)[1]), "one cue in each of two shows: not over-used")
+    check(not any("cake25" in w for w in validate(per)[1]), "two shows share two exactly: not over")
     lines = stock_lines(per)
-    check(lines[1].split()[:4] == ["cake25", "1", "1", "0"] and "{bench: 1, evening: 1}" in lines[1], f"per show {lines}")
+    check(lines[1].split()[:4] == ["cake25", "2", "2", "0"] and "{bench: 1, evening: 1}" in lines[1] and
+          "over by" not in lines[1], f"shared exactly, none left {lines}")
+    check(lines[2].split()[:4] == ["salute", "1", "0", "1"] and "{" not in lines[2], f"used by no show {lines}")
     lines = stock_lines(per, "bench")
-    check("on cues in show 'bench'" in lines[-1], f"stock --show {lines}")
+    check(lines[1].split()[:4] == ["cake25", "2", "1", "0"] and "{also evening: 1}" in lines[1] and
+          "on cues in show 'bench'" in lines[-1], f"stock --show: used in the show, left over every show {lines}")
+    per["stock"][0]["qty"] = 3
+    check(stock_lines(per)[1].split()[:4] == ["cake25", "3", "2", "1"], "under: some left")
+    per["stock"][0]["qty"] = 1
     per["shows"][1]["inventory"][0]["stock_id"] = "cake25"
-    check(any("show 'evening': stock 'cake25': the cue map uses 2" in w for w in validate(per)[1]),
-          f"over-use named per show {validate(per)[1]}")
+    check(validate(per)[1] == ["stock 'cake25' is over by 2: Bench test 1 + Evening show 2, you own 1"],
+          f"over: named with each show {validate(per)[1]}")
+    lines = stock_lines(per)
+    check(lines[1].split()[:4] == ["cake25", "1", "3", "-2"] and
+          "(over by 2: Bench test 1 + Evening show 2, you own 1)" in lines[1], f"over listing {lines}")
     # qty on a cue: several pieces of one stock item on one cue; used is the sum of qty, not the count of cues
     multi = migrate_cue_maps(with_stock(json.loads(json.dumps(legacy))))
     multi["stock"][1].update(qty=2, per_pack=6, category="shell")            # 12 shells
@@ -967,8 +1334,13 @@ def selftest():
     lines = stock_lines(multi)
     check(lines[2].split()[:4] == ["salute", "12", "9", "3"] and "{evening: 9}" in lines[2], f"stock listing qty {lines}")
     check(stock_lines(multi, "evening")[2].split()[:4] == ["salute", "12", "9", "3"], "stock --show sums qty")
+    both = json.loads(json.dumps(multi))
+    both["shows"][0]["inventory"][8].update(stock_id="salute", qty=3)       # bench: 3 more shells on one cue
+    lines = stock_lines(both)
+    check(lines[2].split()[:4] == ["salute", "12", "12", "0"] and "{bench: 3, evening: 9}" in lines[2] and
+          not any("salute" in w for w in validate(both)[1]), f"qty across two shows: 3 + 9 of 12, none left {lines}")
     ev[2]["qty"] = 8                                                          # 13 > 12
-    check(any("show 'evening': stock 'salute': the cue map uses 13 but qty x per_pack is 2 x 6 = 12" in w
+    check(any("stock 'salute' is over by 1: Evening show 13, you own 12 (2 x 6)" == w
               for w in validate(multi)[1]), f"over-stock warning sums qty {validate(multi)[1]}")
     for v in (0, -1, 1.5, "4", True, None):
         m2 = json.loads(json.dumps(multi))
@@ -1066,6 +1438,97 @@ def selftest():
               f"validate_import.py on {fn}: exit {out.returncode}, {out.stdout[-300:]}")
     out = subprocess.run([sys.executable, checker], input="no json", capture_output=True, text=True)
     check(out.returncode == 2, "validate_import.py: nothing found")
+
+    # ---- archived and fired shows; export files (the same rules as the app, app/scripts/verify-export.ts)
+    xl = {"v": 1, "inventory": [],
+          "modules": [{"channel": 0, "type": "36M", "name": "Rack"}, {"channel": 2, "type": "18M"}],
+          "stock": [{"id": "shell", "name": "Red shell", "qty": 4, "per_pack": 24},
+                    {"id": "cake", "name": "Gold cake", "qty": 2}],
+          "scenes": [{"id": "x1", "name": "Xmas", "trigger_button": 1, "events": [{"t": 0, "channel": 0, "cue": 1}]},
+                     {"id": "n1", "name": "NY", "trigger_button": 2, "events": [{"t": 0, "channel": 2, "cue": 1}]}],
+          "shows": [{"id": "xmas", "name": "Christmas", "scene_ids": ["x1"],
+                     "inventory": [{"id": "i1", "channel": 0, "cue": 1, "name": "Red shell", "stock_id": "shell",
+                                    "qty": 36},
+                                   {"id": "i2", "channel": 1, "cue": 1, "name": "Gold cake", "stock_id": "cake"}]},
+                    {"id": "nye", "name": "New Year", "scene_ids": ["n1"],
+                     "inventory": [{"id": "j1", "channel": 2, "cue": 1, "name": "Red shell", "stock_id": "shell",
+                                    "qty": 30}]}]}
+    check(validate(xl) == ([], []), f"export fixture valid {validate(xl)}")
+    check(stock_lines(xl)[1].split()[:5] == ["shell", "96", "66", "30", "0"], f"before archiving {stock_lines(xl)}")
+    fx_ = json.loads(json.dumps(xl))      # Christmas archived as fired: 36 shells and a cake gone
+    fx_["shows"][0].update(archived=True, fired="2026-12-25", fired_pieces={"shell": 36, "cake": 1})
+    fx_["stock"][0]["fired"], fx_["stock"][1]["fired"] = 36, 1
+    check(validate(fx_) == ([], []), f"archived as fired valid {validate(fx_)}")
+    lines = stock_lines(fx_)
+    check(lines[1].split()[:5] == ["shell", "96", "30", "30", "36"] and "(archived, not counted: xmas: 36)" in lines[1]
+          and "{nye: 30}" in lines[1], f"archived as fired: left = 96 - 36 fired - 30 {lines}")
+    check(lines[2].split()[:5] == ["cake", "2", "0", "1", "1"], f"cake fired {lines}")
+    check("37 fired" in lines[-1], f"fired total {lines[-1]}")
+    again = json.loads(json.dumps(fx_))   # next year: unarchived, it claims its 36 again
+    for k in ("archived", "fired", "fired_pieces"):
+        del again["shows"][0][k]
+    again["shows"][0]["last_fired"] = "2026-12-25"
+    check(validate(again)[1] == ["stock 'shell' is over by 6: Christmas 36 + New Year 30, you own 96 (4 x 24), "
+                                 "36 fired"], f"fire again: over {validate(again)[1]}")
+    check("(over by 6: Christmas 36 + New Year 30, you own 96, 36 fired)" in stock_lines(again)[1], "over listing")
+    check(stock_lines(fx_, "xmas")[1].split()[:5] == ["shell", "96", "36", "30", "36"] and
+          "(archived: claims nothing)" in stock_lines(fx_, "xmas")[-1], f"--show archived {stock_lines(fx_, 'xmas')}")
+    bad = json.loads(json.dumps(fx_))
+    bad["stock"][0]["fired"] = -1
+    bad["shows"][0]["archived"] = "yes"
+    bad["shows"][1]["last_fired"] = "soon"
+    errs, warns = validate(bad)
+    check(errs == ["stock 'shell'.fired: -1 is not a whole number >= 0", "show 'xmas'.archived: 'yes' is not true or false"]
+          and "show 'nye'.last_fired: 'soon' is not a date like 2026-12-31" in warns and
+          "show 'xmas': has a fired date but is not archived" in warns, f"bad new fields {errs} {warns}")
+    # export a show: the show, its scenes, the stock it uses (whole), the modules it needs
+    doc = export_show(fx_, "Christmas", rev=7, date="2026-12-21")
+    check([doc[k] for k in ("cobra_export", "kind", "exported", "source_rev", "show_name", "v")] ==
+          [1, "show", "2026-12-21", 7, "Christmas", 1], f"export header {doc}")
+    check([x["id"] for x in doc["scenes"]] == ["x1"] and [x["id"] for x in doc["stock"]] == ["shell", "cake"] and
+          [m["channel"] for m in doc["modules"]] == [0] and doc["shows"] == [fx_["shows"][0]] and
+          doc["inventory"] == [], f"export contents {doc}")
+    check(validate(doc)[0] == [], "an export is a valid library")
+    check(export_file_name("show", "Christmas Eve!", "2026-12-21") == "cobra-show-christmas-eve-2026-12-21.json",
+          "export file name")
+    kind, head, src = read_export(doc)
+    check(kind == "show" and "cobra_export" not in src and head["show_name"] == "Christmas", "read_export")
+    check(read_export({"v": 1, "stock": []}) is None, "plain import is not an export")
+    # round trip: delete the show and its scene, import the file
+    gone = json.loads(json.dumps(fx_))
+    gone["shows"] = gone["shows"][1:]
+    gone["scenes"] = gone["scenes"][1:]
+    rt, items = merge_export(gone, src)
+    check([s for s in rt["shows"] if s["id"] == "xmas"] == [fx_["shows"][0]] and
+          [s for s in rt["scenes"] if s["id"] == "x1"] == [fx_["scenes"][0]] and rt["stock"] == fx_["stock"],
+          f"round trip {rt}")
+    check([(i["section"], i["action"]) for i in items] == [("stock", "skip"), ("stock", "skip"), ("modules", "skip"),
+                                                          ("scenes", "add"), ("shows", "add")], f"plan {items}")
+    out2, items2 = merge_export(rt, src)
+    check(_same(out2, rt) and all(i["action"] == "skip" for i in items2), "import again: nothing to do")
+    # conflicts: a different show and scene become copies; a different stock item and module are kept
+    ch = json.loads(json.dumps(rt))
+    ch["shows"][-1]["scene_ids"] = []
+    ch["scenes"][-1]["events"] = []
+    ch["stock"][1].update(duration_s=30, qty=9)
+    ch["modules"][0] = {"channel": 0, "type": "18M", "name": "Rack"}
+    out3, items3 = merge_export(ch, src)
+    acts = {(i["section"], i["name"]): i["action"] for i in items3}
+    check(acts == {("stock", "Red shell"): "skip", ("stock", "Gold cake"): "keep", ("modules", "Ch 0 36M Rack"): "keep",
+                   ("scenes", "Xmas"): "copy", ("shows", "Christmas"): "copy"}, f"conflict actions {acts}")
+    cp = [s for s in out3["shows"] if s["name"] == "Christmas (imported)"]
+    cs = [s for s in out3["scenes"] if s["name"] == "Xmas (imported)"]
+    check(len(cp) == 1 and len(cs) == 1 and cp[0]["id"] != "xmas" and cp[0]["scene_ids"] == [cs[0]["id"]],
+          f"copies {cp} {cs}")
+    out4, _ = merge_export(ch, src, {"shows:xmas", "scenes:x1", "stock:cake", "modules:0"})
+    check([s for s in out4["shows"] if s["id"] == "xmas"] == [fx_["shows"][0]] and
+          out4["stock"][1] == dict(fx_["stock"][1], qty=9) and out4["modules"][0] == fx_["modules"][0] and
+          len(out4["shows"]) == len(ch["shows"]), f"--overwrite {out4}")
+    # a whole-library export survives with its archived and fired fields
+    ldoc = export_library(fx_, rev=3, date="2026-12-21")
+    k2, _, lsrc = read_export(json.loads(json.dumps(ldoc)))
+    check(k2 == "library" and _same(lsrc, migrate_cue_maps(fx_)), "library export round trip")
+    check(_same(merge_export(fx_, lsrc)[0], migrate_cue_maps(fx_)), "library export onto itself: nothing")
 
     # ---- a fake bridge
     state = {"lib": None, "rev": 0, "csv": None, "requests": []}
@@ -1275,7 +1738,8 @@ def selftest():
             # stock listing from the bridge
             n_said = len(said)
             run(ns(host=host, cmd="stock", file=None), say)
-            check(any(s.startswith("20 items, 275 pieces;") for s in said[n_said:]), f"stock {said[-1]}")
+            check(any(s.startswith("20 items, 275 pieces, 0 on cues in all shows, 275 left") for s in said[n_said:]),
+                  f"stock {said[-1]}")
             # import into a local file: only with --yes
             with open(lf, "w") as f:
                 json.dump(lib0, f)
@@ -1286,6 +1750,43 @@ def selftest():
             check(read_json_file(lf) == read_json_file(os.path.join(fx, "wiring.add.expected.json")), "local import")
             run(ns(host="127.0.0.1:9", cmd="validate", lib_file=mx), say)
             check(said[-1].endswith("valid import document with 2 stock, 1 scenes, 1 shows"), f"validate import {said[-1]}")
+            # export and import files on a local library: dry run by default, --yes writes, nothing overwritten
+            xf, ef = os.path.join(tmp, "x.json"), os.path.join(tmp, "xmas-export.json")
+            with open(xf, "w") as f:
+                json.dump(fx_, f)
+            run(ns(host="127.0.0.1:9", cmd="export", show="xmas", all=False, o=ef, file=xf), say)
+            check(said[-1].startswith("show export: 1 shows, 1 scenes, 2 stock items, 1 modules ->"), f"export {said[-1]}")
+            with open(xf, "w") as f:
+                json.dump(gone, f)
+            imp = dict(host="127.0.0.1:9", cmd="import", import_file=ef, add=False, replace=False, file=xf)
+            run(ns(**imp, yes=False), say)
+            check(read_json_file(xf) == gone and any("dry run" in x for x in said[-3:]) and
+                  "  shows: 1 added" in said, f"export import dry run {said[-8:]}")
+            run(ns(**imp, yes=True), say)
+            check(_same(read_json_file(xf), rt), "export import --yes")
+            n_said = len(said)
+            run(ns(**imp, yes=True), say)
+            check("nothing to import: everything in the file is already here" in said[n_said:], "import again")
+            with open(xf, "w") as f:
+                json.dump(ch, f)
+            run(ns(**imp, yes=False), say)
+            check(any("--overwrite shows:xmas" in x for x in said[n_said:]), "preview names the --overwrite key")
+            try:
+                run(ns(**imp, yes=False, overwrite=["shows:nope"]), say)
+                check(False, "unknown --overwrite accepted")
+            except LibraryError as e:
+                check("not an item that differs" in str(e), f"--overwrite unknown {e}")
+            try:
+                run(ns(**dict(imp, add=True), yes=False), say)
+                check(False, "--add with an export accepted")
+            except LibraryError:
+                pass
+            lf2 = os.path.join(tmp, "lib-export.json")
+            run(ns(host="127.0.0.1:9", cmd="export", show=None, all=True, o=lf2, file=xf), say)
+            with open(xf, "w") as f:
+                json.dump(xl, f)
+            run(ns(**dict(imp, import_file=lf2), yes=True, whole=True), say)
+            check(_same(read_json_file(xf), migrate_cue_maps(ch)), "--whole replaces the library")
         except Exception as e:  # noqa: BLE001
             fails.append(f"exception: {e!r}")
         finally:
@@ -1293,7 +1794,7 @@ def selftest():
 
     for f in fails:
         print("FAIL", f)
-    print(f"scenes.py selftest: {'ALL PASSED' if not fails else f'{len(fails)} FAILED'}")
+    print(f"scenes.py selftest: {'ALL PASSED' if not fails else f'{len(fails)} FAILED'} ({checks[0]} checks)")
     return 0 if not fails else 1
 
 
@@ -1315,12 +1816,20 @@ def main():
     s.add_argument("lib_file", metavar="FILE")
     s = sub.add_parser("import")
     s.add_argument("import_file", metavar="FILE")
-    g = s.add_mutually_exclusive_group(required=True)
+    g = s.add_mutually_exclusive_group()
     g.add_argument("--add", action="store_true", help="merge: add new items, update those with the same id")
     g.add_argument("--replace", action="store_true", help="each section in FILE replaces that whole section")
     s.add_argument("--file", help="a local library file instead of the bridge's library")
     s.add_argument("--show", help="the show the import's cue map goes into (id or name)")
+    s.add_argument("--overwrite", action="append", metavar="KEY",
+                   help="export files: replace this item here with the file's (KEY as the preview shows it)")
+    s.add_argument("--whole", action="store_true", help="library export files: replace the whole library")
     s.add_argument("--yes", action="store_true", help="write the result (without it: preview only)")
+    s = sub.add_parser("export")
+    s.add_argument("show", metavar="SHOW", nargs="?")
+    s.add_argument("--all", action="store_true", help="the whole library")
+    s.add_argument("-o", help="the file to write (default: cobra-show-<name>-<date>.json / cobra-library-<date>.json)")
+    s.add_argument("--file", help="a library file instead of the bridge's library")
     s = sub.add_parser("stock")
     s.add_argument("--file", help="a library file instead of the bridge's library")
     s.add_argument("--show", help="count the cues of this show only (id or name)")

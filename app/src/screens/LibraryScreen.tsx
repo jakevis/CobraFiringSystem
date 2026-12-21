@@ -19,7 +19,11 @@ import { Button, Chip, EmptyState, Section, Segmented, Tap } from "../components
 import { useLayout } from "../hooks/useLayout";
 import { useLibrary } from "../hooks/useLibrary";
 import { sceneIssues, showCheck } from "../library/checks";
-import { freeTriggerButton, Library, newId, newShow, Scene, sceneLengthCs, setScene, setShow, showsWithScene, showView, triggerLabel } from "../library/model";
+import { dateText, freeTriggerButton, isArchived, Library, newId, newShow, Scene, sceneLengthCs, setScene, setShow, Show, showsActiveFirst, showsWithScene, showView, triggerLabel } from "../library/model";
+import { useToast } from "../components/Toast";
+import { APP_VERSION } from "../lib/appVersion";
+import { saveTextFile } from "../lib/files";
+import { exportFileName, exportLibrary, exportText, kbText, libraryBytes } from "../library/exportDoc";
 import { sceneKey, showKey } from "../library/sync";
 import type { LibraryStackParamList } from "../navigation/LibraryStack";
 import { COLORS, RADIUS, SPACE, TYPE } from "../theme";
@@ -153,9 +157,48 @@ function NewShowSheet({ onClose, onCreated }: { onClose: () => void; onCreated: 
 }
 const EMPTY = "\u0000empty";
 
+function ShowRow({ show: s, active, onOpen }: { show: Show; active: boolean; onOpen: (id: string) => void }) {
+  const { lib } = useLibrary();
+  const check = showCheck(lib, s);
+  const archived = isArchived(s);
+  return (
+    <Tap
+      onPress={() => onOpen(s.id)}
+      accessibilityRole="button"
+      accessibilityLabel={`${s.name}, ${s.scene_ids.length} scenes${archived ? ", archived" : ""}`}
+      style={[styles.item, active && styles.itemActive]}
+      pressedStyle={styles.itemPressed}
+    >
+      <View style={styles.icon}>
+        <Text style={styles.count}>{s.scene_ids.length}</Text>
+      </View>
+      <View style={styles.texts}>
+        <Text style={[styles.title, archived && styles.lineQuiet]} numberOfLines={1}>
+          {s.name || "Unnamed"}
+        </Text>
+        <Text style={styles.line} numberOfLines={1}>
+          {s.scene_ids.length} scene{s.scene_ids.length === 1 ? "" : "s"} · {s.inventory?.length ?? 0} cue{s.inventory?.length === 1 ? "" : "s"} in its cue map
+        </Text>
+      </View>
+      {archived ? (
+        <Chip text={typeof s.fired === "string" ? `Fired ${dateText(s.fired)}` : "Archived"} icon="archive-outline" tone="neutral" size="sm" />
+      ) : check.blockers.length ? (
+        <Chip text="Cannot send" icon="close-circle" tone="danger" size="sm" />
+      ) : check.warnings.length ? (
+        <Chip text={`${check.warnings.length} to check`} icon="alert-circle" tone="warning" size="sm" />
+      ) : (
+        <Chip text="Ready" icon="checkmark" tone="ok" size="sm" />
+      )}
+    </Tap>
+  );
+}
+
 function ShowList({ selected, onOpen }: { selected: string | null; onOpen: (id: string) => void }) {
   const { lib, mutate } = useLibrary();
   const [asking, setAsking] = useState(false);
+  const { active, archived } = showsActiveFirst(lib);
+  // collapsed unless the open show is an archived one
+  const [openArchived, setOpenArchived] = useState(() => archived.some((s) => s.id === selected));
   const create = () => {
     if (lib.shows.length) {
       setAsking(true);
@@ -180,41 +223,34 @@ function ShowList({ selected, onOpen }: { selected: string | null; onOpen: (id: 
       {lib.shows.length === 0 ? (
         <EmptyState compact icon="albums-outline" title="No shows yet" message="A show is a set of scenes, sent to the remote together." />
       ) : (
-        <Section title={`${lib.shows.length} show${lib.shows.length > 1 ? "s" : ""}`}>
-          {lib.shows.map((s) => {
-            const check = showCheck(lib, s);
-            const active = s.id === selected;
-            return (
+        <>
+          {active.length ? (
+            <Section title={`${active.length} show${active.length > 1 ? "s" : ""}`}>
+              {active.map((s) => (
+                <ShowRow key={s.id} show={s} active={s.id === selected} onOpen={onOpen} />
+              ))}
+            </Section>
+          ) : null}
+          {archived.length ? (
+            <Section title={`Archived · ${archived.length}`} footer={openArchived ? "Archived shows claim no stock. Open one to unarchive, export or delete it." : undefined}>
               <Tap
-                key={s.id}
-                onPress={() => onOpen(s.id)}
+                onPress={() => setOpenArchived(!openArchived)}
                 accessibilityRole="button"
-                accessibilityLabel={`${s.name}, ${s.scene_ids.length} scenes`}
-                style={[styles.item, active && styles.itemActive]}
+                accessibilityState={{ expanded: openArchived }}
+                accessibilityLabel={openArchived ? "Hide archived shows" : `Show ${archived.length} archived show${archived.length === 1 ? "" : "s"}`}
+                style={styles.archHead}
                 pressedStyle={styles.itemPressed}
               >
-                <View style={styles.icon}>
-                  <Text style={styles.count}>{s.scene_ids.length}</Text>
-                </View>
-                <View style={styles.texts}>
-                  <Text style={styles.title} numberOfLines={1}>
-                    {s.name || "Unnamed"}
-                  </Text>
-                  <Text style={styles.line} numberOfLines={1}>
-                    {s.scene_ids.length} scene{s.scene_ids.length === 1 ? "" : "s"} · {s.inventory?.length ?? 0} cue{s.inventory?.length === 1 ? "" : "s"} in its cue map
-                  </Text>
-                </View>
-                {check.blockers.length ? (
-                  <Chip text="Cannot send" icon="close-circle" tone="danger" size="sm" />
-                ) : check.warnings.length ? (
-                  <Chip text={`${check.warnings.length} to check`} icon="alert-circle" tone="warning" size="sm" />
-                ) : (
-                  <Chip text="Ready" icon="checkmark" tone="ok" size="sm" />
-                )}
+                <Ionicons name="archive-outline" size={20} color={COLORS.text2} />
+                <Text style={[styles.line, { flex: 1 }]} numberOfLines={1}>
+                  {openArchived ? "Hide archived shows" : archived.map((s) => s.name).join(", ")}
+                </Text>
+                <Ionicons name={openArchived ? "chevron-up" : "chevron-down"} size={18} color={COLORS.text3} />
               </Tap>
-            );
-          })}
-        </Section>
+              {openArchived ? archived.map((s) => <ShowRow key={s.id} show={s} active={s.id === selected} onOpen={onOpen} />) : null}
+            </Section>
+          ) : null}
+        </>
       )}
     </>
   );
@@ -223,12 +259,22 @@ function ShowList({ selected, onOpen }: { selected: string | null; onOpen: (id: 
 export default function LibraryScreen({ navigation, route }: Props) {
   const tab: LibraryTab = route.params?.tab && LIBRARY_TABS.includes(route.params.tab) ? route.params.tab : "Stock";
   const { tablet, contentWidth } = useLayout();
-  const { lib } = useLibrary();
+  const { lib, state } = useLibrary();
+  const toast = useToast();
+  const exportAll = async () => {
+    const name = exportFileName("library", null);
+    try {
+      if (await saveTextFile(name, exportText(exportLibrary(lib, { appVersion: APP_VERSION, rev: state.baseRev }))))
+        toast.show({ kind: "success", title: "Library exported", detail: name });
+    } catch (e) {
+      toast.show({ kind: "error", title: "Could not export", detail: e instanceof Error ? e.message : String(e) });
+    }
+  };
   const split = tablet && contentWidth >= 900 && (tab === "Scenes" || tab === "Shows");
   const [selScene, setSelScene] = useState<string | null>(null);
   const [selShow, setSelShow] = useState<string | null>(null);
   const sceneId = selScene && lib.scenes.some((s) => s.id === selScene) ? selScene : (lib.scenes[0]?.id ?? null);
-  const showId = selShow && lib.shows.some((s) => s.id === selShow) ? selShow : (lib.shows[0]?.id ?? null);
+  const showId = selShow && lib.shows.some((s) => s.id === selShow) ? selShow : (showsActiveFirst(lib).active[0]?.id ?? lib.shows[0]?.id ?? null);
 
   const openScene = (id: string) => (split ? setSelScene(id) : navigation.navigate("SceneEdit", { id }));
   const openShow = (id: string) => (split ? setSelShow(id) : navigation.navigate("ShowEdit", { id }));
@@ -238,12 +284,25 @@ export default function LibraryScreen({ navigation, route }: Props) {
       <Segmented options={LIBRARY_TABS} value={tab} onChange={(t) => navigation.setParams({ tab: t })} accessibilityLabel="Library section" compact={!tablet} />
       <View style={styles.headRow}>
         <SaveState style={styles.saveState} />
-        <Button label="Paste import" icon="clipboard-outline" size="sm" variant="plain" onPress={() => navigation.navigate("Import")} />
+        <View style={styles.headButtons}>
+          <Button label="Paste import" icon="clipboard-outline" size="sm" variant="plain" onPress={() => navigation.navigate("Import")} />
+              <Button label="Import file" icon="document-outline" size="sm" variant="plain" onPress={() => navigation.navigate("Import", { pick: true })} />
+          <Button label="Export library" icon="share-outline" size="sm" variant="plain" onPress={() => void exportAll()} />
+        </View>
       </View>
       <ConflictBanner />
     </View>
   );
-  const note = <Text style={styles.note}>Kept on the bridge and this device, not on the remote. Send a show to load its scenes onto the remote.</Text>;
+  const bytes = libraryBytes(lib);
+  const max = state.maxBytes ?? DEFAULT_MAX_BYTES;
+  const note = (
+    <Text style={styles.note}>
+      Kept on the bridge and this device, not on the remote. Send a show to load its scenes onto the remote.{" "}
+      <Text style={bytes > max * 0.8 ? styles.noteWarn : undefined}>
+        On the bridge: {kbText(bytes)} of {kbText(max)} used.{bytes > max * 0.8 ? " Export and delete shows you no longer need to make room." : ""}
+      </Text>
+    </Text>
+  );
 
   if (split) {
     return (
@@ -282,6 +341,8 @@ export default function LibraryScreen({ navigation, route }: Props) {
 
 /** One width for every Library tab, split or single column, so switching tabs doesn't jump. */
 const LIBRARY_WIDTH = 1200;
+/** What the bridge stores at most (docs/scene-library.md), until GET /api/library/info says. */
+const DEFAULT_MAX_BYTES = 126976;
 
 const styles = StyleSheet.create({
   footRow: { flexDirection: "row", alignItems: "center", gap: SPACE.sm, flexWrap: "wrap" },
@@ -292,6 +353,9 @@ const styles = StyleSheet.create({
   head: { gap: SPACE.sm },
   headRow: { flexDirection: "row", alignItems: "center", gap: SPACE.sm, flexWrap: "wrap", justifyContent: "space-between" },
   saveState: { flexShrink: 1 },
+  headButtons: { flexDirection: "row", flexWrap: "wrap", gap: SPACE.xs, alignItems: "center", flexShrink: 1 },
+  archHead: { flexDirection: "row", alignItems: "center", gap: SPACE.md, minHeight: 48, marginHorizontal: -SPACE.sm, paddingHorizontal: SPACE.sm, borderRadius: RADIUS.md },
+  noteWarn: { color: COLORS.warningText },
   note: { ...TYPE.caption, color: COLORS.text3, fontWeight: "400", paddingHorizontal: SPACE.xs },
   newButton: { alignSelf: "flex-start" },
   item: {

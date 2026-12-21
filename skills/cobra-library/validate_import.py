@@ -29,6 +29,7 @@ RISING = ("none", "tail", "crackling tail", "whistle", "coconut tail")
 PATTERNS = ("straight", "fan", "zipper", "v")
 MAX_BREAKS = 3
 SLUG = re.compile(r"^[a-z0-9]+(?:[-_.][a-z0-9]+)*$")
+DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def is_int(x):
@@ -56,6 +57,17 @@ def stock_per_pack(item):
     """per_pack (pieces per pack), absent or invalid meaning 1."""
     p = item.get("per_pack", 1)
     return p if is_int(p) and p >= 1 else 1
+
+
+def stock_fired(item):
+    """fired (pieces already fired and gone), absent or invalid meaning 0."""
+    f = item.get("fired", 0)
+    return f if is_int(f) and f >= 0 else 0
+
+
+def is_archived(show):
+    """An archived show claims no stock."""
+    return isinstance(show, dict) and show.get("archived") is True
 
 
 def stock_units(item):
@@ -180,16 +192,17 @@ def apply_view(lib, show_id, view):
     return out
 
 
-def stock_usage_by_show(lib):
-    """[(stock item, [(show, used)], most used by one show)] in stock order, for every show that uses it. Stock
-    is one pile shared by the shows: nothing is consumed between them."""
+def stock_usage_by_show(lib, archived=False):
+    """[(stock item, [(show, used)], used by all those shows together)] in stock order, for every show that uses
+    it. Every show uses up what is on its cues, and an archived show claims nothing, so
+    left = qty x per_pack - fired - the third value. archived=True: the archived shows instead (shown, not counted)."""
     per = [(sh, {s.get("id"): u for s, u, _ in stock_usage(show_view(lib, sh.get("id")))})
-           for sh in lib.get("shows") or [] if isinstance(sh, dict)]
+           for sh in lib.get("shows") or [] if isinstance(sh, dict) and is_archived(sh) == archived]
     out = []
     for s in lib.get("stock") or []:
         if isinstance(s, dict):
             uses = [(sh, u.get(s.get("id"), 0)) for sh, u in per if u.get(s.get("id"), 0)]
-            out.append((s, uses, max([n for _, n in uses], default=0)))
+            out.append((s, uses, sum(n for _, n in uses)))
     return out
 
 
@@ -471,6 +484,8 @@ def validate(lib, partial=False):
             text(f"{w}.{k}", s.get(k), required=False)
         if "qty" in s and not (is_int(s["qty"]) and s["qty"] >= 0):
             errs.append(f"{w}.qty: {s['qty']!r} is not a whole number >= 0")
+        if "fired" in s and not (is_int(s["fired"]) and s["fired"] >= 0):
+            errs.append(f"{w}.fired: {s['fired']!r} is not a whole number >= 0")
         if "duration_s" in s and not (is_num(s["duration_s"]) and s["duration_s"] >= 0):
             errs.append(f"{w}.duration_s: {s['duration_s']!r} is not a number >= 0")
         if "shots" in s and not (is_int(s["shots"]) and s["shots"] >= 1):
@@ -480,8 +495,11 @@ def validate(lib, partial=False):
         effect_parts(w, s)
     check_stock_refs = not partial or "stock" in lib
 
-    def cue_map(scope, items, ids, check_pos):
-        """{(channel, cue): index} of one cue map (a show's, an import's or the legacy global one)."""
+    show_use = []      # [(show name, {stock id: pieces})] for the check across shows
+
+    def cue_map(scope, items, ids, check_pos, collect=None):
+        """{(channel, cue): index} of one cue map (a show's, an import's or the legacy global one). With collect
+        (a dict), the pieces per stock id go there for the check across shows instead of being checked here."""
         inv = {}
         inv_ids = {}
         for i, e in enumerate(items):
@@ -525,6 +543,10 @@ def validate(lib, partial=False):
                     warns.append(f"{w}.stock_id: {e['stock_id']!r} is not in the stock")
         if check_stock_refs:
             for s, used, left in stock_usage({"stock": section("stock"), "inventory": items}):
+                if collect is not None:
+                    if used and isinstance(s.get("id"), str):
+                        collect[s["id"]] = used
+                    continue
                 if left < 0 and stock_qty(s) >= 0 and isinstance(s.get("id"), str):
                     owned = f"qty is {stock_qty(s)}" if stock_per_pack(s) == 1 else \
                         f"qty x per_pack is {stock_qty(s)} x {stock_per_pack(s)} = {stock_units(s)}"
@@ -592,6 +614,19 @@ def validate(lib, partial=False):
             show_ids.setdefault(sh["id"], i)
             w = f"show {sh['id']!r}"
         text(f"{w}.name", sh.get("name"))
+        if "archived" in sh and not isinstance(sh["archived"], bool):
+            errs.append(f"{w}.archived: {sh['archived']!r} is not true or false")
+        for k in ("fired", "last_fired"):
+            if k in sh:
+                if not isinstance(sh[k], str):
+                    errs.append(f"{w}.{k}: {sh[k]!r} is not a date")
+                elif not DATE.match(sh[k]):
+                    warns.append(f"{w}.{k}: {sh[k]!r} is not a date like 2026-12-31")
+        if "fired_pieces" in sh and not (isinstance(sh["fired_pieces"], dict) and
+                                         all(is_int(n) and n >= 0 for n in sh["fired_pieces"].values())):
+            errs.append(f"{w}.fired_pieces: not an object of whole numbers >= 0")
+        if "fired" in sh and sh.get("archived") is not True:
+            warns.append(f"{w}: has a fired date but is not archived")
         ids = sh.get("scene_ids")
         if not isinstance(ids, list):
             errs.append(f"{w}.scene_ids: missing or not an array")
@@ -633,7 +668,13 @@ def validate(lib, partial=False):
             if modules and not any(isinstance(x, dict) and x.get("channel") == m["channel"] for x in modules):
                 warns.append(f"{wm}: no planned module on channel {m['channel']}")
             pos_ref(wm, m.get("position_id"), sh_pos, sh_check)
-        cues = cue_map(scope, sh["inventory"], sh_pos, sh_check) if isinstance(sh.get("inventory"), list) else inv
+        if isinstance(sh.get("inventory"), list):
+            used = {}
+            cues = cue_map(scope, sh["inventory"], sh_pos, sh_check, used)
+            if not is_archived(sh):       # an archived show claims no stock
+                show_use.append((str(sh.get("name", sh.get("id"))), used))
+        else:
+            cues = inv
         if not partial:
             for sid in ids:
                 for we, ch, cue in scene_cues.get(sid, []):
@@ -641,6 +682,19 @@ def validate(lib, partial=False):
                     if (ch, cue) not in cues and msg not in missing:
                         missing.append(msg)
     warns.extend(missing)
+    # stock across shows: every show fires for real and uses up what is on its cues, so the shows together
+    # may not need more than is owned and not fired (left = owned - fired - the pieces on cues in all shows
+    # that are not archived)
+    for s in section("stock") if check_stock_refs else []:
+        if not isinstance(s, dict) or not isinstance(s.get("id"), str) or stock_qty(s) < 0:
+            continue
+        by = [(name, u[s["id"]]) for name, u in show_use if u.get(s["id"])]
+        n = sum(k for _, k in by) + stock_fired(s)
+        if n > stock_units(s):
+            owned = f"{stock_units(s)}" + (f" ({stock_qty(s)} x {stock_per_pack(s)})" if stock_per_pack(s) > 1 else "")
+            claims = " + ".join(f"{name} {k}" for name, k in by)
+            warns.append(f"stock {s['id']!r} is over by {n - stock_units(s)}: " + (f"{claims}, " if claims else "")
+                         + f"you own {owned}" + (f", {stock_fired(s)} fired" if stock_fired(s) else ""))
     return errs, warns
 
 

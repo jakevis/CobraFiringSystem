@@ -23,6 +23,7 @@ import { StyleSheet, Text, View } from "react-native";
 import { formatScriptTime } from "../api/scripts";
 import { DriveSteps, LoadCheck, LoadCheckResult, PendingLoadCard, RemoteHoldsLine, useDrive, useLoadCheck } from "../components/DriveLoad";
 import { asText, ConflictBanner, Field, SaveState, Sheet } from "../components/LibraryBits";
+import { ArchivedBanner, ArchiveSection } from "../components/ShowArchive";
 import { Screen } from "../components/Screen";
 import { AnyIcon, Button, Chip, ConfirmButton, EmptyState, Glyph, IconButton, Section, SectionBlock, Tap } from "../components/ui";
 import { useBridge } from "../hooks/useBridge";
@@ -31,7 +32,7 @@ import { useLibrary } from "../hooks/useLibrary";
 import { useNow } from "../hooks/useNow";
 import { showCheck, textProblem, triggerKey } from "../library/checks";
 import { showCsv, showScenes } from "../library/csv";
-import { freeTriggerButton, newId, removeShow, Scene, sceneLengthCs, setScene, setShow, Show, showView, triggerLabel } from "../library/model";
+import { freeTriggerButton, isArchived, newId, removeShow, Scene, sceneLengthCs, setScene, setShow, Show, showView, triggerLabel } from "../library/model";
 import { sceneKey, showKey } from "../library/sync";
 import type { LibraryStackParamList } from "../navigation/LibraryStack";
 import type { RootTabParamList } from "../navigation/RootTabs";
@@ -225,6 +226,9 @@ function SendSheet({ show, onClose }: { show: Show; onClose: () => void }) {
             <Text style={styles.err}>{route.why}</Text>
           </View>
         )}
+        {isArchived(show) ? (
+          <Text style={styles.warnLine}>This show is archived: its fireworks are not reserved in Stock, so other shows may be using them.</Text>
+        ) : null}
         <Text style={styles.small}>{csv.length} bytes, {scenes.reduce((n, sc) => n + sc.events.length, 0)} events.</Text>
       </>
     );
@@ -418,6 +422,7 @@ export function ShowEditorPanel({
         <Button label="Preview" icon="sparkles-outline" size="sm" variant="plain" onPress={() => setPreview(true)} accessibilityHint="Plays the show as a rough fireworks picture" />
       </View>
       {embedded ? null : <ConflictBanner />}
+      <ArchivedBanner show={show} />
       <Section>
         <SectionBlock>
           <Field label="Show name" value={show.name ?? ""} format={(v) => v} parse={asText(textProblem, true)} onCommit={(name) => update({ name })} />
@@ -524,6 +529,12 @@ export function ShowEditorPanel({
               <Text style={styles.warnLine}>{w}</Text>
             </View>
           ))}
+          {isArchived(show) ? (
+            <View style={styles.msg}>
+              <Ionicons name="archive-outline" size={18} color={COLORS.warningText} />
+              <Text style={styles.warnLine}>Archived: its fireworks are not reserved in Stock.</Text>
+            </View>
+          ) : null}
           <Text style={styles.small}>Sending replaces every script on the remote. With the remote cabled straight to the bridge the app restarts it to load the file; on the hub a person moves a cable and switches it off and on.</Text>
           <Button
             label={check.blockers.length ? "Fix the above to send" : "Send to remote"}
@@ -541,6 +552,7 @@ export function ShowEditorPanel({
           ) : null}
         </SectionBlock>
       </Section>
+      <ArchiveSection show={show} onGone={onGone} />
       <Section title="Delete" footer="Deletes the show and its cue map. Its scenes stay in the library. Tap, then tap again within 4 s.">
         <SectionBlock>
           <ConfirmButton
