@@ -18,7 +18,7 @@ import { StyleSheet, Text, View } from "react-native";
 import { Chip, EmptyState, Section, Segmented, Tap } from "../components/ui";
 import { useBridge } from "../hooks/useBridge";
 import { ShowPicker } from "../components/ShowPicker";
-import { useCueShow } from "../hooks/useCueShow";
+import { useCueShow, usePutArchivedAway } from "../hooks/useCueShow";
 import { useLayout } from "../hooks/useLayout";
 import { useLibrary } from "../hooks/useLibrary";
 import { useUnits } from "../hooks/useUnits";
@@ -36,6 +36,7 @@ export type WireView = (typeof WIRE_VIEWS)[number];
 
 export default function WireUpPanel({ view, onView, onOpenScene }: { view: WireView; onView: (v: WireView) => void; onOpenScene: (id: string) => void }) {
   const cs = useCueShow();
+  usePutArchivedAway();
   const { view: lib, mutateView: mutate } = cs;
   const { lib: full } = useLibrary();
   const { state } = useBridge();

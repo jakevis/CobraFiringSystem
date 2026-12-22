@@ -289,11 +289,10 @@ function StockSheet({ existing, use, onClose }: { existing: StockItem | null; us
 const ORDER: string[] = [...STOCK_CATEGORIES];
 const catRank = (c: string) => (c === "" ? 1000 : ORDER.includes(c) ? ORDER.indexOf(c) : 500);
 
-/** "used by Bench: 3, Evening: 2", or "not on any cue"; archived shows are named but claim nothing. */
+/** "used by Bench: 3, Evening: 2", or "not on any cue"; archived shows claim nothing and are left out. */
 export function usedText(u: StockShowUse): string {
-  const arch = u.archived.length ? `archived (not counted): ${u.archived.map((x) => `${x.show.name} ${x.used}`).join(", ")}` : "";
-  if (u.shows.length === 0) return arch ? `not used by a current show · ${arch}` : "not on any cue";
-  return `used by ${u.shows.map((x) => `${x.show.name}: ${x.used}`).join(", ")}${arch ? ` · ${arch}` : ""}`;
+  if (u.shows.length === 0) return u.archived.length ? "not used by a current show" : "not on any cue";
+  return `used by ${u.shows.map((x) => `${x.show.name}: ${x.used}`).join(", ")}`;
 }
 
 /** "you own 96", "you own 48 (2 × 24)". */

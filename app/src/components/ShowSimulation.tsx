@@ -18,6 +18,8 @@ export interface ShowSimulationProps {
   timeCs: number;
   /** True while the show clock runs: the picture moves on smoothly between timeCs updates. */
   playing: boolean;
+  /** Playback speed (default 1: real time). */
+  rate?: number;
   /** Firework names at the ground when they fire (default on). */
   labels?: boolean;
   /** How far past the last timeCs to run on if updates stop, cs (default 100). */
@@ -31,7 +33,7 @@ function run(web: WebView | null, js: string): void {
   web?.injectJavaScript(`window.__sim&&(${js});true;`);
 }
 
-export default function ShowSimulation({ effects, timeCs, playing, labels = true, maxAheadCs = 100, style }: ShowSimulationProps) {
+export default function ShowSimulation({ effects, timeCs, playing, rate = 1, labels = true, maxAheadCs = 100, style }: ShowSimulationProps) {
   const web = useRef<WebView>(null);
   const [ready, setReady] = useState(false);
 
@@ -42,8 +44,8 @@ export default function ShowSimulation({ effects, timeCs, playing, labels = true
     if (ready) run(web.current, `window.__sim.options(${JSON.stringify({ labels, maxAheadCs })})`);
   }, [ready, labels, maxAheadCs]);
   useEffect(() => {
-    if (ready) run(web.current, `window.__sim.clock(${Number(timeCs) || 0},${playing ? "true" : "false"})`);
-  }, [ready, timeCs, playing]);
+    if (ready) run(web.current, `window.__sim.clock(${Number(timeCs) || 0},${playing ? "true" : "false"},${rate})`);
+  }, [ready, timeCs, playing, rate]);
 
   return (
     <View style={[{ overflow: "hidden", backgroundColor: "#02030a" }, style]} pointerEvents="none">

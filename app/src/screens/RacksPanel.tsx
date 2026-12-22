@@ -9,14 +9,14 @@ import Ionicons from "@expo/vector-icons/Ionicons";
 import { useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 
-import { asOptInt, ChipGrid, Field, raw, Sheet, Stepper } from "../components/LibraryBits";
+import { AngleSteppers, asOptInt, ChipGrid, Field, raw, Sheet, Stepper } from "../components/LibraryBits";
 import { Button, EmptyState, IconButton, Section, SectionBlock, Tap } from "../components/ui";
 import { useCueShow } from "../hooks/useCueShow";
 import { useLibrary } from "../hooks/useLibrary";
 import { useUnits } from "../hooks/useUnits";
 import { parseShort, shortText, shortUnit, shortValue, Units } from "../lib/units";
 import { textProblem } from "../library/checks";
-import { EmatchStock, Rack, RACK_CORNERS, RACK_MAX, RACK_NUMBERING, RackCorner, RackNumbering } from "../library/model";
+import { EmatchStock, isArchived, Rack, RACK_CORNERS, RACK_MAX, RACK_NUMBERING, RackCorner, RackNumbering } from "../library/model";
 import {
   countsText,
   DEFAULT_HEIGHT_M,
@@ -44,6 +44,8 @@ function rackLine(r: Rack, u: Units): string {
     `${r.rows} row${r.rows === 1 ? "" : "s"} of ${r.cols}`,
     `${shortText(apart, u)}${deep !== undefined && deep !== apart ? ` × ${shortText(deep, u)}` : ""} apart`,
     `${shortText(r.height_m ?? DEFAULT_HEIGHT_M, u)} tall`,
+    ...(r.lean_deg ? [`leans ${Math.abs(r.lean_deg)}° ${r.lean_deg < 0 ? "left" : "right"}`] : []),
+    ...(r.fan_deg ? [`fan ${r.fan_deg}°`] : []),
   ].join(" · ");
 }
 
@@ -79,6 +81,8 @@ function RackSheet({ existing, onClose }: { existing: Rack | null; onClose: () =
   const [tall, setTall] = useState(val(existing?.height_m));
   const [corner, setCorner] = useState<RackCorner>(existing?.first_tube ?? "front-left");
   const [numbering, setNumbering] = useState<RackNumbering>(existing?.numbering ?? "rows");
+  const [lean, setLean] = useState(existing?.lean_deg ?? 0);
+  const [fan, setFan] = useState(existing?.fan_deg ?? 0);
   const [notes, setNotes] = useState(existing?.notes ?? "");
   const [more, setMore] = useState(!!(existing?.spacing_depth_m || existing?.first_tube || existing?.numbering || existing?.notes));
   const [removing, setRemoving] = useState(false);
@@ -90,7 +94,7 @@ function RackSheet({ existing, onClose }: { existing: Rack | null; onClose: () =
   const metres = (text: string, p: typeof a, old: number | undefined) => (old !== undefined && val(old) === text.trim() ? old : p.ok ? p.value : undefined);
 
   const draft: Rack = { ...(existing ?? { id: newRackId(lib, name) }), name: name.trim(), rows, cols } as Rack;
-  const put = <K extends "spacing_m" | "spacing_depth_m" | "height_m" | "first_tube" | "numbering" | "notes">(k: K, v: Rack[K]) => {
+  const put = <K extends "spacing_m" | "spacing_depth_m" | "height_m" | "first_tube" | "numbering" | "lean_deg" | "fan_deg" | "notes">(k: K, v: Rack[K]) => {
     if (v === undefined || v === "") delete draft[k];
     else draft[k] = v;
   };
@@ -99,6 +103,8 @@ function RackSheet({ existing, onClose }: { existing: Rack | null; onClose: () =
   put("height_m", metres(tall, t, existing?.height_m));
   put("first_tube", corner === "front-left" ? undefined : corner);
   put("numbering", numbering === "rows" ? undefined : numbering);
+  put("lean_deg", lean || undefined);
+  put("fan_deg", fan || undefined);
   put("notes", notes.trim());
 
   // What the change does to the picked show, before it is saved.
@@ -182,6 +188,14 @@ function RackSheet({ existing, onClose }: { existing: Rack | null; onClose: () =
           style={styles.cell}
         />
       </View>
+      <AngleSteppers
+        value={{ lean, fan }}
+        onChange={(v) => {
+          setLean(v.lean);
+          setFan(v.fan);
+        }}
+      />
+      <Text style={styles.hint}>This is the usual angle. A show can have its own: set it on that show&apos;s loading map.</Text>
       <Button label={more ? "Less" : "More"} icon={more ? "chevron-up" : "chevron-down"} size="sm" variant="plain" onPress={() => setMore(!more)} style={styles.start} accessibilityHint="Numbering, front to back spacing, notes" />
       {more ? (
         <>
@@ -313,7 +327,7 @@ export default function RacksPanel() {
           />
         )}
         {racks.map((r) => {
-          const uses = rackUses(lib, r.id);
+          const uses = rackUses(lib, r.id).filter((u) => !isArchived(u.show));
           const unmeasured = [r.spacing_m === undefined && "spacing", r.height_m === undefined && "height"].filter(Boolean).join(" and ");
           return (
             <View key={r.id} style={styles.row}>
@@ -327,7 +341,7 @@ export default function RacksPanel() {
                     <Ionicons name="alert-circle-outline" size={13} color={COLORS.warningText} /> Default {unmeasured}: measure and set
                   </Text>
                 ) : null}
-                <Text style={styles.meta}>{uses.length ? `In ${uses.map((u) => `${u.show.name} (${u.tubes})`).join(", ")}` : "Not loaded in any show"}</Text>
+                <Text style={styles.meta}>{uses.length ? `In ${uses.map((u) => `${u.show.name} (${u.tubes})`).join(", ")}` : "Not loaded in a current show"}</Text>
               </Tap>
               <IconButton icon="copy-outline" onPress={() => duplicate(r)} accessibilityLabel={`Duplicate rack ${r.name}`} />
               <Ionicons name="chevron-forward" size={18} color={COLORS.text3} />

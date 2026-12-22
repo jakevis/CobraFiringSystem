@@ -35,16 +35,17 @@ Usage:
     tools/scenes.py [--host H] set-inventory FILE [--show SHOW] [--file LIB]
                                                          replace a show's whole inventory (cue map)
     tools/scenes.py [--host H] set-modules FILE [--show SHOW] [--file LIB]
-                                                         replace the planned modules (shared); their
-                                                         position_id, if any, goes into SHOW
+                                                         replace SHOW's planned modules (its own list);
+                                                         without --show, the library's list, used by
+                                                         every show without its own
     tools/scenes.py [--host H] add-show ID NAME SCENE_ID... [--copy-from SHOW] [--file LIB]
                                                          add a show, or replace the one with this id;
                                                          --copy-from copies that show's cue map
     tools/scenes.py [--host H] remove-show ID [--file LIB]
     tools/scenes.py --selftest                           fake bridge on 127.0.0.1; never touches the board
 
-Each show has its own cue map (inventory, positions, module positions); planned modules, stock and scenes
-are shared. An older library with one global inventory is read as that inventory copied into every show.
+Each show has its own cue map (inventory, positions, module positions) and, once changed in it, its own
+planned modules (else the library's list); stock and scenes are shared. An older library with one global inventory is read as that inventory copied into every show.
 --show may be left out when the library has one show.
 
 SHOW is a show id, or its name if no id matches. The FILE for add-scene is one scene object; for
@@ -327,9 +328,9 @@ def edit_set_inventory(lib, show, doc):
 
 def edit_set_modules(lib, show, doc):
     items = pick_list(doc, "modules")
-    if any(isinstance(m, dict) and "position_id" in m for m in items):
+    if show or any(isinstance(m, dict) and "position_id" in m for m in items):
         sh = edit_in_show(lib, show, lambda v: v.update(modules=items))
-        return f"set modules: {len(items)}, positions in show {sh.get('id')!r}"
+        return f"set the modules of show {sh.get('id')!r}: {len(items)}"
     return edit_set(lib, "modules", items)
 
 
@@ -337,8 +338,8 @@ def edit_add_show(lib, sid, name, scene_ids, copy_from=None):
     show = {"id": sid, "name": name, "scene_ids": list(scene_ids)}
     if copy_from:
         src = find_show(lib, copy_from)
-        for k in ("inventory", "positions", "module_positions", "rack_modules", "wire_slack_m", "rack_gap_m"):
-            if k in src and src[k] != []:
+        for k in ("inventory", "positions", "module_positions", "modules", "rack_modules", "rack_angles", "wire_slack_m", "rack_gap_m"):
+            if k in src and (src[k] != [] or k == "modules"):
                 show[k] = json.loads(json.dumps(src[k]))
     for i, sh in enumerate(lib["shows"]):
         if isinstance(sh, dict) and sh.get("id") == sid:
@@ -417,8 +418,11 @@ APPLY_ORDER = ("stock", "racks", "ematches", "scenes", "shows", "modules", "posi
 PER_SHOW = ("positions", "inventory")
 
 
-def needs_show(doc):
-    """Whether an import carries a cue map (inventory, positions or module positions)."""
+def needs_show(doc, lib=None):
+    """Whether an import carries a cue map (inventory, positions or module positions), or modules for one show."""
+    if "modules" in doc and (doc.get("show") or any(isinstance(s, dict) and isinstance(s.get("modules"), list)
+                                                    for s in (lib or {}).get("shows") or [])):
+        return True
     return any(k in doc for k in PER_SHOW) or any(isinstance(m, dict) and "position_id" in m
                                                      for m in doc.get("modules") or [])
 
@@ -457,7 +461,7 @@ def merge_import(lib, doc, mode, show=None):
         if k not in doc:
             continue
         pasted = json.loads(json.dumps(doc[k]))
-        if k in PER_SHOW or (k == "modules" and needs_show(doc)):
+        if k in PER_SHOW or (k == "modules" and (show or needs_show(doc, out))):
             if target is None:
                 sh, created = import_show(out, doc, show)
                 target = sh["id"]
@@ -468,7 +472,10 @@ def merge_import(lib, doc, mode, show=None):
             placed = {m.get("channel"): m["position_id"] for m in pasted if isinstance(m, dict) and "position_id" in m}
             pasted = [{kk: v for kk, v in m.items() if kk != "position_id"} if isinstance(m, dict) else m
                       for m in pasted]
-        scope = show_view(out, target) if k in PER_SHOW else out
+        # modules for a show go into its own list, so no other show changes (with one show the library's is that show's)
+        in_show = k in PER_SHOW or (k == "modules" and target is not None and (
+            len(out.get("shows") or []) > 1 or isinstance((find_show(out, target) or {}).get("modules"), list)))
+        scope = show_view(out, target) if in_show else out
         old = scope.get(k) if isinstance(scope.get(k), list) else []
         r = {"added": [], "updated": [], "unchanged": [], "removed": [], "before": len(old)}
         if mode == "replace":
@@ -482,7 +489,7 @@ def merge_import(lib, doc, mode, show=None):
                 for p in pasted:
                     o = olds.get(_key(k, p))
                     if isinstance(o, dict) and isinstance(p, dict):
-                        for f in ("inventory", "positions", "module_positions", "rack_modules", "wire_slack_m", "rack_gap_m"):
+                        for f in ("inventory", "positions", "module_positions", "modules", "rack_modules", "rack_angles", "wire_slack_m", "rack_gap_m"):
                             if f in o and f not in p:
                                 p[f] = o[f]
             items = pasted
@@ -533,7 +540,7 @@ def merge_import(lib, doc, mode, show=None):
                     else:
                         keep.append(x)
                 items = keep
-        if k in PER_SHOW:
+        if in_show:
             scope[k] = items
             out = apply_view(out, target, scope)
         else:
@@ -737,13 +744,15 @@ def export_show(lib, show, rev=None, date=None):
     chans = {e.get("channel") for e in sh.get("inventory") or [] if isinstance(e, dict)}
     chans |= {m.get("channel") for m in sh.get("module_positions") or [] if isinstance(m, dict)}
     chans |= {e.get("channel") for s in scenes for e in s.get("events", []) if isinstance(e, dict)}
-    modules = [m for m in lib.get("modules") or [] if isinstance(m, dict) and is_int(m.get("channel"))
+    # a show with its own module list carries it
+    shared = [] if isinstance(sh.get("modules"), list) else lib.get("modules") or []
+    modules = [m for m in shared if isinstance(m, dict) and is_int(m.get("channel"))
                and any(c in chans for c in module_channels(m))]
     doc = export_header("show", rev, date)
     doc.update({"show_name": sh.get("name"), "v": 1, "stock": stock, "modules": modules, "scenes": scenes,
                 "shows": [sh], "inventory": []})
     rack_ids = {t.get("rack_id") for e in sh.get("inventory") or [] if isinstance(e, dict) for t in _tubes(e)}
-    rack_ids |= {m.get("rack_id") for m in sh.get("rack_modules") or [] if isinstance(m, dict)}
+    rack_ids |= {m.get("rack_id") for k in ("rack_modules", "rack_angles") for m in sh.get(k) or [] if isinstance(m, dict)}
     racks = [r for r in lib.get("racks") or [] if isinstance(r, dict) and r.get("id") in rack_ids]
     if racks:
         doc["racks"] = racks
@@ -941,8 +950,9 @@ def merge_export(lib, src, replace=()):
                                e.get("stock_id") in stock_map else e for e in sh["inventory"]]
             sh["inventory"] = [dict(e, tubes=[rack_to(t) for t in _tubes(e)]) if isinstance(e, dict) and _tubes(e)
                                else e for e in sh["inventory"]]
-        if isinstance(sh.get("rack_modules"), list):
-            sh["rack_modules"] = [rack_to(m) for m in sh["rack_modules"]]
+        for k in ("rack_modules", "rack_angles"):
+            if isinstance(sh.get(k), list):
+                sh[k] = [rack_to(m) for m in sh[k]]
         place("shows", sh, "sh", None)
     return out, items
 
@@ -1450,6 +1460,24 @@ def selftest():
     check(m["modules"] == [{"channel": 1, "type": "36M"}, {"channel": 3, "type": "18M"}] and
           len(r["modules"]["removed"]) == 2, f"a pasted 36M pushes out what it overlaps {m['modules']}")
 
+    # each show's own modules
+    two = {"v": 1, "modules": [{"channel": 0, "type": "36M"}, {"channel": 3, "type": "36M"}], "inventory": [], "scenes": [],
+           "shows": [{"id": "a", "name": "A", "scene_ids": [], "rack_modules": [{"rack_id": "r", "channel": 3}]},
+                     {"id": "b", "name": "B", "scene_ids": []}]}
+    cut = json.loads(json.dumps(two))
+    edit_in_show(cut, "a", lambda v: v.update(modules=v["modules"][:1]))
+    check(cut["modules"] == two["modules"] and cut["shows"][0]["modules"] == two["modules"][:1] and
+          cut["shows"][0]["rack_modules"] == [] and cut["shows"][1] == two["shows"][1], f"modules of one show {cut}")
+    check([m["channel"] for m in show_view(cut, "b")["modules"]] == [0, 3], "the other show keeps its modules")
+    check(export_show(cut, "a")["modules"] == [] and len(export_show(cut, "a")["shows"][0]["modules"]) == 1,
+          "export carries the show's own modules")
+    m, _ = merge_import(cut, {"v": 1, "modules": [{"channel": 5, "type": "18M"}]}, "add", show="a")
+    check([x["channel"] for x in m["shows"][0]["modules"]] == [0, 5] and m["modules"] == two["modules"],
+          "modules import into one show")
+    bad_ = json.loads(json.dumps(cut))
+    bad_["shows"][0]["modules"].append({"channel": 1, "type": "18M"})
+    check(any("channel 1 is already covered by show 'a': modules[0]" in e for e in validate(bad_)[0]), "own modules overlap")
+
     # ---- the shared fixtures (examples/import/cases.json; also used by the app's tests)
     fx = os.path.join(HERE, "..", "examples", "import")
     checker = os.path.join(HERE, "..", "skills", "cobra-library", "validate_import.py")
@@ -1579,11 +1607,12 @@ def selftest():
     xm["rack_modules"] = [{"rack_id": "rack-a", "channel": 0, "side": "left", "gap_m": 0.5}]
     xm["wire_slack_m"] = 0.2
     xm["rack_gap_m"] = 0.4
+    xm["rack_angles"] = [{"rack_id": "rack-a", "fan_deg": 20}]
     check(validate(rk) == ([], []), f"racks are valid {validate(rk)}")
     plain = json.loads(json.dumps(rk))
     for k in ("racks", "ematches"):
         del plain[k]
-    for k in ("rack_modules", "wire_slack_m", "rack_gap_m"):
+    for k in ("rack_modules", "rack_angles", "wire_slack_m", "rack_gap_m"):
         del plain["shows"][0][k]
     del plain["shows"][0]["inventory"][0]["tubes"]
     check(show_csv(rk, "xmas") == show_csv(plain, "xmas"), "racks and tubes do not change the CSV")
@@ -1617,6 +1646,8 @@ def selftest():
             ("rack module twice", lambda x: x["shows"][0]["rack_modules"].append({"rack_id": "rack-a", "channel": 0}),
              "placed twice"),
             ("slack", lambda x: x["shows"][0].update(wire_slack_m="x"), "wire_slack_m"),
+            ("rack angle", lambda x: x["shows"][0].update(rack_angles=[{"rack_id": "rack-a", "fan_deg": 60}]), "rack_angles[0].fan_deg"),
+            ("rack angle twice", lambda x: x["shows"][0].update(rack_angles=[{"rack_id": "rack-a"}] * 2), "listed twice"),
             ("rack gap", lambda x: x["shows"][0].update(rack_gap_m=-1), "rack_gap_m")):
         errs, _ = rack_msgs(change)
         check(any(needle in e for e in errs), f"racks, {what}: {errs}")
@@ -1638,7 +1669,7 @@ def selftest():
     rshow = [s for s in rout["shows"] if s["id"] == "xmas"][0]
     check([r["id"] for r in rout["racks"]] == ["mine", "rack-b"] and
           [t["rack_id"] for t in rshow["inventory"][0]["tubes"]] == ["mine", "rack-b"] and
-          rshow["rack_modules"][0]["rack_id"] == "mine" and validate(rout)[0] == [], f"racks follow the match {ritems}")
+          rshow["rack_modules"][0]["rack_id"] == rshow["rack_angles"][0]["rack_id"] == "mine" and validate(rout)[0] == [], f"racks follow the match {ritems}")
     check(_same(merge_export(rk, read_export(export_library(rk))[2])[0], migrate_cue_maps(rk)), "racks: export onto itself")
 
     # a whole-library export survives with its archived and fired fields

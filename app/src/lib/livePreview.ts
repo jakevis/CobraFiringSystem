@@ -16,6 +16,7 @@
 import type { Script } from "../api/scripts";
 import type { ShowMsg } from "../api/types";
 import { showScenes } from "../library/csv";
+import { showsActiveFirst } from "../library/model";
 import type { Library, Scene, Show } from "../library/model";
 import { matchingShow, scriptMatchesScene } from "../library/remoteCheck";
 import type { SimTimeline } from "../sim/types";
@@ -31,7 +32,8 @@ export function previewMatch(lib: Library, scripts: readonly Script[] | null, sc
   if (!scripts) return null;
   const at = scripts.findIndex((s) => s.id === scriptId);
   if (at < 0) return null;
-  const candidates = lib.shows.map((show) => ({ show, scenes: showScenes(lib, show) })).filter((c) => c.scenes.length > 0);
+  const { active, archived } = showsActiveFirst(lib);
+  const candidates = [...active, ...archived].map((show) => ({ show, scenes: showScenes(lib, show) })).filter((c) => c.scenes.length > 0);
   const whole = candidates.length ? matchingShow(candidates, [...scripts]) : null;
   if (whole && whole.scenes[at]) return { show: whole.show, scene: whole.scenes[at], wholeShow: true };
   const script = scripts[at];

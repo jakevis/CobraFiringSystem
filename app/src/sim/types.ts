@@ -56,6 +56,8 @@ export interface Shot {
    * at launchCs (the previous break's moment).
    */
   fromHeight?: number;
+  /** From a leaning tube: the break is this far to the side of `bx` (share of the sky height; plus is right). */
+  drift?: number;
 }
 
 /** What was guessed rather than read from the library (shown in the doc; may be shown in the UI). */

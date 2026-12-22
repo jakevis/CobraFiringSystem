@@ -1,6 +1,7 @@
+import { useFocusEffect } from "@react-navigation/native";
 import { useCallback, useState } from "react";
 
-import { editShow, Library, Show, showsWithScene, showView } from "../library/model";
+import { editShow, isArchived, Library, Show, showsActiveFirst, showsWithScene, showView } from "../library/model";
 import type { ItemKey } from "../library/sync";
 import { useBridge } from "./useBridge";
 import { useLibrary } from "./useLibrary";
@@ -8,12 +9,31 @@ import { useLibrary } from "./useLibrary";
 export interface CueShow {
   /** The show whose cue map is shown: the last picked, else the first (null when there are no shows). */
   show: Show | null;
+  /** Shows to pick from: the current ones, plus an archived one opened from its own page. */
   shows: Show[];
   pick: (id: string) => void;
   /** The library as seen from that show (its inventory, positions, module positions). */
   view: Library;
   /** An edit to that show's view, written back into the show (with no show, only its shared parts). */
   mutateView: (keys: ItemKey[], fn: (view: Library) => Library) => void;
+}
+
+/** An archived show opened from its own page (this session only); else archived shows are not offered. */
+let openedArchived: string | null = null;
+/** Call before picking a show from its own page, so an archived one can be looked at too. */
+export function openShowForCues(show: Show) {
+  openedArchived = isArchived(show) ? show.id : null;
+}
+/** For the screens an archived show can be opened on: leaving the screen puts it away again. */
+export function usePutArchivedAway() {
+  useFocusEffect(
+    useCallback(
+      () => () => {
+        openedArchived = null;
+      },
+      [],
+    ),
+  );
 }
 
 /**
@@ -24,8 +44,15 @@ export interface CueShow {
 export function useCueShow(): CueShow {
   const { settings, updateSettings } = useBridge();
   const { lib, mutate } = useLibrary();
-  const show = lib.shows.find((s) => s.id === settings.cueShowId) ?? lib.shows[0] ?? null;
-  const pick = useCallback((id: string) => updateSettings({ cueShowId: id }), [updateSettings]);
+  const shows = lib.shows.filter((s) => !isArchived(s) || (s.id === openedArchived && s.id === settings.cueShowId));
+  const show = shows.find((s) => s.id === settings.cueShowId) ?? shows[0] ?? null;
+  const pick = useCallback(
+    (id: string) => {
+      if (id !== openedArchived) openedArchived = null;
+      updateSettings({ cueShowId: id });
+    },
+    [updateSettings],
+  );
   const id = show?.id ?? null;
   const mutateView = useCallback(
     (keys: ItemKey[], fn: (view: Library) => Library) => {
@@ -33,7 +60,7 @@ export function useCueShow(): CueShow {
     },
     [id, mutate],
   );
-  return { show, shows: lib.shows, pick, view: showView(lib, id), mutateView };
+  return { show, shows, pick, view: showView(lib, id), mutateView };
 }
 
 export interface SceneShow {
@@ -58,12 +85,15 @@ export function useSceneShow(sceneId: string | null): SceneShow {
   const { settings } = useBridge();
   const { lib } = useLibrary();
   const [picked, setPicked] = useState<string | null | undefined>(undefined);
-  const holding = sceneId ? showsWithScene(lib, sceneId) : [];
-  const shows = holding.length ? holding : lib.shows;
+  const all = sceneId ? showsWithScene(lib, sceneId) : [];
+  const current = all.filter((s) => !isArchived(s));
+  const holding = current.length ? current : all;
+  const { active } = showsActiveFirst(lib);
+  const shows = holding.length ? holding : active;
   const fallback = holding.length
     ? (holding.find((s) => s.id === settings.cueShowId) ?? holding[0])
-    : lib.shows.length === 1
-      ? lib.shows[0]
+    : active.length === 1
+      ? active[0]
       : null;
   const show = picked === undefined ? fallback : picked === null ? null : (shows.find((s) => s.id === picked) ?? fallback);
   return { show, shows, inShow: holding.length > 0, pick: setPicked, view: showView(lib, show?.id ?? null) };

@@ -1,12 +1,13 @@
 /**
  * Which show's cue map a tab works on. Each show has its own cue map
- * (inventory, firing positions, module positions); planned modules and
- * stock are shared. The pick is remembered on this device.
+ * (inventory, modules, firing positions, module positions); stock is
+ * shared. The pick is remembered on this device.
  */
 import { NavigationProp, useNavigation } from "@react-navigation/native";
 import { StyleSheet, Text, View } from "react-native";
 
 import { ChipGrid } from "./LibraryBits";
+import { isArchived } from "../library/model";
 import type { CueShow, SceneShow } from "../hooks/useCueShow";
 import type { RootTabParamList } from "../navigation/RootTabs";
 import { Button } from "./ui";
@@ -18,14 +19,15 @@ export function ShowPicker({ cs, what = "cue map" }: { cs: CueShow; what?: strin
     return (
       <Text style={styles.one} accessibilityRole="header">
         Show: <Text style={styles.name}>{cs.show?.name}</Text>
+        {isArchived(cs.show) ? " (archived)" : ""}
       </Text>
     );
-  const names = new Map(cs.shows.map((s) => [s.id, s.name]));
+  const names = new Map(cs.shows.map((s) => [s.id, isArchived(s) ? `${s.name} (archived)` : s.name]));
   return (
     <View style={{ gap: SPACE.xs }}>
       <Text style={styles.label}>Show</Text>
       <ChipGrid options={cs.shows.map((s) => s.id)} value={cs.show?.id ?? null} onChange={cs.pick} label={(id) => names.get(id) ?? id} accessibilityLabel="Show whose cue map is shown" />
-      <Text style={styles.hint}>Each show has its own {what}; modules and stock are shared.</Text>
+      <Text style={styles.hint}>Each show has its own {what}; stock is shared.</Text>
     </View>
   );
 }
@@ -35,7 +37,7 @@ function NoShows({ what }: { what: string }) {
   const navigation = useNavigation<NavigationProp<RootTabParamList>>();
   return (
     <View style={styles.none}>
-      <Text style={styles.noneText}>No shows yet. Each show has its own {what}. Make a show in Library &gt; Shows first.</Text>
+      <Text style={styles.noneText}>No current shows. Each show has its own {what}. Make one, or unarchive one, in Library &gt; Shows first.</Text>
       <Button
         label="Go to Library > Shows"
         icon="albums-outline"
@@ -60,7 +62,7 @@ export function SceneShowPicker({ ss }: { ss: SceneShow }) {
         Fireworks from the cue map of <Text style={styles.name}>{ss.show?.name}</Text>
       </Text>
     );
-  if (!ss.shows.length) return <Text style={styles.hint}>No shows yet, so nothing is known about the fireworks: the preview guesses from the names.</Text>;
+  if (!ss.shows.length) return <Text style={styles.hint}>No current shows, so nothing is known about the fireworks: the preview guesses from the names.</Text>;
   const NONE = "\u0000none";
   const options = ss.inShow ? ss.shows.map((s) => s.id) : [...ss.shows.map((s) => s.id), NONE];
   return (

@@ -41,7 +41,7 @@ import { useLayout } from "../hooks/useLayout";
 import { useJustFiredFlash } from "../hooks/useJustFired";
 import { useLibrary } from "../hooks/useLibrary";
 import { useReducedMotion } from "../hooks/useReducedMotion";
-import { showsWithScene, showView as libShowView } from "../library/model";
+import { isArchived, showsActiveFirst, showsWithScene, showView as libShowView } from "../library/model";
 import { useNow } from "../hooks/useNow";
 import { useScriptPreview } from "../hooks/useScriptPreview";
 import { useScripts } from "../hooks/useScripts";
@@ -510,8 +510,9 @@ export function ScriptDetailPanel({
   const inventory = useMemo(() => {
     const scene = found ? sceneForScript(lib.scenes, found.name) : null;
     const holding = scene ? showsWithScene(lib, scene.id) : [];
+    const { active } = showsActiveFirst(lib);
     const show =
-      holding.find((s) => s.id === settings.cueShowId) ?? holding[0] ?? lib.shows.find((s) => s.id === settings.cueShowId) ?? lib.shows[0] ?? null;
+      holding.find((s) => s.id === settings.cueShowId && !isArchived(s)) ?? holding[0] ?? active.find((s) => s.id === settings.cueShowId) ?? active[0] ?? null;
     return libShowView(lib, show?.id ?? null).inventory;
   }, [found, lib, settings.cueShowId]);
 

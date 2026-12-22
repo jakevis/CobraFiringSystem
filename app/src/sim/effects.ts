@@ -25,6 +25,7 @@ import {
   tailColoursFromText,
   withoutTails,
 } from "./classify";
+import { cueTubes, rackAngles, rackById, tubeLean } from "../library/racks";
 import { hash32, rng, SPARK_LIFE_S } from "./shared";
 import type { Assumed, Burst, ColourName, Delivery, EffectSpec, Pattern, Rising, Shot, SimEvent, SimSceneMark, SimTimeline } from "./types";
 
@@ -447,7 +448,18 @@ export function cakeShotOffset(pattern: Pattern, j: number, r: number): number {
   return scatter;
 }
 
-export function effectFor(ev: SimEvent, index: number, x: number, d: CueDescription): EffectSpec {
+/** Sideways angles (degrees; the show's own when it is a show view) of the rack tubes a cue's shells are in, piece by piece; empty when it has none. */
+export function cueLeans(lib: Library | null, channel: number, cue: number): number[] {
+  const item = lib ? inventoryAt(lib, channel, cue) : null;
+  if (!lib || !item) return [];
+  return cueTubes(item).map((t) => {
+    const rack = rackById(lib, t.rack_id);
+    return rack ? tubeLean(rack, t.tube, rackAngles(rack, lib)) : 0;
+  });
+}
+
+/** `leans`: the angle of each piece's tube (cueLeans); without them everything goes straight up. */
+export function effectFor(ev: SimEvent, index: number, x: number, d: CueDescription, leans: number[] = []): EffectSpec {
   const assumed = [...d.assumed];
   const seed = hash32(`${ev.channel}/${ev.cue}/${ev.t}/${index}`);
   const r = rng(seed);
@@ -537,7 +549,13 @@ export function effectFor(ev: SimEvent, index: number, x: number, d: CueDescript
         return { heightM, seg, before, life };
       };
       const p0 = plan(d);
-      const chain = breakShots(0, p0.heightM, x, 0, 0, p0.seg, 1, 1, false, p0.life);
+      /** One piece's shots leaning with its tube: all its breaks are off to the side by the climb to the first. */
+      const leaning = (list: Shot[], p: number): Shot[] => {
+        const deg = leans[p] ?? 0;
+        if (deg) for (const s of list) s.drift = Math.tan((deg * Math.PI) / 180) * list[0].height;
+        return list;
+      };
+      const chain = leaning(breakShots(0, p0.heightM, x, 0, 0, p0.seg, 1, 1, false, p0.life), 0);
       shots.push(...chain);
       // several pieces on one cue (4 shells wired together): another shell (the next of an assortment when the
       // pieces differ) a few hundredths later from a tube beside it, straight up (at most MAX_PIECES drawn)
@@ -547,7 +565,7 @@ export function effectFor(ev: SimEvent, index: number, x: number, d: CueDescript
         const launchS = p * PIECE_GAP_S + r() * 0.02;
         const px = x + (p % 2 ? 1 : -1) * Math.ceil(p / 2) * PIECE_SPREAD;
         const hM = pp.heightM * (0.95 + r() * 0.1);
-        shots.push(...breakShots(launchS, hM, px + (r() - 0.5) * STRAIGHT_SCATTER, p, p, pp.seg, 1, 1, false, pp.life, px));
+        shots.push(...leaning(breakShots(launchS, hM, px + (r() - 0.5) * STRAIGHT_SCATTER, p, p, pp.seg, 1, 1, false, pp.life, px), p));
       }
       height = chain[0].height;
       size = chain[0].size;
@@ -697,7 +715,7 @@ export function buildEffects(events: SimEvent[], lib: Library | null): EffectSpe
   const valid = events.filter((e) => Number.isFinite(e.t) && Number.isFinite(e.channel) && Number.isFinite(e.cue));
   const slots = layoutGround(valid, lib);
   return valid
-    .map((e, i) => effectFor(e, i, slots.get(`${e.channel}/${e.cue}`) ?? 0.5, describeCue(lib, e.channel, e.cue, e.note)))
+    .map((e, i) => effectFor(e, i, slots.get(`${e.channel}/${e.cue}`) ?? 0.5, describeCue(lib, e.channel, e.cue, e.note), cueLeans(lib, e.channel, e.cue)))
     .sort((a, b) => a.startCs - b.startCs || a.eventIndex - b.eventIndex);
 }
 

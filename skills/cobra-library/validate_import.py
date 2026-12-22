@@ -87,7 +87,7 @@ def cue_qty(entry):
 
 DEFAULT_SHOW_ID = "main"
 DEFAULT_SHOW_NAME = "Main show"
-CUE_MAP_KEYS = ("inventory", "positions", "module_positions", "rack_modules")
+CUE_MAP_KEYS = ("inventory", "positions", "module_positions", "modules", "rack_modules", "rack_angles")
 
 
 def migrate_cue_maps(lib):
@@ -146,15 +146,16 @@ def find_show(lib, want):
 
 def show_view(lib, show_id):
     """The library as seen from one show (as the app's showView): that show's inventory and positions, and
-    each planned module with its position_id in that show."""
+    its own planned modules (else the library's), each with its position_id in that show."""
     sh = find_show(lib, show_id) if show_id is not None else None
     view = dict(lib)
     view["inventory"] = list((sh or {}).get("inventory") or [])
     view["positions"] = list((sh or {}).get("positions") or [])
     mp = {m.get("channel"): m.get("position_id") for m in (sh or {}).get("module_positions") or [] if isinstance(m, dict)}
-    if isinstance(lib.get("modules"), list):
+    own = (sh or {}).get("modules")
+    if isinstance(own, list) or isinstance(lib.get("modules"), list):
         mods = []
-        for m in lib["modules"]:
+        for m in own if isinstance(own, list) else lib["modules"]:
             if not isinstance(m, dict):
                 mods.append(m)
                 continue
@@ -168,7 +169,7 @@ def show_view(lib, show_id):
 
 def apply_view(lib, show_id, view):
     """Writes a show view back (as the app's applyView): inventory, positions and module positions into the
-    show; everything else (modules without positions, stock, scenes) from the view."""
+    show; stock and scenes from the view. Changed modules go into the show's own list, so no other show changes."""
     out = dict(view)
     out["inventory"] = lib.get("inventory", [])
     if "positions" in lib:
@@ -188,11 +189,23 @@ def apply_view(lib, show_id, view):
                     n[k] = v
                 else:
                     n.pop(k, None)
+            if mods is not None:
+                bare = [{k: v for k, v in m.items() if k != "position_id"} if isinstance(m, dict) else m for m in mods]
+                if isinstance(sh.get("modules"), list) or bare != (lib.get("modules") or []):
+                    n["modules"] = bare
+                was = sh["modules"] if isinstance(sh.get("modules"), list) else lib.get("modules") or []
+                gone = {m.get("channel") for m in was if isinstance(m, dict)} - \
+                    {m.get("channel") for m in bare if isinstance(m, dict)}
+                if gone and isinstance(sh.get("rack_modules"), list):   # a module taken out leaves its rack
+                    n["rack_modules"] = [m for m in sh["rack_modules"]
+                                         if not (isinstance(m, dict) and m.get("channel") in gone)]
             sh = n
         shows.append(sh)
     out["shows"] = shows
-    if mods is not None:
-        out["modules"] = [{k: v for k, v in m.items() if k != "position_id"} if isinstance(m, dict) else m for m in mods]
+    if "modules" in lib:
+        out["modules"] = lib["modules"]
+    else:
+        out.pop("modules", None)
     return out
 
 
@@ -344,6 +357,11 @@ def validate(lib, partial=False):
         if not (is_num(v) and (v >= 0 if zero else v > 0)):
             errs.append(f"{where}: {v!r} is not a number {'>= 0' if zero else '> 0'} (metres)")
 
+    def angles(where, r):
+        for k, lo in (("lean_deg", -45), ("fan_deg", 0)):
+            if k in r and not (is_num(r[k]) and lo <= r[k] <= 45):
+                errs.append(f"{where}.{k}: {r[k]!r} is not a number {lo} to 45 (degrees)")
+
     racks = {}           # rack id -> its tube count (None when its size is not valid)
     rack_names = set()
     for i, r in enumerate(section("racks")):
@@ -362,6 +380,7 @@ def validate(lib, partial=False):
         for k in ("spacing_m", "spacing_depth_m", "height_m"):
             if k in r:
                 metres(f"{w}.{k}", r[k])
+        angles(w, r)
         if "first_tube" in r:
             one_of(f"{w}.first_tube", r["first_tube"], RACK_CORNERS)
         if "numbering" in r:
@@ -498,33 +517,44 @@ def validate(lib, partial=False):
             if isinstance(s.get("id"), str):
                 variant_names[s["id"]] = names
 
-    mod_ch = {}   # channel -> index of the planned module covering it
     modules = section("modules")
-    for i, m in enumerate(modules):
-        w = f"modules[{i}]"
-        if not isinstance(m, dict):
-            errs.append(f"{w}: not an object")
-            continue
-        if not isinstance(m.get("type"), str) or not m.get("type"):
-            errs.append(f"{w}.type: missing or empty")
-        else:
-            text(f"{w}.type", m["type"])
-        text(f"{w}.name", m.get("name"), required=False)
-        if "position_id" in m:
-            pos_ref(w, m["position_id"])
-        if not rng(f"{w}.channel", m.get("channel"), 0, 199):
-            continue
-        chans = module_channels(m)
-        if chans[-1] > 199:
-            errs.append(f"{w}: a 36M on channel {m['channel']} would need channel {chans[-1]} for bank B (0-199)")
-            continue
-        for c in chans:
-            if c in mod_ch:
-                o = modules[mod_ch[c]]
-                errs.append(f"{w}: channel {c} is already covered by modules[{mod_ch[c]}] "
-                            f"({o.get('type')} on channel {o.get('channel')})")
+
+    def module_list(scope, mods):
+        """Checks a list of planned modules; {channel: index of the module covering it}."""
+        mod_ch = {}
+        for i, m in enumerate(mods):
+            w = f"{scope}modules[{i}]"
+            if not isinstance(m, dict):
+                errs.append(f"{w}: not an object")
+                continue
+            if not isinstance(m.get("type"), str) or not m.get("type"):
+                errs.append(f"{w}.type: missing or empty")
             else:
-                mod_ch[c] = i
+                text(f"{w}.type", m["type"])
+            text(f"{w}.name", m.get("name"), required=False)
+            if "position_id" in m:
+                pos_ref(w, m["position_id"])
+            if not rng(f"{w}.channel", m.get("channel"), 0, 199):
+                continue
+            chans = module_channels(m)
+            if chans[-1] > 199:
+                errs.append(f"{w}: a 36M on channel {m['channel']} would need channel {chans[-1]} for bank B (0-199)")
+                continue
+            for c in chans:
+                if c in mod_ch:
+                    o = mods[mod_ch[c]]
+                    errs.append(f"{w}: channel {c} is already covered by {scope}modules[{mod_ch[c]}] "
+                                f"({o.get('type')} on channel {o.get('channel')})")
+                else:
+                    mod_ch[c] = i
+        return mod_ch
+
+    mod_ch = module_list("", modules)
+    for sh in section("shows"):      # channels a show plans for itself count as planned
+        for m in sh.get("modules") if isinstance(sh, dict) and isinstance(sh.get("modules"), list) else []:
+            if isinstance(m, dict) and is_int(m.get("channel")):
+                for c in module_channels(m):
+                    mod_ch.setdefault(c, -1)
     unplanned = {}   # channel used with no planned module covering it -> where first
 
     def planned(where, ch):
@@ -741,6 +771,9 @@ def validate(lib, partial=False):
             sh_pos, sh_check = positions_of(scope, sh["positions"]), True
         else:
             sh_pos, sh_check = pos_ids, check_pos_refs
+        mine = sh["modules"] if isinstance(sh.get("modules"), list) else modules
+        if mine is not modules:
+            module_list(scope, mine)
         seen = set()
         for k, m in enumerate(sh.get("module_positions") if isinstance(sh.get("module_positions"), list) else []):
             wm = f"{scope}module_positions[{k}]"
@@ -752,7 +785,7 @@ def validate(lib, partial=False):
             if m["channel"] in seen:
                 errs.append(f"{wm}: channel {m['channel']} is placed twice")
             seen.add(m["channel"])
-            if modules and not any(isinstance(x, dict) and x.get("channel") == m["channel"] for x in modules):
+            if mine and not any(isinstance(x, dict) and x.get("channel") == m["channel"] for x in mine):
                 warns.append(f"{wm}: no planned module on channel {m['channel']}")
             pos_ref(wm, m.get("position_id"), sh_pos, sh_check)
         if "wire_slack_m" in sh:
@@ -775,8 +808,20 @@ def validate(lib, partial=False):
             if (m["channel"], m["rack_id"]) in seen:
                 errs.append(f"{wm}: channel {m['channel']} is placed twice at rack {m['rack_id']!r}")
             seen.add((m["channel"], m["rack_id"]))
-            if modules and not any(isinstance(x, dict) and x.get("channel") == m["channel"] for x in modules):
+            if mine and not any(isinstance(x, dict) and x.get("channel") == m["channel"] for x in mine):
                 warns.append(f"{wm}: no planned module on channel {m['channel']}")
+        seen = set()
+        for k, a in enumerate(sh.get("rack_angles") if isinstance(sh.get("rack_angles"), list) else []):
+            wa = f"{scope}rack_angles[{k}]"
+            if not isinstance(a, dict):
+                errs.append(f"{wa}: not an object")
+                continue
+            angles(wa, a)
+            if not rack_ref(wa, a.get("rack_id")):
+                continue
+            if a["rack_id"] in seen:
+                errs.append(f"{wa}: rack {a['rack_id']!r} is listed twice")
+            seen.add(a["rack_id"])
         if isinstance(sh.get("inventory"), list):
             used = {}
             cues = cue_map(scope, sh["inventory"], sh_pos, sh_check, used)

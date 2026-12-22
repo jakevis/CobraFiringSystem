@@ -11,15 +11,17 @@ import Ionicons from "@expo/vector-icons/Ionicons";
 import { useState } from "react";
 import { ScrollView, StyleSheet, Text, View } from "react-native";
 
-import { ChipGrid, Sheet, Stepper } from "../components/LibraryBits";
+import { AngleSteppers, ChipGrid, Sheet, Stepper } from "../components/LibraryBits";
 import { Button, ConfirmButton, EmptyState, IconName, Section, SectionBlock, Segmented, Tap } from "../components/ui";
 import { useLayout } from "../hooks/useLayout";
 import { useLibrary } from "../hooks/useLibrary";
 import { useUnits } from "../hooks/useUnits";
 import { shortText, Units, wireText } from "../lib/units";
-import { cueQty, editShow, InventoryItem, RackSide, setInventoryItem, setShow, Show, TubeRef } from "../library/model";
+import { cueQty, editShow, InventoryItem, Rack, RackSide, setInventoryItem, setShow, Show, TubeRef } from "../library/model";
 import {
+  anglesText,
   applyFill,
+  clearRackSpot,
   clearTubes,
   countsText,
   cueTubes,
@@ -28,10 +30,12 @@ import {
   fillInOrder,
   LoadedTube,
   plainName,
+  rackAngles,
   RackPlan,
   rackGrid,
   rackSize,
   setRackSpot,
+  setShowRackAngles,
   sideOptions,
   sortTubes,
   tubeKey,
@@ -126,12 +130,82 @@ function ModuleBox({ m, units, vertical, away, onPress }: { away?: boolean; m: R
   );
 }
 
+/** A module that serves several racks: its place at each. Between two racks it has two, the front of one and the back of the other. */
+function PlacesSheet({ show, plan, channel, served, onClose }: { show: Show; plan: WirePlan; channel: number; served: RackPlan[]; onClose: () => void }) {
+  const { mutate } = useLibrary();
+  const units = useUnits();
+  const at = served.map((r) => ({ r, m: r.modules.find((x) => x.channel === channel)! }));
+  const homes = at.filter((x) => x.m.home.id === x.r.rack.id);
+  // a place that was only assumed is kept as shown once another is set
+  const put = (rackId: string, side: RackSide, gap: number) =>
+    mutate([], (l) => {
+      const kept = homes.reduce((acc, h) => (h.m.spot.assumed && h.r.rack.id !== rackId ? setRackSpot(acc, show.id, h.r.rack.id, channel, h.m.spot.side, h.m.spot.gap) : acc), l);
+      return setRackSpot(kept, show.id, rackId, channel, side, gap);
+    });
+  return (
+    <Sheet visible onClose={onClose} title={at[0].m.label} footer={<Button label="Done" variant="filled" onPress={onClose} />}>
+      <Text style={styles.p}>
+        Where does it stand? Shells in racks {served.map((x) => x.rack.name).join(" and ")} go to it. If it stands between two racks, set its side at both. The numbers are how many shells need more than {plan.shortest} m.
+      </Text>
+      {at.map(({ r, m }) => {
+        const here = m.home.id === r.rack.id;
+        const gap = m.spot.gap;
+        const n = new Map(sideOptions(plan, r.rack.id, channel, gap).map((o) => [o.side, o.longer]));
+        const sides: (RackSide | "none")[] = ["front", "back", "left", "right"];
+        return (
+          <View key={r.rack.id} style={styles.place}>
+            <Text style={styles.strong}>At rack {r.rack.name}</Text>
+            <ChipGrid
+              options={here && homes.length === 1 ? sides : [...sides, "none" as const]}
+              label={(s) => (s === "none" ? "Not here" : `${SIDE_TEXT[s]} · ${n.get(s)}`)}
+              accessibilityLabel={`Side of rack ${r.rack.name}`}
+              value={here ? m.spot.side : "none"}
+              onChange={(s) => (s === "none" ? mutate([], (l) => clearRackSpot(l, show.id, r.rack.id, channel)) : put(r.rack.id, s, gap))}
+            />
+            {here ? (
+              <Stepper
+                label="From the rack's edge"
+                text={shortText(gap, units)}
+                canLess={gap > 0}
+                canMore={gap < 20}
+                onStep={(d) => put(r.rack.id, m.spot.side, step(gap, d, units))}
+                hint={m.spot.assumed ? "Default: set yours." : undefined}
+              />
+            ) : (
+              <Text style={styles.small}>Its shells reach across to rack {m.home.name}.</Text>
+            )}
+          </View>
+        );
+      })}
+      <Text style={styles.small}>Wire lengths are an estimate: straight across to the module, down the rack&apos;s height, plus slack.</Text>
+    </Sheet>
+  );
+}
+
+/** How a rack is angled in this show: its own usual angle, or one only for this show. */
+function AngleSheet({ show, rack, onClose }: { show: Show; rack: Rack; onClose: () => void }) {
+  const { mutate } = useLibrary();
+  const now = rackAngles(rack, show);
+  const usual = rackAngles(rack, null);
+  const put = (a: { lean: number; fan: number } | null) => mutate([], (l) => setShowRackAngles(l, show.id, rack.id, a));
+  return (
+    <Sheet visible onClose={onClose} title={`Rack ${rack.name}: angle`} footer={<Button label="Done" variant="filled" onPress={onClose} />}>
+      <AngleSteppers value={now} onChange={(v) => put(v)} />
+      <Text style={styles.small}>
+        {now.own ? `Only for ${show.name}.` : `The rack's usual angle. Changing it here changes ${show.name} only.`} The usual angle ({anglesText(usual).toLowerCase()}) is set in My racks. The preview shows it; wire lengths stay the same.
+      </Text>
+      {now.own ? <Button label="Use the usual angle" icon="refresh" onPress={() => put(null)} /> : null}
+    </Sheet>
+  );
+}
+
 function SideSheet({ show, plan, channel, onClose }: { show: Show; plan: WirePlan; channel: number; onClose: () => void }) {
   const { mutate } = useLibrary();
   const units = useUnits();
   const served = plan.racks.filter((x) => x.modules.some((y) => y.channel === channel));
   const m = served[0]?.modules.find((x) => x.channel === channel);
   if (!m) return null;
+  if (served.length > 1) return <PlacesSheet show={show} plan={plan} channel={channel} served={served} onClose={onClose} />;
   const rackId = m.home.id;
   const tubes = served.reduce((n, x) => n + x.modules.find((y) => y.channel === channel)!.tubes, 0);
   const options = sideOptions(plan, rackId, channel, m.spot.gap);
@@ -139,17 +213,8 @@ function SideSheet({ show, plan, channel, onClose }: { show: Show; plan: WirePla
   return (
     <Sheet visible onClose={onClose} title={`${m.label} at rack ${m.home.name}`} footer={<Button label="Done" variant="filled" onPress={onClose} />}>
       <Text style={styles.p}>
-        Where does the module stand? {tubes} shell{tubes === 1 ? "" : "s"} in rack{served.length === 1 ? "" : "s"} {served.map((x) => x.rack.name).join(" and ")} go to it.
+        Where does the module stand? {tubes} shell{tubes === 1 ? "" : "s"} in rack {served[0].rack.name} go to it.
       </Text>
-      {served.length > 1 ? (
-        <ChipGrid
-          options={served.map((x) => x.rack.id)}
-          label={(id) => `At rack ${served.find((x) => x.rack.id === id)!.rack.name}`}
-          accessibilityLabel="Rack the module stands at"
-          value={rackId}
-          onChange={(id) => mutate([], (l) => setRackSpot(l, show.id, id, channel, m.spot.side, m.spot.gap))}
-        />
-      ) : null}
       {options.map((o) => {
         const on = o.side === m.spot.side;
         return (
@@ -191,6 +256,7 @@ export default function LoadingMap({ show, plan, onRacks }: { show: Show; plan: 
   const [picked, setPicked] = useState<{ rackId: string; tube: number } | null>(null);
   const [editing, setEditing] = useState<Editing | null>(null);
   const [side, setSide] = useState<number | null>(null);
+  const [angled, setAngled] = useState<string | null>(null);
   const racks = lib.racks ?? [];
   const inventory = show.inventory ?? [];
 
@@ -370,7 +436,10 @@ export default function LoadingMap({ show, plan, onRacks }: { show: Show; plan: 
     );
   };
 
+  const angledRack = plan.racks.find((r) => r.rack.id === angled)?.rack;
+
   const card = (r: RackPlan) => {
+    const angle = rackAngles(r.rack, show);
     const on = (s: RackSide) => r.modules.filter((m) => m.draw === s);
     const box = (m: RackPlan["modules"][number], vertical?: boolean) => (
       <ModuleBox key={m.channel} m={m} units={units} vertical={vertical} away={m.home.id !== r.rack.id} onPress={() => setSide(m.channel)} />
@@ -387,7 +456,7 @@ export default function LoadingMap({ show, plan, onRacks }: { show: Show; plan: 
             {r.loaded.length} of {rackSize(r.rack)} loaded
           </Text>
         </View>
-        <ScrollView horizontal showsHorizontalScrollIndicator contentContainerStyle={styles.scroll}>
+        <ScrollView horizontal showsHorizontalScrollIndicator style={styles.scroller} contentContainerStyle={styles.scroll}>
           <View style={styles.body}>
             {end("left")}
             <View style={{ width: gridWidth }}>
@@ -406,6 +475,13 @@ export default function LoadingMap({ show, plan, onRacks }: { show: Show; plan: 
           </View>
         </ScrollView>
         {detail(r)}
+        <Tap onPress={() => setAngled(r.rack.id)} accessibilityRole="button" accessibilityHint="Change the angle in this show" style={[styles.modRow, { marginHorizontal: SPACE.xs }]} pressedStyle={{ opacity: 0.6 }}>
+          <Text style={[styles.p, { flex: 1, minWidth: 0 }]}>
+            <Text style={styles.strong}>Angle</Text> {anglesText(angle)}
+            {angle.own ? " (this show only)" : ""}
+          </Text>
+          <Ionicons name="chevron-forward" size={18} color={COLORS.text3} />
+        </Tap>
         {r.loaded.length ? (
           <View style={styles.sum}>
             <Text style={styles.strong}>{countsText(r.counts)}</Text>
@@ -616,6 +692,7 @@ export default function LoadingMap({ show, plan, onRacks }: { show: Show; plan: 
           style={{ alignSelf: "flex-start" }}
         />
       ) : null}
+      {angledRack ? <AngleSheet show={show} rack={angledRack} onClose={() => setAngled(null)} /> : null}
       {side !== null ? <SideSheet show={show} plan={plan} channel={side} onClose={() => setSide(null)} /> : null}
     </>
   );
@@ -639,6 +716,7 @@ function TypeLine({ look, text }: { look: { color: string; icon: IconName }; tex
 }
 
 const styles = StyleSheet.create({
+  place: { gap: SPACE.sm, paddingTop: SPACE.sm, borderTopWidth: HAIRLINE, borderTopColor: COLORS.hairlineStrong },
   summary: { gap: SPACE.xs },
   big: { ...TYPE.title, color: COLORS.text },
   p: { ...TYPE.callout, color: COLORS.text2 },
@@ -669,6 +747,8 @@ const styles = StyleSheet.create({
   card: { backgroundColor: COLORS.surface1, borderRadius: RADIUS.lg, padding: PAD, gap: SPACE.sm },
   cardHead: { flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", paddingHorizontal: SPACE.xs },
   cardTitle: { ...TYPE.title, color: COLORS.text },
+  // native ScrollViews grow by default: in the wrapping row that stretched the cards over what follows
+  scroller: { flexGrow: 0, flexShrink: 0 },
   scroll: { flexGrow: 1, justifyContent: "center" },
   body: { flexDirection: "row", alignItems: "center", gap: GAP },
   end: { width: END_WIDTH, gap: GAP },

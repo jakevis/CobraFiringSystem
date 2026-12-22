@@ -32,6 +32,7 @@ import {
   setShow,
   sortedEvents,
   TRIGGER_BUTTONS,
+  showLabel,
 } from "../library/model";
 import { sceneKey, showKey } from "../library/sync";
 import type { LibraryStackParamList } from "../navigation/LibraryStack";
@@ -252,7 +253,7 @@ export function SceneEditorPanel({
       <Section
         title={`Events · ${scene.events.length}`}
         right={<Button label="Add event" icon="add" size="sm" variant="plain" onPress={addEvent} />}
-        footer={`Length ${formatScriptTime(sceneLengthCs(scene))}. ${inShows.length ? `In ${inShows.map((s) => `"${s.name}"`).join(", ")}.` : "Not in any show yet."}`}
+        footer={`Length ${formatScriptTime(sceneLengthCs(scene))}. ${inShows.length ? `In ${inShows.map((s) => `"${showLabel(s)}"`).join(", ")}.` : "Not in any show yet."}`}
       >
         <SectionBlock>
           <SceneShowPicker ss={ss} />
@@ -266,8 +267,8 @@ export function SceneEditorPanel({
               accessibilityHint="Adds this scene at the end of the show"
             />
           ) : null}
-          {!ss.inShow && !addTo && lib.shows.length > 1 ? <Text style={styles.hint}>Pick a show above to add this scene to it.</Text> : null}
-          {!lib.shows.length ? <Text style={styles.hint}>Make a show in Library, Shows to send this scene to the remote.</Text> : null}
+          {!ss.inShow && !addTo && ss.shows.length > 1 ? <Text style={styles.hint}>Pick a show above to add this scene to it.</Text> : null}
+          {!ss.inShow && !ss.shows.length ? <Text style={styles.hint}>Make a show in Library, Shows to send this scene to the remote.</Text> : null}
         </SectionBlock>
         {issues.outOfOrder.size ? (
           <SectionBlock style={styles.flagBlock}>
@@ -320,7 +321,7 @@ export function SceneEditorPanel({
       </Section>
       <Section
         title="Delete"
-        footer={`Deletes the scene from the library${inShows.length ? ` and takes it out of ${inShows.map((s) => `"${s.name}"`).join(", ")}` : ""}. Tap, then tap again within 4 s.`}
+        footer={`Deletes the scene from the library${inShows.length ? ` and takes it out of ${inShows.map((s) => `"${showLabel(s)}"`).join(", ")}` : ""}. Tap, then tap again within 4 s.`}
       >
         <SectionBlock>
           <ConfirmButton

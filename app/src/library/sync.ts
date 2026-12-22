@@ -9,13 +9,13 @@
  * item that the bridge also changed (it differs from `base` there) is a
  * conflict, and the person chooses: theirs (keep mine) or the newer one.
  */
-import type { EmatchStock, FiringPosition, InventoryItem, Library, ModulePosition, PlannedModule, Rack, RackModule, Scene, Show, StockItem } from "./model";
+import type { EmatchStock, FiringPosition, InventoryItem, Library, ModulePosition, PlannedModule, Rack, RackAngle, RackModule, Scene, Show, StockItem } from "./model";
 
 /**
  * "scene:<id>" | "show:<id>" | "mod:<channel>" | "stock:<id>" | "rack:<id>"
  * | "ematch:<length_m>" and, per show,
  * "inv:<show>/<cue id>" | "pos:<show>/<position id>" | "mpos:<show>/<channel>"
- * | "rmod:<show>/<channel>/<rack>" | "posorder:<show>" (the order of the show's positions). A show's own key
+ * | "rmod:<show>/<channel>/<rack>" | "smods:<show>" (the show's own module list, as a whole) | "posorder:<show>" (the order of the show's positions). A show's own key
  * covers its name and scenes, not its cue map. "inv:<id>" and "pos:<id>"
  * without a show are the legacy global lists (empty once read).
  */
@@ -31,11 +31,13 @@ export const mposKey = (showId: string, channel: number): ItemKey => `mpos:${sho
 export const rackKey = (id: string): ItemKey => `rack:${id}`;
 export const ematchKey = (length: number): ItemKey => `ematch:${length}`;
 export const rmodKey = (showId: string, channel: number, rackId: string): ItemKey => `rmod:${showId}/${channel}/${rackId}`;
+export const rackAngleKey = (showId: string, rackId: string): ItemKey => `rang:${showId}/${rackId}`;
+export const showModsKey = (showId: string): ItemKey => `smods:${showId}`;
 export const posOrderKey = (showId: string): ItemKey => `posorder:${showId}`;
 
-type AnyItem = Scene | Show | InventoryItem | PlannedModule | StockItem | FiringPosition | ModulePosition | Rack | EmatchStock | RackModule | { order: string[] };
+type AnyItem = Scene | Show | InventoryItem | PlannedModule | StockItem | FiringPosition | ModulePosition | Rack | EmatchStock | RackModule | RackAngle | { order: string[] } | { modules: PlannedModule[] };
 type TopList = "scenes" | "shows" | "inventory" | "modules" | "stock" | "positions" | "racks" | "ematches";
-type ShowList = "inventory" | "positions" | "module_positions" | "rack_modules";
+type ShowList = "inventory" | "positions" | "module_positions" | "rack_modules" | "rack_angles";
 
 /** Where a key's item lives: a top-level list, or a list inside one show. */
 interface Ref {
@@ -49,12 +51,15 @@ interface Ref {
   merge?: (old: AnyItem, item: AnyItem) => AnyItem;
 }
 
-const SHOW_LISTS: ShowList[] = ["inventory", "positions", "module_positions", "rack_modules"];
+const SHOW_LISTS: ShowList[] = ["inventory", "positions", "module_positions", "rack_modules", "rack_angles"];
+
+/** The fields of a show with keys of their own. */
+const CUE_MAP: (keyof Show)[] = [...SHOW_LISTS, "modules"];
 
 /** A show without its cue map: what the "show:<id>" key covers. */
 function showCore(x: AnyItem): AnyItem {
   const s = { ...(x as Show) };
-  for (const k of SHOW_LISTS) delete s[k];
+  for (const k of CUE_MAP) delete s[k];
   return s;
 }
 
@@ -97,6 +102,7 @@ function parseKey(key: ItemKey): Ref | null {
     const [channel, rackId] = [Number(id.slice(0, j)), id.slice(j + 1)];
     return inShow(showId, "rack_modules", (x) => (x as RackModule).channel === channel && (x as RackModule).rack_id === rackId);
   }
+  if (kind === "rang" && showId !== null) return inShow(showId, "rack_angles", (x) => (x as RackAngle).rack_id === id);
   if (kind === "inv") return showId === null ? top("inventory", (x) => (x as InventoryItem).id === id) : inShow(showId, "inventory", (x) => (x as InventoryItem).id === id);
   if (kind === "pos") return showId === null ? top("positions", (x) => (x as FiringPosition).id === id) : inShow(showId, "positions", (x) => (x as FiringPosition).id === id);
   if (kind === "mpos" && showId !== null) return inShow(showId, "module_positions", (x) => (x as ModulePosition).channel === Number(id));
@@ -106,7 +112,7 @@ function parseKey(key: ItemKey): Ref | null {
 /** A show's cue-map fields (kept when its core is put back). */
 function pick(s: Show): Partial<Show> {
   const o: Partial<Show> = {};
-  for (const k of SHOW_LISTS) if (k in s) (o as Record<string, unknown>)[k] = s[k];
+  for (const k of CUE_MAP) if (k in s) (o as Record<string, unknown>)[k] = s[k];
   return o;
 }
 
@@ -115,7 +121,14 @@ const orderOf = (lib: Library, showId: string): { order: string[] } | null => {
   return show ? { order: (show.positions ?? []).map((p) => p.id) } : null;
 };
 
+/** A show's own module list, or null when it uses the library's. */
+const modsOf = (lib: Library, showId: string): { modules: PlannedModule[] } | null => {
+  const modules = lib.shows.find((s) => s.id === showId)?.modules;
+  return modules ? { modules } : null;
+};
+
 export function findItem(lib: Library, key: ItemKey): AnyItem | null {
+  if (key.startsWith("smods:")) return modsOf(lib, key.slice(6));
   if (key.startsWith("posorder:")) return orderOf(lib, key.slice(9));
   const k = parseKey(key);
   if (!k) return null;
@@ -151,6 +164,19 @@ export function putItem(target: Library, key: ItemKey, item: AnyItem | null): Li
         if (s.id !== showId || !s.positions) return s;
         const rank = (p: FiringPosition) => (order.includes(p.id) ? order.indexOf(p.id) : order.length);
         return { ...s, positions: [...s.positions].sort((a, b) => rank(a) - rank(b)) };
+      }),
+    };
+  }
+  if (key.startsWith("smods:")) {
+    const showId = key.slice(6);
+    return {
+      ...target,
+      shows: target.shows.map((s) => {
+        if (s.id !== showId) return s;
+        const next = { ...s };
+        if (item) next.modules = (item as { modules: PlannedModule[] }).modules;
+        else delete next.modules;
+        return next;
       }),
     };
   }
@@ -215,7 +241,7 @@ export function describeKey(key: ItemKey, local: Library, remote: Library | null
   if (kind === "scene") return `Scene "${name ?? "?"}"`;
   if (kind === "show") return `Show "${name ?? "?"}"`;
   const rest = key.slice(key.indexOf(":") + 1);
-  const showId = rest.includes("/") ? rest.slice(0, rest.indexOf("/")) : kind === "posorder" ? rest : null;
+  const showId = rest.includes("/") ? rest.slice(0, rest.indexOf("/")) : kind === "posorder" || kind === "smods" ? rest : null;
   const show = showId ? (local.shows.find((s) => s.id === showId) ?? remote?.shows.find((s) => s.id === showId)) : null;
   const inShow = show ? ` in "${show.name}"` : "";
   if (kind === "inv") {
@@ -233,6 +259,12 @@ export function describeKey(key: ItemKey, local: Library, remote: Library | null
     const rack = local.racks?.find((r) => r.id === rackId) ?? remote?.racks?.find((r) => r.id === rackId);
     return `Module on channel ${rest.split("/")[1]} at rack "${rack?.name ?? "?"}"${inShow}`;
   }
+  if (kind === "rang") {
+    const rackId = rest.split("/").slice(1).join("/");
+    const rack = local.racks?.find((r) => r.id === rackId) ?? remote?.racks?.find((r) => r.id === rackId);
+    return `Angle of rack "${rack?.name ?? "?"}"${inShow}`;
+  }
+  if (kind === "smods") return `Modules${inShow}`;
   if (kind === "posorder") return `Order of the positions${inShow}`;
   return key;
 }
@@ -247,6 +279,8 @@ export function itemKeys(lib: Library): ItemKey[] {
       ...(s.positions ?? []).map((p) => posKey(s.id, p.id)),
       ...(s.module_positions ?? []).map((m) => mposKey(s.id, m.channel)),
       ...(s.rack_modules ?? []).map((m) => rmodKey(s.id, m.channel, m.rack_id)),
+      ...(s.rack_angles ?? []).map((a) => rackAngleKey(s.id, a.rack_id)),
+      ...(s.modules ? [showModsKey(s.id)] : []),
       ...(s.positions?.length ? [posOrderKey(s.id)] : []),
     ]),
     ...lib.inventory.map((i) => `inv:${i.id}`),

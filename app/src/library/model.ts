@@ -47,6 +47,8 @@ export const RACK_SIDES = ["front", "left", "right", "back"] as const;
 export type RackSide = (typeof RACK_SIDES)[number];
 /** Most rows, and most tubes in a row. */
 export const RACK_MAX = 50;
+/** Most a rack leans or fans, degrees. */
+export const RACK_ANGLE_MAX = 45;
 
 /**
  * A mortar rack, shared by every show. `rows` go front to back, `cols` is
@@ -68,7 +70,19 @@ export interface Rack {
   first_tube?: RackCorner;
   /** Whether numbers run along the rows or down the columns; absent means rows. */
   numbering?: RackNumbering;
+  /** All tubes lean sideways by this many degrees: right is plus, seen from the front. Absent: straight up. */
+  lean_deg?: number;
+  /** A fan: the tubes at the ends lean outwards by this many degrees, the ones between less. Absent: none. */
+  fan_deg?: number;
   notes?: string;
+  [extra: string]: unknown;
+}
+
+/** A rack's angles in one show, in place of the rack's own; an absent one is 0 (straight up). */
+export interface RackAngle {
+  rack_id: string;
+  lean_deg?: number;
+  fan_deg?: number;
   [extra: string]: unknown;
 }
 
@@ -209,8 +223,9 @@ export interface ModulePosition {
 /**
  * A show: its scenes in order, and its own cue map. Each show has its own
  * `inventory` (what is on which channel and cue), firing `positions` and
- * `module_positions` (which planned module stands where). Planned modules
- * and stock are shared by every show; scenes are shared and resolve
+ * `module_positions` (which planned module stands where). A show uses the
+ * library's planned modules until they are changed in it, then its own
+ * `modules`. Stock is shared by every show; scenes are shared and resolve
  * against the cue map of the show they are played, sent or wired in.
  */
 export interface Show {
@@ -220,8 +235,12 @@ export interface Show {
   inventory?: InventoryItem[];
   positions?: FiringPosition[];
   module_positions?: ModulePosition[];
+  /** This show's own planned modules, once they were changed in it; absent: the library's list. */
+  modules?: PlannedModule[];
   /** Where each module sits beside each rack (library/racks.ts). */
   rack_modules?: RackModule[];
+  /** Racks angled differently in this show than the rack's own setting. */
+  rack_angles?: RackAngle[];
   /** Spare wire allowed per e-match in this show, metres; absent means the default. */
   wire_slack_m?: number;
   /** Space between racks standing side by side, metres; absent means the default. Used when one module serves several. */
@@ -270,6 +289,8 @@ export interface Library {
   positions?: FiringPosition[];
   /** Mortar racks and e-match lengths owned, shared by every show. */
   racks?: Rack[];
+  /** Only in a show view (showView): that show's own rack angles. Stored in `Show.rack_angles`. */
+  rack_angles?: RackAngle[];
   ematches?: EmatchStock[];
   [extra: string]: unknown;
 }
@@ -352,7 +373,9 @@ export function parseLibrary(v: unknown): Library {
       if ("inventory" in s) show.inventory = objects<InventoryItem>(s.inventory);
       if ("positions" in s) show.positions = objects<FiringPosition>(s.positions);
       if ("module_positions" in s) show.module_positions = objects<ModulePosition>(s.module_positions);
+      if ("modules" in s) show.modules = objects<PlannedModule>(s.modules);
       if ("rack_modules" in s) show.rack_modules = objects<RackModule>(s.rack_modules);
+      if ("rack_angles" in s) show.rack_angles = objects<RackAngle>(s.rack_angles);
       return show;
     }),
   };
@@ -408,12 +431,23 @@ export function showById(lib: Library, id: string | null | undefined): Show | nu
 
 /** The shows a scene is in, in show order. */
 export function showsWithScene(lib: Library, sceneId: string): Show[] {
-  return lib.shows.filter((s) => s.scene_ids.includes(sceneId));
+  const { active, archived } = showsActiveFirst(lib);
+  return [...active, ...archived].filter((s) => s.scene_ids.includes(sceneId));
+}
+
+/** Scenes in use, and the ones that belong to archived shows only (put away with them). */
+export function scenesActiveFirst(lib: Library): { active: Scene[]; archived: Scene[] } {
+  const away = (s: Scene) => {
+    const shows = showsWithScene(lib, s.id);
+    return shows.length > 0 && shows.every(isArchived);
+  };
+  return { active: lib.scenes.filter((s) => !away(s)), archived: lib.scenes.filter(away) };
 }
 
 /**
  * The library as seen from one show: `inventory` and `positions` are that
- * show's, and each planned module carries its `position_id` in that show.
+ * show's, `modules` its own planned modules (else the library's list), and
+ * each carries its `position_id` in that show.
  * Every lookup that takes a Library (inventoryAt, cuePosition, stockUsage,
  * the preview, the CSV, the checks) works on a view. With no show (null or
  * unknown id) the cue map is empty: nothing is known about the fireworks.
@@ -423,19 +457,22 @@ export function showView(lib: Library, showId: string | null | undefined): Libra
   const mp = new Map<number, string>();
   for (const x of show?.module_positions ?? []) if (typeof x.channel === "number" && typeof x.position_id === "string") mp.set(x.channel, x.position_id);
   const view: Library = { ...lib, inventory: show?.inventory ?? [], positions: show?.positions ?? [] };
-  if (lib.modules) view.modules = lib.modules.map((m) => {
+  const mods = show?.modules ?? lib.modules;
+  if (mods) view.modules = mods.map((m) => {
     const c = { ...m };
     if (mp.has(m.channel)) c.position_id = mp.get(m.channel);
     else delete c.position_id;
     return c;
   });
+  if (show?.rack_angles) view.rack_angles = show.rack_angles;
   return view;
 }
 
 /**
  * Writes an edited show view back: the view's inventory, positions and
- * module positions go into the show; modules (without positions), stock,
- * scenes and the other shows' fields are taken from the view as they are.
+ * module positions go into the show; stock, scenes and the other shows'
+ * fields are taken from the view as they are. Changed modules go into the
+ * show's own list, so no other show changes.
  */
 export function applyView(lib: Library, showId: string | null, view: Library): Library {
   const show = showById(view, showId) ?? showById(lib, showId);
@@ -449,6 +486,7 @@ export function applyView(lib: Library, showId: string | null, view: Library): L
       delete c.position_id;
       return c;
     });
+    delete next.rack_angles;
     return next;
   }
   const s: Show = { ...show };
@@ -459,14 +497,24 @@ export function applyView(lib: Library, showId: string | null, view: Library): L
   put("inventory", view.inventory);
   put("positions", view.positions ?? []);
   put("module_positions", (view.modules ?? []).filter((m) => typeof m.position_id === "string").map((m) => ({ channel: m.channel, position_id: m.position_id as string })));
-  const next: Library = { ...view, inventory: lib.inventory, shows: view.shows.map((x) => (x.id === show.id ? s : x)) };
-  if ("positions" in lib) next.positions = lib.positions;
-  else delete next.positions;
-  if (view.modules) next.modules = view.modules.map((m) => {
+  const mods = view.modules?.map((m) => {
     const c = { ...m };
     delete c.position_id;
     return c;
   });
+  if (mods && (show.modules || JSON.stringify(mods) !== JSON.stringify(lib.modules ?? []))) s.modules = mods;
+  if (mods && s.rack_modules) {
+    // a module taken out of the show leaves the rack it stood at
+    const left = new Set(mods.map((m) => m.channel));
+    const gone = new Set((show.modules ?? lib.modules ?? []).map((m) => m.channel).filter((c) => !left.has(c)));
+    if (gone.size) s.rack_modules = s.rack_modules.filter((m) => !gone.has(m.channel));
+  }
+  const next: Library = { ...view, inventory: lib.inventory, shows: view.shows.map((x) => (x.id === show.id ? s : x)) };
+  if ("positions" in lib) next.positions = lib.positions;
+  else delete next.positions;
+  if (lib.modules) next.modules = lib.modules;
+  else delete next.modules;
+  delete next.rack_angles;
   return next;
 }
 
@@ -487,7 +535,9 @@ export function newShow(lib: Library, name: string, copyFrom?: string | null, wi
   if (src?.inventory?.length) show.inventory = clone(src.inventory);
   if (src?.positions?.length) show.positions = clone(src.positions);
   if (src?.module_positions?.length) show.module_positions = clone(src.module_positions);
+  if (src?.modules) show.modules = clone(src.modules);
   if (src?.rack_modules?.length) show.rack_modules = clone(src.rack_modules);
+  if (src?.rack_angles?.length) show.rack_angles = clone(src.rack_angles);
   if (typeof src?.wire_slack_m === "number") show.wire_slack_m = src.wire_slack_m;
   if (typeof src?.rack_gap_m === "number") show.rack_gap_m = src.rack_gap_m;
   return show;
@@ -783,6 +833,11 @@ export function unarchiveShow(lib: Library, showId: string, putBack = false): { 
   return { lib: out, stockChanged };
 }
 
+/** The show's name, marked when it is archived. */
+export function showLabel(show: Show): string {
+  return isArchived(show) ? `${show.name} (archived)` : show.name;
+}
+
 /** Active shows first, then the archived ones, each in library order. */
 export function showsActiveFirst(lib: Library): { active: Show[]; archived: Show[] } {
   return { active: lib.shows.filter((s) => !isArchived(s)), archived: lib.shows.filter(isArchived) };
@@ -995,7 +1050,7 @@ export function removeShow(lib: Library, id: string): Library {
 
 /** The first button 1-18 not used as a trigger on this trigger channel (null when all are). */
 export function freeTriggerButton(lib: Library, triggerChannel: number | undefined): number | null {
-  const used = new Set(lib.scenes.filter((s) => (s.trigger_channel ?? 0) === (triggerChannel ?? 0)).map((s) => s.trigger_button));
+  const used = new Set(scenesActiveFirst(lib).active.filter((s) => (s.trigger_channel ?? 0) === (triggerChannel ?? 0)).map((s) => s.trigger_button));
   return Array.from({ length: 18 }, (_, i) => i + 1).find((b) => !used.has(b)) ?? null;
 }
 

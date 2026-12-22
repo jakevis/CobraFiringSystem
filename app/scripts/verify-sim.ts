@@ -361,6 +361,12 @@ function fakeCtx(): { ctx: CanvasRenderingContext2D; log: Call[] } {
   check("player: paused shows exactly the reported time", p.timeAt(now), 500);
   p.setClock(10, false);
   check("player: seek back while paused", p.timeAt(now), 10);
+  p.setClock(100, true, 2);
+  now += 300;
+  check("player: double speed", p.timeAt(now), 160);
+  p.setClock(160, true, 0.25);
+  now += 400;
+  check("player: changing to quarter speed goes on from there", p.timeAt(now), 170);
   p.destroy();
 }
 
@@ -651,6 +657,41 @@ check("tails: tail colours are not burst colours", coloursFromText(withoutTails(
   ok("qty: the pieces are a little apart in time and place", new Set(four.shots.map((s) => s.bx.toFixed(3))).size === 4 && four.shots.every((s, i) => i === 0 || s.launchCs > four.shots[i - 1].launchCs - 5) && four.shots[3].launchCs <= 40, four.shots.map((s) => [s.launchCs, s.bx]));
   check("qty: capped", buildEffects([{ t: 0, channel: 0, cue: 1 }], lib(50))[0].shots.length, 12);
   check("qty: a cake with qty 2 is still drawn once", buildEffects([{ t: 0, channel: 0, cue: 1 }], lib(2, "cake"))[0].shots.length, buildEffects([{ t: 0, channel: 0, cue: 1 }], lib(1, "cake"))[0].shots.length);
+}
+
+// ---------------------------------------------------------------- outer positions and rack angles
+{
+  const lib: Library = {
+    ...exampleLib,
+    modules: [{ channel: 0, type: "18M", position_id: "l" }, { channel: 1, type: "18M", position_id: "r" }],
+    positions: [{ id: "l", name: "Left", x_m: -15 }, { id: "r", name: "Right", x_m: 15 }],
+    stock: [{ id: "q", name: "Shell", category: "shell", calibre_mm: 60, burst: "peony" }],
+    inventory: [
+      { id: "a", channel: 0, cue: 1, name: "Shell", stock_id: "q", qty: 2, tubes: [{ rack_id: "k", tube: 1 }, { rack_id: "k", tube: 3 }] },
+      { id: "b", channel: 1, cue: 1, name: "Shell", stock_id: "q" },
+    ],
+    racks: [{ id: "k", name: "K", rows: 1, cols: 3 }],
+  };
+  const events = [{ t: 0, channel: 0, cue: 1 }, { t: 0, channel: 1, cue: 1 }];
+  /** Sideways travel (px) of the first piece's rising trail between early and late in the climb. */
+  const drift = (l: Library, i: number, w: number) => {
+    const fx = buildEffects(events, l);
+    const shot = fx[i].shots[0];
+    const only = [{ ...fx[i], shots: [shot] }];
+    const xAt = (f: number) => {
+      const { ctx, log } = fakeCtx();
+      drawFrame(ctx, only, Math.round(shot.launchCs + (shot.burstCs - shot.launchCs) * f), w, 800, { labels: false });
+      const m = log.map((c) => /^(arc|fillRect)\(([-\d.]+),([-\d.]+),([-\d.]+)/.exec(c)).filter((x): x is RegExpExecArray => !!x).pop()!;
+      return m[1] === "arc" ? Number(m[2]) : Number(m[2]) + Number(m[4]) / 2;
+    };
+    return xAt(0.95) - xAt(0.2);
+  };
+  for (const w of [1180, 375]) ok(`outer positions: left and right go straight up (${w} px wide)`, Math.abs(drift(lib, 0, w)) < 6 && Math.abs(drift(lib, 1, w)) < 6, [drift(lib, 0, w), drift(lib, 1, w)]);
+  const fan: Library = { ...lib, racks: [{ id: "k", name: "K", rows: 1, cols: 3, fan_deg: 20 }] };
+  const d = buildEffects(events, fan)[0].shots.map((x) => x.drift ?? 0);
+  ok("rack fan: the end tubes lean outwards", d[0] < 0 && d[1] > 0 && Math.abs(d[0] + buildEffects(events, fan)[0].shots[0].height * Math.tan((20 * Math.PI) / 180)) < 1e-9, d);
+  ok("rack fan: drawn to the left", drift(fan, 0, 1180) < -30, drift(fan, 0, 1180));
+  ok("rack angle: none set, no lean", buildEffects(events, lib).every((e) => e.shots.every((x) => x.drift === undefined)));
 }
 
 // ---------------------------------------------------------------- native bundle

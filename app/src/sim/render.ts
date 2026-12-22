@@ -25,6 +25,8 @@ interface Geo {
   rScale: number;
   /** Star size scale for the screen size. */
   dot: number;
+  /** Room left at each side, so bursts above the outer positions fit without bending their path. */
+  side: number;
 }
 
 const SKY_TOP = "#02030a";
@@ -34,15 +36,37 @@ const GROUND = "#040507";
 function geometry(w: number, h: number): Geo {
   const groundY = Math.round(h * 0.88);
   const skyH = groundY - h * 0.04;
-  return { w, h, groundY, skyH, rScale: Math.min(1, w / (skyH * 1.1)), dot: Math.min(1.6, Math.max(0.8, Math.min(w, h) / 600)) };
+  return { w, h, groundY, skyH, rScale: Math.min(1, w / (skyH * 1.1)), dot: Math.min(1.6, Math.max(0.8, Math.min(w, h) / 600)), side: 0 };
 }
 
-const px = (g: Geo, x: number) => x * g.w;
-/** Break point across, nudged in so the burst stays on screen. */
-function burstX(g: Geo, s: Shot): number {
-  const r = s.burst === "none" ? 0 : s.size * g.skyH * g.rScale * 0.9;
-  return r * 2 >= g.w ? g.w / 2 : Math.min(g.w - r, Math.max(r, s.bx * g.w));
+/** Most of the width left free at each side. */
+const MAX_SIDE = 0.3;
+const sides = new WeakMap<EffectSpec[], Map<string, number>>();
+
+/** The least room at the sides (px) with which every burst fits, at most MAX_SIDE of the width (then the edge cuts it off). */
+function sideRoom(g: Geo, effects: EffectSpec[]): number {
+  const key = `${g.w}x${g.h}`;
+  const known = sides.get(effects) ?? new Map<string, number>();
+  sides.set(effects, known);
+  let side = known.get(key);
+  if (side === undefined) {
+    side = 0;
+    for (const e of effects)
+      for (const s of e.shots) {
+        const r = burstR(g, s);
+        const off = (s.drift ?? 0) * g.skyH;
+        for (const [x, d] of [[s.bx, off], [1 - s.bx, -off]]) if (x < 0.45) side = Math.max(side, (r - d - x * g.w) / (1 - 2 * x));
+      }
+    side = Math.min(side, MAX_SIDE * g.w);
+    known.set(key, side);
+  }
+  return side;
 }
+
+const px = (g: Geo, x: number) => g.side + x * (g.w - 2 * g.side);
+const burstR = (g: Geo, s: Shot) => (s.burst === "none" ? 0 : s.size * g.skyH * g.rScale * 0.9);
+/** Break point across: straight above the launch unless the shot itself goes sideways (a fan cake, a leaning tube). */
+const burstX = (g: Geo, s: Shot) => px(g, s.bx) + (s.drift ?? 0) * g.skyH;
 const py = (g: Geo, height: number) => g.groundY - height * g.skyH;
 
 // ---------------------------------------------------------------- burst particles (cached per shot seed)
@@ -242,7 +266,7 @@ function drawShell(ctx: CanvasRenderingContext2D, g: Geo, e: EffectSpec, s: Shot
   const x1 = burstX(g, s);
   const y1 = py(g, s.height);
   const later = s.fromHeight !== undefined;
-  // a later break of a multi-break shell climbs from the previous break point (nudged in like it)
+  // a later break of a multi-break shell climbs from the previous break point
   const xs = later ? x1 : x0;
   const y0 = later ? py(g, s.fromHeight!) : g.groundY;
   if (!later && t < s.launchCs + 6) glow(ctx, x0, g.groundY, 14 * g.dot, "#ffd38a", 0.5 * (1 - (t - s.launchCs) / 6));
@@ -521,6 +545,7 @@ function labels(ctx: CanvasRenderingContext2D, g: Geo, effects: EffectSpec[], t:
 export function drawFrame(ctx: CanvasRenderingContext2D, effects: EffectSpec[], tCs: number, w: number, h: number, opts: DrawOptions): void {
   if (w <= 0 || h <= 0) return;
   const g = geometry(w, h);
+  g.side = sideRoom(g, effects);
   background(ctx, g, skyLight(effects, tCs));
   ctx.globalCompositeOperation = "lighter";
   for (const e of effects) {

@@ -27,9 +27,9 @@ import {
   setModulePosition,
   stockUsage,
 } from "../src/library/model";
-import { applyView, cueName, cueQty, editShow, setCueQty, isCompound, emptyLibrary, Library, moduleAt, moduleOverlaps, newShow, parseLibrary, plannedModules, removedChannels, removeModule, removeScene, removeStockItem, Scene, setScene, setShow, showView, sortedEvents, stockUsageByShow, leftText, overText } from "../src/library/model";
+import { applyView, cueName, cueQty, editShow, setCueQty, isCompound, emptyLibrary, Library, moduleAt, moduleOverlaps, newShow, parseLibrary, plannedModules, removedChannels, removeModule, removeScene, removeStockItem, Scene, setModule, setScene, setShow, showView, sortedEvents, stockUsageByShow, leftText, overText } from "../src/library/model";
 import { compareWithRemote, matchingShow, remoteHolds, remoteHoldsText } from "../src/library/remoteCheck";
-import { describeKey, differingKeys, invKey, mergeStored, mposKey, posKey, posOrderKey, rebase, resolve, sceneKey, showKey, stableStringify } from "../src/library/sync";
+import { describeKey, differingKeys, invKey, mergeStored, mposKey, posKey, posOrderKey, rebase, resolve, sceneKey, showKey, showModsKey, stableStringify } from "../src/library/sync";
 import { emptyStored, StoredLibrary } from "../src/storage/library";
 
 let pass = 0;
@@ -229,6 +229,26 @@ check("time: bad", [parseTimeInput("x"), parseTimeInput("1.234"), parseTimeInput
   const moved = editShow(lib, "a", (x) => ({ ...x, modules: x.modules?.map((m) => ({ ...m, position_id: undefined })).map((m) => { const c = { ...m }; delete c.position_id; return c; }) }));
   check("module position is per show", [moved.shows[0].module_positions ?? [], moved.shows[1].module_positions], [[], [{ channel: 0, position_id: "p1" }]]);
   check("module position key", differingKeys(lib, moved), [mposKey("a", 0)]);
+
+  // each show's own modules: changing them in one show leaves the others and the library's list alone
+  const racked: Library = { ...lib, shows: lib.shows.map((x) => ({ ...x, rack_modules: [{ rack_id: "r", channel: 0 }] })) };
+  const without = editShow(racked, "a", (x) => removeModule(x, 0));
+  const chans = (l: Library, id: string) => plannedModules(showView(l, id)).map((m) => m.channel);
+  check("modules: removed in one show only", [chans(without, "a"), chans(without, "b"), without.modules, without.shows[1]], [[], [0], racked.modules, racked.shows[1]]);
+  check("modules: removed one leaves its position and rack", [without.shows[0].module_positions, without.shows[0].rack_modules], [[], []]);
+  check("modules: position alone makes no own list", "modules" in moved.shows[0], false);
+  const added = editShow(racked, "b", (x) => setModule(x, { channel: 3, type: "36M" }));
+  check("modules: added in one show only", [chans(added, "a"), chans(added, "b"), added.shows[1].rack_modules?.length], [[0], [0, 3], 1]);
+  check("modules: read back the same", parseLibrary(JSON.parse(JSON.stringify(added))), added);
+  const both = rebase(racked, without, added, differingKeys(racked, without));
+  check("modules: edits to two shows merge", [both.conflicts, chans(both.merged, "a"), chans(both.merged, "b")], [[], [], [0, 3]]);
+  const clash = editShow(racked, "a", (x) => setModule(x, { channel: 5, type: "18M" }));
+  const rm = rebase(racked, without, clash, differingKeys(racked, without));
+  check("modules: same show on two devices conflicts", [rm.conflicts, chans(rm.merged, "a"), chans(resolve(rm.merged, without, rm.conflicts, "mine"), "a")], [[showModsKey("a")], [0, 5], []]);
+  check("modules: conflict in words", describeKey(showModsKey("a"), without, clash), 'Modules in "A"');
+  const back = rebase(without, racked, without, differingKeys(without, racked));
+  check("modules: own list undone", ["modules" in back.merged.shows[0], chans(back.merged, "a")], [false, [0]]);
+  check("modules: copied to a new show", newShow(without, "D", "a").modules, []);
 
   // new show: empty or a copy
   const fresh = newShow(lib, "C");

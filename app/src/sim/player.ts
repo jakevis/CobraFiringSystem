@@ -26,6 +26,8 @@ export class SimPlayer {
   private w = 0;
   private h = 0;
   private playing = false;
+  /** Show seconds per second. */
+  private rate = 1;
   private reportCs = 0;
   private anchorCs = 0;
   private anchorMs = 0;
@@ -62,11 +64,12 @@ export class SimPlayer {
     this.draw();
   }
 
-  /** A clock report: the show time now (cs) and whether it is running. */
-  setClock(timeCs: number, playing: boolean): void {
+  /** A clock report: the show time now (cs) whether it is running, and how fast (1: real time). */
+  setClock(timeCs: number, playing: boolean, rate = 1): void {
     const t = this.now();
     const shown = this.timeAt(t);
-    const jump = !this.playing || !playing || Math.abs(timeCs - shown) > SNAP_CS;
+    const jump = !this.playing || !playing || rate !== this.rate || Math.abs(timeCs - shown) > SNAP_CS * Math.max(1, rate);
+    this.rate = rate;
     this.reportCs = timeCs;
     if (jump) {
       this.anchorCs = timeCs;
@@ -89,8 +92,8 @@ export class SimPlayer {
   timeAt(t: number): number {
     if (!this.playing) return this.anchorCs;
     const ease = this.corrCs * Math.min(1, (t - this.corrMs) / EASE_MS);
-    const est = this.anchorCs + (t - this.anchorMs) / 10 + ease;
-    return Math.min(est, this.reportCs + this.maxAheadCs);
+    const est = this.anchorCs + ((t - this.anchorMs) / 10) * this.rate + ease;
+    return Math.min(est, this.reportCs + this.maxAheadCs * this.rate);
   }
 
   destroy(): void {

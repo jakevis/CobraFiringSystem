@@ -1,7 +1,7 @@
 /**
  * Full-screen preview of a scene or a show as a rough fireworks simulation
  * (docs/simulation.md), with its own clock: play / pause, back to the
- * start, scrub, firework names on or off. Opened from the scene and show
+ * start, scrub, speed, firework names on or off. Opened from the scene and show
  * editors. Nothing here talks to the bridge.
  *
  * The clock reports the time to the renderer ten times a second, like the
@@ -18,7 +18,7 @@ import ShowSimulation from "../components/ShowSimulation";
 import { Tap } from "../components/ui";
 import { KEEP_AWAKE_PREVIEW, useKeepAwakeWhile } from "../hooks/useKeepAwake";
 import { useLibrary } from "../hooks/useLibrary";
-import { showsWithScene, showView } from "../library/model";
+import { showsActiveFirst, showsWithScene, showView } from "../library/model";
 import { sceneTimeline, showTimeline } from "../sim/effects";
 import type { SimTimeline } from "../sim/types";
 import { COLORS, RADIUS, SPACE, TYPE } from "../theme";
@@ -32,7 +32,12 @@ export type PreviewTarget = { kind: "scene" | "show"; id: string; showId?: strin
 
 const TICK_MS = 100;
 
+const RATES = [0.25, 0.5, 1, 2, 4];
+/** The speed picked last, kept while the app runs. */
+let lastRate = 1;
+
 function useClock(lengthCs: number) {
+  const [rate, setRateState] = useState(lastRate);
   const [playing, setPlaying] = useState(true);
   const base = useRef({ cs: 0, ms: 0 });
   const [timeCs, setTimeCs] = useState(0);
@@ -40,12 +45,12 @@ function useClock(lengthCs: number) {
   useEffect(() => {
     base.current = { cs: 0, ms: Date.now() };
   }, []);
-  const now = () => (playing ? base.current.cs + (Date.now() - base.current.ms) / 10 : base.current.cs);
+  const now = () => (playing ? base.current.cs + ((Date.now() - base.current.ms) / 10) * rate : base.current.cs);
 
   useEffect(() => {
     if (!playing) return;
     const id = setInterval(() => {
-      const t = base.current.cs + (Date.now() - base.current.ms) / 10;
+      const t = base.current.cs + ((Date.now() - base.current.ms) / 10) * rate;
       if (t >= lengthCs) {
         base.current = { cs: lengthCs, ms: Date.now() };
         setTimeCs(lengthCs);
@@ -53,11 +58,19 @@ function useClock(lengthCs: number) {
       } else setTimeCs(Math.round(t));
     }, TICK_MS);
     return () => clearInterval(id);
-  }, [playing, lengthCs]);
+  }, [playing, lengthCs, rate]);
 
   return {
     timeCs,
     playing,
+    rate,
+    setRate: (r: number) => {
+      const t = Math.min(lengthCs, now());
+      base.current = { cs: t, ms: Date.now() };
+      setTimeCs(Math.round(t));
+      lastRate = r;
+      setRateState(r);
+    },
     toggle: () => {
       const t = now();
       const from = t >= lengthCs ? 0 : t;
@@ -117,7 +130,7 @@ function PreviewBody({ target, onClose }: { target: PreviewTarget; onClose: () =
   const ctxId = scene
     ? target.showId !== undefined
       ? target.showId
-      : (showsWithScene(lib, scene.id)[0]?.id ?? (lib.shows.length === 1 ? lib.shows[0].id : null))
+      : (showsWithScene(lib, scene.id)[0]?.id ?? (showsActiveFirst(lib).active.length === 1 ? showsActiveFirst(lib).active[0].id : null))
     : null;
   const ctx = ctxId ? lib.shows.find((s) => s.id === ctxId) : undefined;
   const timeline = useMemo<SimTimeline>(
@@ -148,7 +161,7 @@ function PreviewBody({ target, onClose }: { target: PreviewTarget; onClose: () =
   return (
     <View style={styles.root}>
       <StatusBar hidden />
-      <ShowSimulation effects={timeline.effects} timeCs={clock.timeCs} playing={clock.playing} labels={labels} style={[styles.sim, { bottom: barH }]} />
+      <ShowSimulation effects={timeline.effects} timeCs={clock.timeCs} playing={clock.playing} rate={clock.rate} labels={labels} style={[styles.sim, { bottom: barH }]} />
 
       <View style={[styles.top, { paddingTop: insets.top + SPACE.sm, paddingLeft: insets.left + SPACE.md, paddingRight: insets.right + SPACE.md }]}>
         <Tap style={styles.round} onPress={onClose} accessibilityRole="button" accessibilityLabel="Close the preview" hitSlop={8}>
@@ -187,6 +200,14 @@ function PreviewBody({ target, onClose }: { target: PreviewTarget; onClose: () =
         </Tap>
         <Tap style={styles.round} onPress={() => clock.seek(0)} accessibilityRole="button" accessibilityLabel="Back to the start">
           <Ionicons name="play-skip-back" size={20} color={COLORS.text} />
+        </Tap>
+        <Tap
+          style={[styles.round, clock.rate !== 1 && styles.pillOn]}
+          onPress={() => clock.setRate(RATES[(RATES.indexOf(clock.rate) + 1) % RATES.length])}
+          accessibilityRole="button"
+          accessibilityLabel={`Speed ${clock.rate} times. Change`}
+        >
+          <Text style={[styles.rate, clock.rate !== 1 && styles.pillTextOn]}>{clock.rate === 0.25 ? "¼" : clock.rate === 0.5 ? "½" : clock.rate}×</Text>
         </Tap>
         <View style={styles.scrubBox}>
           <Scrubber timeline={timeline} timeCs={clock.timeCs} onSeek={clock.seek} />
@@ -233,6 +254,7 @@ const styles = StyleSheet.create({
   emptyText: { ...TYPE.headline, color: COLORS.text2 },
   bottom: { position: "absolute", left: 0, right: 0, bottom: 0, flexDirection: "row", alignItems: "center", gap: SPACE.md, paddingTop: SPACE.md, backgroundColor: "#040507" },
   play: { width: 52, height: 52, borderRadius: 26, backgroundColor: COLORS.accent, alignItems: "center", justifyContent: "center" },
+  rate: { ...TYPE.headline, color: COLORS.text },
   scrubBox: { flex: 1, minWidth: 0, gap: 2 },
   scrub: { height: 32, justifyContent: "center" },
   track: { height: 6, borderRadius: RADIUS.xs, backgroundColor: "rgba(255,255,255,0.16)", overflow: "hidden" },

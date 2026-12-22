@@ -5,7 +5,7 @@
  * import is applied. Messages name items by name or id, not by index, so
  * the same problem reads the same before and after an edit.
  */
-import { BURST_ALIASES, BURST_TYPES, EFFECT_COLOURS, MAX_BREAKS, moduleChannels, PATTERNS, RACK_CORNERS, RACK_MAX, RACK_NUMBERING, RACK_SIDES, RISING_EFFECTS } from "./model";
+import { RACK_ANGLE_MAX, BURST_ALIASES, BURST_TYPES, EFFECT_COLOURS, MAX_BREAKS, moduleChannels, PATTERNS, RACK_CORNERS, RACK_MAX, RACK_NUMBERING, RACK_SIDES, RISING_EFFECTS } from "./model";
 
 export interface Validation {
   errors: string[];
@@ -101,6 +101,12 @@ export function validateLibrary(lib: unknown): Validation {
   const above0 = (where: string, v: unknown) => {
     if (!(isNum(v) && v > 0)) errors.push(`${where}: ${show(v)} is not a number above 0 (metres).`);
   };
+  const angles = (w: string, r: Record<string, unknown>) => {
+    for (const [f, lo] of [["lean_deg", -RACK_ANGLE_MAX], ["fan_deg", 0]] as const) {
+      const v = r[f];
+      if (f in r && !(isNum(v) && v >= lo && v <= RACK_ANGLE_MAX)) errors.push(`${w} ${f}: ${show(v)} is not a number ${lo} to ${RACK_ANGLE_MAX} (degrees).`);
+    }
+  };
   /** Rack id -> its name and tube count (null when its size is not valid). */
   const racks = new Map<string, { name: string; size: number | null }>();
   const rackNames = new Set<string>();
@@ -116,6 +122,7 @@ export function validateLibrary(lib: unknown): Validation {
     const a = range(`${w} rows`, r.rows, 1, RACK_MAX, true);
     const b = range(`${w} cols`, r.cols, 1, RACK_MAX, true);
     for (const f of ["spacing_m", "spacing_depth_m", "height_m"]) if (f in r) above0(`${w} ${f}`, r[f]);
+    angles(w, r);
     if ("first_tube" in r) oneOf(`${w} first_tube`, r.first_tube, RACK_CORNERS);
     if ("numbering" in r) oneOf(`${w} numbering`, r.numbering, RACK_NUMBERING);
     text(`${w} notes`, r.notes, false);
@@ -145,25 +152,33 @@ export function validateLibrary(lib: unknown): Validation {
   };
 
   // modules
-  const modCh = new Map<number, Obj>();
   const modules = list("modules");
-  modules.forEach((m, i) => {
-    if (!isObj(m)) return errors.push(`Module ${i + 1}: not an object.`);
-    const w = isInt(m.channel) ? `Module on channel ${m.channel}` : `Module ${i + 1}`;
-    if (typeof m.type !== "string" || !m.type) errors.push(`${w}: type missing or empty.`);
-    else text(`${w} type`, m.type, true);
-    text(`${w} name`, m.name, false);
-    if ("position_id" in m) posRef(legacyPos, w, m.position_id);
-    if (!range(`${w} channel`, m.channel, 0, 199, true)) return;
-    const chans = moduleChannels({ channel: m.channel as number, type: String(m.type) });
-    const last = chans[chans.length - 1];
-    if (last > 199) return errors.push(`${w}: a 36M there would need channel ${last} for bank B (0-199).`);
-    for (const c of chans) {
-      const o = modCh.get(c);
-      if (o) errors.push(`${w}: channel ${c} is already covered by the ${String(o.type)} on channel ${String(o.channel)}.`);
-      else modCh.set(c, m);
-    }
-  });
+  const moduleList = (scope: string, raw: unknown[]): Map<number, Obj> => {
+    const modCh = new Map<number, Obj>();
+    raw.forEach((m, i) => {
+      if (!isObj(m)) return errors.push(`${scope}Module ${i + 1}: not an object.`);
+      const w = `${scope}${isInt(m.channel) ? `Module on channel ${m.channel}` : `Module ${i + 1}`}`;
+      if (typeof m.type !== "string" || !m.type) errors.push(`${w}: type missing or empty.`);
+      else text(`${w} type`, m.type, true);
+      text(`${w} name`, m.name, false);
+      if ("position_id" in m) posRef(legacyPos, w, m.position_id);
+      if (!range(`${w} channel`, m.channel, 0, 199, true)) return;
+      const chans = moduleChannels({ channel: m.channel as number, type: String(m.type) });
+      const last = chans[chans.length - 1];
+      if (last > 199) return errors.push(`${w}: a 36M there would need channel ${last} for bank B (0-199).`);
+      for (const c of chans) {
+        const o = modCh.get(c);
+        if (o) errors.push(`${w}: channel ${c} is already covered by the ${String(o.type)} on channel ${String(o.channel)}.`);
+        else modCh.set(c, m);
+      }
+    });
+    return modCh;
+  };
+  const modCh = moduleList("", modules);
+  // channels any show plans for itself count as planned
+  for (const sh of list("shows"))
+    if (isObj(sh) && Array.isArray(sh.modules))
+      for (const m of sh.modules) if (isObj(m) && isInt(m.channel)) moduleChannels({ channel: m.channel as number, type: String(m.type) }).forEach((c) => modCh.set(c, m));
   const unplanned = new Map<number, string>();
   const planned = (where: string, ch: number) => {
     if (modules.length && !modCh.has(ch) && !unplanned.has(ch)) unplanned.set(ch, where);
@@ -414,6 +429,11 @@ export function validateLibrary(lib: unknown): Validation {
     // the show's own cue map; events resolve against it (or the legacy global one if the show has none)
     const scope = `${w}: `;
     const posIds = "positions" in sh ? positionsOf(scope, sh.positions) : legacyPos;
+    if ("modules" in sh) {
+      if (!Array.isArray(sh.modules)) errors.push(`${scope}modules: not a list.`);
+      else moduleList(scope, sh.modules);
+    }
+    const mine = Array.isArray(sh.modules) ? sh.modules : modules;
     if ("module_positions" in sh) {
       if (!Array.isArray(sh.module_positions)) errors.push(`${scope}module_positions: not a list.`);
       else {
@@ -424,7 +444,7 @@ export function validateLibrary(lib: unknown): Validation {
           if (!range(`${wm} channel`, m.channel, 0, 199, true)) return;
           if (seen.has(m.channel as number)) errors.push(`${wm}: channel ${String(m.channel)} is placed twice.`);
           seen.add(m.channel as number);
-          if (modules.length && !modules.some((x) => isObj(x) && x.channel === m.channel)) warnings.push(`${wm}: no planned module on channel ${String(m.channel)}.`);
+          if (mine.length && !mine.some((x) => isObj(x) && x.channel === m.channel)) warnings.push(`${wm}: no planned module on channel ${String(m.channel)}.`);
           posRef(posIds, wm, m.position_id);
         });
       }
@@ -445,7 +465,21 @@ export function validateLibrary(lib: unknown): Validation {
           const key = `${String(m.channel)}/${String(m.rack_id)}`;
           if (seen.has(key)) errors.push(`${wm}: channel ${String(m.channel)} is placed twice at rack "${racks.get(m.rack_id as string)?.name ?? String(m.rack_id)}".`);
           seen.add(key);
-          if (modules.length && !modules.some((x) => isObj(x) && x.channel === m.channel)) warnings.push(`${wm}: no planned module on channel ${String(m.channel)}.`);
+          if (mine.length && !mine.some((x) => isObj(x) && x.channel === m.channel)) warnings.push(`${wm}: no planned module on channel ${String(m.channel)}.`);
+        });
+      }
+    }
+    if ("rack_angles" in sh) {
+      if (!Array.isArray(sh.rack_angles)) errors.push(`${scope}rack_angles: not a list.`);
+      else {
+        const seen = new Set<string>();
+        sh.rack_angles.forEach((a: unknown, k: number) => {
+          const wa = `${scope}rack angle ${k + 1}`;
+          if (!isObj(a)) return errors.push(`${wa}: not an object.`);
+          angles(wa, a);
+          if (!rackRef(wa, a.rack_id)) return;
+          if (seen.has(a.rack_id)) errors.push(`${wa}: rack "${racks.get(a.rack_id)?.name ?? a.rack_id}" is listed twice.`);
+          seen.add(a.rack_id);
         });
       }
     }

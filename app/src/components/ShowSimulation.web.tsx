@@ -15,6 +15,8 @@ export interface ShowSimulationProps {
   timeCs: number;
   /** True while the show clock runs: the picture moves on smoothly between timeCs updates. */
   playing: boolean;
+  /** Playback speed (default 1: real time). */
+  rate?: number;
   /** Firework names at the ground when they fire (default on). */
   labels?: boolean;
   /** How far past the last timeCs to run on if updates stop, cs (default 100). */
@@ -22,7 +24,7 @@ export interface ShowSimulationProps {
   style?: StyleProp<ViewStyle>;
 }
 
-export default function ShowSimulation({ effects, timeCs, playing, labels = true, maxAheadCs = 100, style }: ShowSimulationProps) {
+export default function ShowSimulation({ effects, timeCs, playing, rate = 1, labels = true, maxAheadCs = 100, style }: ShowSimulationProps) {
   const canvas = useRef<HTMLCanvasElement | null>(null);
   const player = useRef<SimPlayer | null>(null);
   const [size, setSize] = useState<{ w: number; h: number } | null>(null);
@@ -41,7 +43,7 @@ export default function ShowSimulation({ effects, timeCs, playing, labels = true
   }, [size]);
   useEffect(() => player.current?.setEffects(effects), [effects]);
   useEffect(() => player.current?.setOptions({ labels, maxAheadCs }), [labels, maxAheadCs]);
-  useEffect(() => player.current?.setClock(timeCs, playing), [timeCs, playing]);
+  useEffect(() => player.current?.setClock(timeCs, playing, rate), [timeCs, playing, rate]);
 
   const onLayout = (e: LayoutChangeEvent) => {
     const { width, height } = e.nativeEvent.layout;

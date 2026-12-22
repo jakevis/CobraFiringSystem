@@ -99,7 +99,8 @@ JSON: double quotes, no comments, no trailing commas.
 
 ### Shared parts and each show's cue map
 
-`stock`, `racks`, `ematches`, `modules`, `scenes` and `shows` are shared by every show. The
+`stock`, `racks`, `ematches`, `scenes` and `shows` are shared by every show. `modules` go into the
+show the import is for (name it in "show"). The
 **cue map** belongs to one show: its `inventory` (which firework is on
 which cue), its `positions`, and where each module stands (a module's
 `position_id`). Two shows can load different fireworks on the same cue.
@@ -252,7 +253,11 @@ no stock. Never add or change `archived`, `fired`, `fired_pieces` or
 required. The rest only when the person measured it, never guessed:
 `spacing_m` (centre of one tube to the centre of the next, metres),
 `spacing_depth_m` (front to back, only if it differs), `height_m` (ground to
-the top of the tubes). `first_tube` (`front-left`, `front-right`,
+the top of the tubes). `lean_deg` (-45 to 45, plus is right seen from the
+front) and `fan_deg` (0-45, how far the end tubes lean outwards) only when the
+person says the tubes are angled. Angled in one show only: that show's
+`rack_angles`, `[{"rack_id": "rack-a", "fan_deg": 20}]` (replaces both of the
+rack's angles there; no angle given means straight up). `first_tube` (`front-left`, `front-right`,
 `back-left`, `back-right`) and `numbering` (`rows` or `columns`) only when
 tube 1 is not front left with the numbers running along the rows. Keep
 names short ("A"): tubes are called A1, A2 and so on.

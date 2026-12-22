@@ -61,7 +61,8 @@ export interface ImportDoc {
 }
 
 /** Whether the import carries a cue map (inventory, positions or module positions), so it needs a show. */
-export function needsShow(doc: ImportDoc): boolean {
+export function needsShow(doc: ImportDoc, lib?: Library): boolean {
+  if (doc.sections.modules && (doc.show || lib?.shows.some((s) => s.modules))) return true; // modules for one show
   return !!(doc.sections.inventory || doc.sections.positions || doc.sections.modules?.some((m) => "position_id" in m));
 }
 
@@ -275,8 +276,8 @@ export function applyImport(lib: Library, doc: ImportDoc, mode: ImportMode, show
     const pasted0 = doc.sections[section];
     if (!pasted0) continue;
     let pasted = pasted0;
-    const perShow = section === "positions" || section === "inventory";
-    if (perShow || (section === "modules" && needsShow(doc))) {
+    let perShow = section === "positions" || section === "inventory";
+    if (perShow || (section === "modules" && needsShow(doc, next))) {
       if (!target) {
         const r = importShow(next, doc, showChoice);
         if ("error" in r) {
@@ -287,7 +288,8 @@ export function applyImport(lib: Library, doc: ImportDoc, mode: ImportMode, show
         if (r.created) next = { ...next, shows: [...next.shows, r.show] };
       }
     }
-    // Planned modules are shared; their positions go into the target show.
+    // Modules for a show go into its own list, so no other show changes (with one show the library's list is that show's).
+    if (section === "modules" && target && (showById(next, target.id)?.modules || next.shows.length > 1)) perShow = true;
     let placed: Obj[] = [];
     if (section === "modules") {
       placed = pasted.filter((m) => "position_id" in m);
@@ -307,7 +309,7 @@ export function applyImport(lib: Library, doc: ImportDoc, mode: ImportMode, show
         const o = old.get(idOf(x));
         if (!o) return x;
         const keep: Obj = {};
-        for (const k of ["inventory", "positions", "module_positions", "rack_modules", "wire_slack_m", "rack_gap_m"]) if (k in o && !(k in x)) keep[k] = o[k];
+        for (const k of ["inventory", "positions", "module_positions", "modules", "rack_modules", "rack_angles", "wire_slack_m", "rack_gap_m"]) if (k in o && !(k in x)) keep[k] = o[k];
         return { ...keep, ...x };
       });
     }

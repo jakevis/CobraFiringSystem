@@ -8,8 +8,9 @@ import { parseShort, shortText, wireText } from "../src/lib/units";
 import { showCsv } from "../src/library/csv";
 import { applyExportFile, exportLibrary, exportShow, exportText, ExportFile, readExport } from "../src/library/exportDoc";
 import { applyImport, findImport } from "../src/library/importDoc";
-import { editShow, emptyLibrary, InventoryItem, Library, newShow, parseLibrary, Rack, setShow, showById, stockUsageByShow } from "../src/library/model";
+import { editShow, emptyLibrary, InventoryItem, Library, newShow, parseLibrary, Rack, setShow, showById, showView, stockUsageByShow } from "../src/library/model";
 import {
+  anglesText,
   applyFill,
   assignWires,
   clearTubes,
@@ -30,7 +31,11 @@ import {
   rackUses,
   readLabel,
   removeRack,
+  clearRackSpot,
+  rackAngles,
   setRackSpot,
+  setShowRackAngles,
+  tubeLean,
   sideOptions,
   tubePlace,
   tubesText,
@@ -38,6 +43,7 @@ import {
   wirePlan,
 } from "../src/library/racks";
 import { describeKey, differingKeys, itemKeys, rebase, stableStringify } from "../src/library/sync";
+import { cueLeans } from "../src/sim/effects";
 import { validateLibrary } from "../src/library/validate";
 
 let pass = 0;
@@ -236,7 +242,34 @@ check("plan: texts", [countsText(plan.counts), cueWireText(plan, showById(loaded
   check("shared: front of A, from B", near(need(at("front", 0.1, 0.4)), Math.hypot(width / 2 + 0.4 + b1.x, b1.y + 0.1)), true);
   check("shared: between the racks", near(need(at("right", 0.2, 0.4)), Math.hypot(0.2 + b1.x, (rb.rows * rackSpacing(ra).depth) / 2 - b1.y)), ra.rows === rb.rows);
   const toB = setRackSpot(setRackSpot(loaded, "x", "rack-a", 0, "front", 0.1), "x", "rack-b", 0, "left", 0.2);
-  check("shared: stands at one rack only", [showById(toB, "x")!.rack_modules, wirePlan(toB, "x").racks[0].modules[0].draw], [[{ rack_id: "rack-b", channel: 0, side: "left", gap_m: 0.2 }], "right"]);
+  const both = wirePlan(toB, "x");
+  check("between racks: a place at each", [showById(toB, "x")!.rack_modules, both.racks.map((r) => [r.modules[0].home.name, r.modules[0].draw]), both.shared], [
+    [{ rack_id: "rack-a", channel: 0, side: "front", gap_m: 0.1 }, { rack_id: "rack-b", channel: 0, side: "left", gap_m: 0.2 }],
+    [["A", "front"], ["B", "left"]],
+    false,
+  ]);
+  check("between racks: each rack's wires go to its own side", near(need(both), Math.hypot(0.2 + b1.x, (rb.rows * rackSpacing(rb).depth) / 2 - b1.y)), true);
+  const onlyB = wirePlan(clearRackSpot(toB, "x", "rack-a", 0), "x");
+  check("between racks: taken away from one, it serves it from the other", [onlyB.racks[0].modules[0].home.name, onlyB.racks[0].modules[0].draw, onlyB.shared], ["B", "right", true]);
+  {
+    const two: Library = { ...loaded, shows: [...loaded.shows, { ...showById(loaded, "x")!, id: "y", name: "Y" }], racks: loaded.racks!.map((r) => (r.id === "rack-a" ? { ...r, fan_deg: 20 } : r)) };
+    const set = setShowRackAngles(two, "x", "rack-a", { lean: 0, fan: 0 });
+    const a = set.racks!.find((r) => r.id === "rack-a")!;
+    const of = (l: Library, id: string) => rackAngles(a, showView(l, id));
+    check("show angle: vertical in one show, a fan in the other", [of(set, "x"), of(set, "y")], [{ lean: 0, fan: 0, own: true }, { lean: 0, fan: 20, own: false }]);
+    check("show angle: seen by the preview", [cueLeans(showView(set, "x"), 0, 1), cueLeans(showView(set, "y"), 0, 1)].map((l) => l.some((d) => d !== 0)), [false, true]);
+    check("show angle: an edit of the show keeps it and leaks nothing", stableStringify(editShow(set, "x", (v) => v)), stableStringify(set));
+    check("show angle: back to the rack's own", of(setShowRackAngles(set, "x", "rack-a", null), "x"), { lean: 0, fan: 20, own: false });
+    check("show angle: one item to sync", differingKeys(two, set), ["rang:x/rack-a"]);
+    check("show angle: copied to a new show, gone with the rack", [newShow(set, "Z", "x").rack_angles, removeRack(set, "rack-a").shows[0].rack_angles], [[{ rack_id: "rack-a" }], []]);
+    check("show angle: valid", validateLibrary(set).errors, []);
+    const bad = { ...set, shows: set.shows.map((s) => ({ ...s, rack_angles: [{ rack_id: "rack-a", fan_deg: 60 }, { rack_id: "rack-a" }] })) };
+    check("show angle: too big, or a rack twice", validateLibrary(bad).errors.length, 4);
+    check("angle in words", [{ lean: 0, fan: 0 }, { lean: -20, fan: 10 }].map(anglesText), ["Straight up", "Leans 20° left, fan 10°"]);
+  }
+  const r10 = { ...ra, rows: 1, cols: 3 };
+  check("tube angle: straight unless set", [1, 2, 3].map((t) => tubeLean(r10, t)), [0, 0, 0]);
+  check("tube angle: fan and lean", [1, 2, 3].map((t) => tubeLean({ ...r10, fan_deg: 20, lean_deg: 5 }, t)), [-15, 5, 25]);
 }
 {
   // a smaller rack keeps the numbers and flags what no longer fits
@@ -286,6 +319,8 @@ const errors: [string, (x: Loose) => void, RegExp][] = [
   ["tube 0", (x) => (x.shows[0].inventory[0].tubes = [T("rack-a", 0)]), /whole number 1/],
   ["tube without a rack", (x) => (x.shows[0].inventory[0].tubes = [{ tube: 1 }]), /rack_id/],
   ["side", (x) => (x.shows[0].rack_modules[0].side = "top"), /side/],
+  ["lean", (x) => (x.racks[0].lean_deg = 60), /lean_deg/],
+  ["fan", (x) => (x.racks[0].fan_deg = -5), /fan_deg/],
   ["gap", (x) => (x.shows[0].rack_modules[0].gap_m = -1), /gap_m/],
   ["rack module twice", (x) => x.shows[0].rack_modules.push({ rack_id: "rack-a", channel: 0 }), /placed twice/],
   ["rack gap", (x) => ((x.shows[0] as Record<string, unknown>).rack_gap_m = -1), /rack_gap_m/],

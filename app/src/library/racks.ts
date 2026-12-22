@@ -20,6 +20,7 @@ import {
   moduleAt,
   moduleChannels,
   Rack,
+  RackAngle,
   RACK_CORNERS,
   RACK_MAX,
   RACK_SIDES,
@@ -121,6 +122,7 @@ export function removeRack(lib: Library, rackId: string): Library {
       if (s.inventory?.some((i) => cueTubes(i).some((t) => t.rack_id === rackId)))
         next.inventory = s.inventory.map((i) => withTubes(i, cueTubes(i).filter((t) => t.rack_id !== rackId)));
       if (s.rack_modules?.some((m) => m.rack_id === rackId)) next.rack_modules = s.rack_modules.filter((m) => m.rack_id !== rackId);
+      if (s.rack_angles?.some((m) => m.rack_id === rackId)) next.rack_angles = s.rack_angles.filter((m) => m.rack_id !== rackId);
       return next;
     }),
   };
@@ -213,14 +215,59 @@ export function setRackSpot(lib: Library, showId: string, rackId: string, channe
   const list = show.rack_modules ?? [];
   const same = (m: RackModule) => m.rack_id === rackId && m.channel === channel;
   const entry: RackModule = { ...(list.find(same) ?? {}), rack_id: rackId, channel, side, gap_m: gap };
-  // a module stands at one rack only
-  const rest = list.filter((m) => same(m) || m.channel !== channel);
-  return setShow(lib, { ...show, rack_modules: rest.some(same) ? rest.map((m) => (same(m) ? entry : m)) : [...rest, entry] });
+  // a module between two racks has a place at each (the front of one, the back of the other): the others stay
+  return setShow(lib, { ...show, rack_modules: list.some(same) ? list.map((m) => (same(m) ? entry : m)) : [...list, entry] });
+}
+
+/** The module no longer stands at this rack. */
+export function clearRackSpot(lib: Library, showId: string, rackId: string, channel: number): Library {
+  const show = showById(lib, showId);
+  if (!show?.rack_modules) return lib;
+  return setShow(lib, { ...show, rack_modules: show.rack_modules.filter((m) => m.rack_id !== rackId || m.channel !== channel) });
+}
+
+/** Angles of a rack, degrees. */
+export interface Angles {
+  lean: number;
+  fan: number;
+}
+const degrees = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+const anglesOf = (x: Rack | RackAngle): Angles => ({ lean: degrees(x.lean_deg), fan: degrees(x.fan_deg) });
+
+/** A rack's angles in a show (or show view): the show's own, else the rack's. */
+export function rackAngles(r: Rack, show: { rack_angles?: RackAngle[] } | null | undefined): Angles & { own: boolean } {
+  const own = show?.rack_angles?.find((a) => a.rack_id === r.id);
+  return { ...anglesOf(own ?? r), own: !!own };
+}
+
+/** Sets a rack's angles in one show; null: back to the rack's own. */
+export function setShowRackAngles(lib: Library, showId: string, rackId: string, angles: Angles | null): Library {
+  const show = showById(lib, showId);
+  if (!show || (!angles && !show.rack_angles)) return lib;
+  const rest = (show.rack_angles ?? []).filter((a) => a.rack_id !== rackId);
+  if (!angles) return setShow(lib, { ...show, rack_angles: rest });
+  const entry: RackAngle = { rack_id: rackId, ...(angles.lean ? { lean_deg: angles.lean } : {}), ...(angles.fan ? { fan_deg: angles.fan } : {}) };
+  return setShow(lib, { ...show, rack_angles: [...rest, entry] });
+}
+
+/** "Straight up", "Leans 20° left, fan 10°". */
+export function anglesText(a: Angles): string {
+  const parts = [...(a.lean ? [`leans ${Math.abs(a.lean)}° ${a.lean < 0 ? "left" : "right"}`] : []), ...(a.fan ? [`fan ${a.fan}°`] : [])];
+  const text = parts.join(", ") || "straight up";
+  return text[0].toUpperCase() + text.slice(1);
+}
+
+/** The angle a tube leans sideways, degrees from straight up (negative: to the left, seen from the front). */
+export function tubeLean(r: Rack, tube: number, angles: Angles = anglesOf(r)): number {
+  const p = tubePlace(r, tube);
+  if (!p) return 0;
+  const out = dim(r.cols) > 1 ? (2 * p.col) / (dim(r.cols) - 1) - 1 : 0;
+  return Math.min(80, Math.max(-80, angles.lean + angles.fan * out));
 }
 
 export const showRackGap = (show: Show | null) => (from0(show?.rack_gap_m) ? show.rack_gap_m : DEFAULT_RACK_GAP_M);
 
-/** The rack a module stands at: of those with a recorded place (else of all it serves), the one with most of its tubes. */
+/** The rack a module serves the racks it has no place at from: of those with a recorded place (else of all it serves), the one with most of its tubes. */
 function homeRack(show: Show | null, channel: number, tubes: Map<string, number>): string {
   const placed = (show?.rack_modules ?? []).filter((m) => m.channel === channel && tubes.has(m.rack_id)).map((m) => m.rack_id);
   const from = placed.length ? placed : [...tubes.keys()];
@@ -369,7 +416,7 @@ export interface WirePlan {
   shortest: number;
   slack: number;
   rackGap: number;
-  /** A module serves more than one rack, so the space between racks counts. */
+  /** A module serves a rack it has no place at, so the space between racks counts. */
   shared: boolean;
 }
 
@@ -443,19 +490,19 @@ export function wirePlan(lib: Library, showId: string | null): WirePlan {
   const rackGap = showRackGap(show);
   const row = rackRow((lib.racks ?? []).filter((r) => all.some((t) => t.rack.id === r.id)), rackGap);
   const homes = new Map<number, Rack>();
-  let shared = false;
   for (const channel of new Set(all.map((t) => t.module))) {
     const per = new Map<string, number>();
     for (const t of all) if (t.module === channel) per.set(t.rack.id, (per.get(t.rack.id) ?? 0) + 1);
-    if (per.size > 1) shared = true;
     homes.set(channel, rackById(lib, homeRack(show, channel, per))!);
   }
   for (const t of all) {
-    t.home = homes.get(t.module)!;
+    const here = (show?.rack_modules ?? []).some((m) => m.channel === t.module && m.rack_id === t.rack.id);
+    t.home = here ? t.rack : homes.get(t.module)!;
     t.homeX = row.get(t.home.id)! - row.get(t.rack.id)!;
     const spot = rackSpot(show, t.home.id, t.module);
     t.need = neededLength(t.rack, t.tube, spot.side, spot.gap, slack, t.home, t.homeX);
   }
+  const shared = all.some((t) => t.home.id !== t.rack.id);
   const wires = assignWires(
     all.map((t) => t.need),
     lengths,
@@ -507,9 +554,12 @@ export function wirePlan(lib: Library, showId: string | null): WirePlan {
   };
 }
 
-/** For each side of its rack (`rackId`) the module could be on: how many of its tubes, in every rack, need more than the shortest match, and the longest wire. */
+/** For each side of its rack (`rackId`) the module could be on: how many of the tubes wired to it there need more than the shortest match, and the longest wire. */
 export function sideOptions(plan: WirePlan, rackId: string, channel: number, gap: number): { side: RackSide; longer: number; longest: number }[] {
-  const mine = plan.racks.flatMap((r) => r.loaded).filter((t) => t.module === channel && t.home.id === rackId);
+  const all = plan.racks.flatMap((r) => r.loaded).filter((t) => t.module === channel);
+  const home = all.filter((t) => t.home.id === rackId);
+  // not standing there yet: that rack's own shells, as if it did
+  const mine = home.length ? home : all.filter((t) => t.rack.id === rackId).map((t) => ({ ...t, home: t.rack, homeX: 0 }));
   return RACK_SIDES.map((side) => {
     const needs = mine.map((t) => neededLength(t.rack, t.tube, side, gap, plan.slack, t.home, t.homeX));
     return { side, longer: needs.filter((n) => n > plan.shortest + EPS).length, longest: Math.max(0, ...needs) };

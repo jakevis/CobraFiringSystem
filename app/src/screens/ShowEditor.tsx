@@ -32,8 +32,10 @@ import { useLibrary } from "../hooks/useLibrary";
 import { useNow } from "../hooks/useNow";
 import { showCheck, textProblem, triggerKey } from "../library/checks";
 import { showCsv, showScenes } from "../library/csv";
-import { freeTriggerButton, isArchived, newId, removeShow, Scene, sceneLengthCs, setScene, setShow, Show, showView, triggerLabel } from "../library/model";
+import { openShowForCues } from "../hooks/useCueShow";
+import { freeTriggerButton, isArchived, newId, removeShow, Scene, sceneLengthCs, scenesActiveFirst, setScene, setShow, Show, showView, triggerLabel } from "../library/model";
 import { sceneKey, showKey } from "../library/sync";
+import { deleteShowAndScenes, scenesOnlyIn } from "../library/exportDoc";
 import type { LibraryStackParamList } from "../navigation/LibraryStack";
 import type { RootTabParamList } from "../navigation/RootTabs";
 import { advanceRestart, MANUAL_OLD_FIRMWARE, RemoteRestart, sendRoute, utf8Bytes } from "../lib/remoteRestart";
@@ -387,17 +389,20 @@ export function ShowEditorPanel({
     update({ scene_ids: ids });
   };
   const check = showCheck(lib, show);
+  const onlyHere = scenesOnlyIn(lib, show.id);
   const triggerCount = new Map<string, number>();
   for (const s of showScenes(lib, show)) triggerCount.set(triggerKey(s), (triggerCount.get(triggerKey(s)) ?? 0) + 1);
-  const notIn = lib.scenes.filter((s) => !show.scene_ids.includes(s.id));
+  const notIn = scenesActiveFirst(lib).active.filter((s) => !show.scene_ids.includes(s.id));
   const cueMap = showView(lib, show.id).inventory;
   const wiredCount = cueMap.filter((i) => i.wired === true).length;
   // The cue map and Wire up work on the picked show: pick this one, then go there.
   const openCues = () => {
+    openShowForCues(show);
     updateSettings({ cueShowId: show.id });
     navigation.navigate("Library", { screen: "LibraryHome", params: { tab: "Cues" } });
   };
   const openWireUp = () => {
+    openShowForCues(show);
     updateSettings({ cueShowId: show.id });
     navigation.navigate("Modules", { screen: "ModuleList", params: { view: "Wire up" } });
   };
@@ -553,7 +558,11 @@ export function ShowEditorPanel({
         </SectionBlock>
       </Section>
       <ArchiveSection show={show} onGone={onGone} />
-      <Section title="Delete" footer="Deletes the show and its cue map. Its scenes stay in the library. Tap, then tap again within 4 s.">
+      <Section title="Delete" footer={`Deletes the show and its cue map. ${
+          !isArchived(show) || !onlyHere.length
+            ? "Its scenes stay in the library."
+            : `Its ${onlyHere.length === 1 ? "scene goes" : `${onlyHere.length} scenes go`} with it. To keep a copy, export it first.`
+        } Tap, then tap again within 4 s.`}>
         <SectionBlock>
           <ConfirmButton
             label="Delete show"
@@ -561,7 +570,9 @@ export function ShowEditorPanel({
             icon="trash-outline"
             style={{ alignSelf: "flex-start" }}
             onConfirm={() => {
-              mutate([showKey(show.id)], (l) => removeShow(l, show.id));
+              // an archived show takes its own scenes along, else they would come back into the current lists
+              if (isArchived(show)) mutate([showKey(show.id), ...onlyHere.map((s) => sceneKey(s.id))], (l) => deleteShowAndScenes(l, show.id));
+              else mutate([showKey(show.id)], (l) => removeShow(l, show.id));
               onGone();
             }}
           />

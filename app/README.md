@@ -171,8 +171,9 @@ ARMED). STOP is never dimmed, including when the status is out of date.
   of reach) and while the show preview plays (`src/hooks/useKeepAwake.tsx`,
   expo-keep-awake; the web build uses the browser's wake lock where there
   is one).
-- **Library**: stock, shows, each show's cue map and scenes. Stock,
-  planned modules and scenes are shared; each show has its own cue map
+- **Library**: stock, shows, each show's cue map and scenes. Stock
+  and scenes are shared; each show has its own planned modules (the
+  library's list until they are changed in the show) and its own cue map
   (which firework is on which cue, the firing positions, where each module
   stands). The Cues part (and Wire up under Modules) works on one show,
   picked at its top (remembered on this device; with one show it is that

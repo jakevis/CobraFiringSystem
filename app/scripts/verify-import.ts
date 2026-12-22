@@ -303,6 +303,10 @@ check("migrated base: the cue map is the show's", [inv(lib).map((x) => x.id), li
   check("show: stock alone needs no show", [stockOnly.errors, stockOnly.show], [[], null]);
   const shows = applyImport(lib, doc({ shows: [{ id: "sh", name: "Evening 2", scene_ids: ["s1"] }] }), "replace");
   check("show: replacing shows keeps a kept show's cue map", [shows.errors, shows.lib.shows[0].name, inv(shows.lib).length], [[], "Evening 2", 3]);
+  const own: Library = { ...lib, shows: [{ ...lib.shows[0], modules: [{ channel: 0, type: "36M" }] }, { id: "other", name: "Other", scene_ids: [] }] };
+  const mdoc = doc({ modules: [{ channel: 4, type: "18M" }] });
+  const intoOwn = applyImport(own, mdoc, "add", lib.shows[0].id);
+  check("show: modules go into the picked show only", [needsShow(mdoc, own), needsShow(mdoc, lib), intoOwn.errors, intoOwn.lib.shows[0].modules?.map((m) => m.channel), intoOwn.lib.shows[1].modules, intoOwn.lib.modules], [true, false, [], [0, 4], undefined, own.modules]);
   const mods = applyImport(lib, doc({ positions: [{ id: "p", name: "Left", x_m: 0 }], modules: [{ channel: 0, position_id: "p" }] }), "add");
   check("show: module position goes into the show", [mods.errors, mods.lib.modules?.[0].position_id, mods.lib.shows[0].module_positions, mods.lib.shows[0].positions?.[0].id], [[], undefined, [{ channel: 0, position_id: "p" }], "p"]);
 }

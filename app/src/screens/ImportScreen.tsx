@@ -17,6 +17,7 @@ import { Platform, StyleSheet, Text, TextInput, View } from "react-native";
 import { ExportImportPanel } from "../components/ExportImport";
 import { ChipGrid, ConflictBanner, SaveState } from "../components/LibraryBits";
 import { droppedFile, pickTextFile, PickedFile } from "../lib/files";
+import { isArchived } from "../library/model";
 import { kbText, readExport } from "../library/exportDoc";
 import { Screen } from "../components/Screen";
 import { Button, Chip, Section, Tap } from "../components/ui";
@@ -145,7 +146,7 @@ export function ImportPanel({ onDone, onShows, pickAtOnce }: { onDone: (openStoc
   const [showChoice, setShowChoice] = useState<string | null>(null);
   const pick = showChoice && lib.shows.some((s) => s.id === showChoice) ? showChoice : null;
   const result = useMemo(() => (doc ? applyImport(lib, doc, mode, pick) : null), [lib, doc, mode, pick]);
-  const perShow = doc ? needsShow(doc) : false;
+  const perShow = doc ? needsShow(doc, lib) : false;
 
   const paste = async () => {
     setClipError(null);
@@ -290,7 +291,7 @@ export function ImportPanel({ onDone, onShows, pickAtOnce }: { onDone: (openStoc
                   <>
                     <Text style={styles.modeTitle}>Into the cue map of</Text>
                     <ChipGrid
-                      options={lib.shows.map((s) => s.id)}
+                      options={lib.shows.filter((s) => !isArchived(s) || s.id === (pick ?? result.show?.id)).map((s) => s.id)}
                       value={pick ?? result.show?.id ?? null}
                       onChange={setShowChoice}
                       label={(id) => lib.shows.find((s) => s.id === id)?.name ?? id}

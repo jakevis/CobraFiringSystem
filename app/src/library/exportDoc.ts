@@ -71,8 +71,9 @@ export function exportShow(lib: Library, showId: string, meta: ExportMeta): Obj 
   const stockIds = new Set((show.inventory ?? []).map((i) => i.stock_id).filter((x): x is string => typeof x === "string"));
   const stock = (lib.stock ?? []).filter((s) => stockIds.has(s.id));
   const chans = showChannels(lib, show);
-  const modules = (lib.modules ?? []).filter((m) => typeof m.channel === "number" && moduleChannels(m).some((c) => chans.has(c)));
-  const rackIds = new Set([...(show.inventory ?? []).flatMap((i) => cueTubes(i).map((t) => t.rack_id)), ...(show.rack_modules ?? []).map((m) => m.rack_id)]);
+  // a show with its own module list carries it
+  const modules = (show.modules ? [] : (lib.modules ?? [])).filter((m) => typeof m.channel === "number" && moduleChannels(m).some((c) => chans.has(c)));
+  const rackIds = new Set([...(show.inventory ?? []).flatMap((i) => cueTubes(i).map((t) => t.rack_id)), ...(show.rack_modules ?? []).map((m) => m.rack_id), ...(show.rack_angles ?? []).map((a) => a.rack_id)]);
   const racks = (lib.racks ?? []).filter((r) => rackIds.has(r.id));
   return clone({ ...header("show", meta), show_name: show.name, v: 1, stock, modules, ...(racks.length ? { racks } : {}), scenes, shows: [show], inventory: [] });
 }
@@ -440,6 +441,7 @@ export function applyExportFile(lib0: Library, file: ExportFile, replace: Readon
         return cueTubes(n).length ? { ...n, tubes: cueTubes(n).map(rackTo) } : n;
       });
     if (Array.isArray(sh0.rack_modules)) sh.rack_modules = sh0.rack_modules.map(rackTo);
+    if (Array.isArray(sh0.rack_angles)) sh.rack_angles = sh0.rack_angles.map(rackTo);
     place("shows", sh, "sh", null);
   }
 

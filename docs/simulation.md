@@ -88,7 +88,9 @@ is guessed from the event's note, and the preview says so.
      a 4 m fountain is still visible and a 90 m shell fits.
    - Burst radius = 0.38 × break height (on screen), smaller for cake shots
      (0.8×) and reports (0.5×). On narrow screens bursts shrink so they fit
-     across, and bursts near an edge are nudged in.
+     across, and the field is drawn in a little so bursts at the ends fit. Shots go
+     straight up unless it is a fan cake or the rack has an angle
+     (`lean_deg`, `fan_deg`, or the show's own in `rack_angles`).
 6. **Duration and shots**: inventory `duration_s`, else stock `duration_s`,
    else "45 sec" / "20 Second" in the name. Shots: stock `shots`, else
    "25-shot", "100 Shot", "10 Ball"; "single shot" = 1.

@@ -23,6 +23,7 @@ import { useNow } from "../hooks/useNow";
 import { useScriptPreview } from "../hooks/useScriptPreview";
 import { useScripts } from "../hooks/useScripts";
 import { showScenes } from "../library/csv";
+import { showLabel, showsActiveFirst } from "../library/model";
 import { matchingShow } from "../library/remoteCheck";
 import { showPause } from "../lib/bridgeState";
 import { STALE_MS } from "../lib/safety";
@@ -112,13 +113,14 @@ export default function ScriptsScreen({ navigation }: Props) {
   }
 
   // Which library show the remote holds, if any (the same check as "Check the remote" after a send).
-  const candidates = lib.shows.map((show) => ({ show, scenes: showScenes(lib, show) })).filter((c) => c.scenes.length > 0);
+  const { active, archived } = showsActiveFirst(lib);
+  const candidates = [...active, ...archived].map((show) => ({ show, scenes: showScenes(lib, show) })).filter((c) => c.scenes.length > 0);
   const matched = candidates.length ? matchingShow(candidates, list) : null;
   const libraryLine = candidates.length ? (
-    <View style={styles.match} accessible accessibilityLabel={matched ? `Matches the show ${matched.show.name}` : "Differs from every show in the library"}>
+    <View style={styles.match} accessible accessibilityLabel={matched ? `Matches the show ${showLabel(matched.show)}` : "Differs from every show in the library"}>
       <Ionicons name={matched ? "checkmark-circle" : "alert-circle-outline"} size={20} color={matched ? COLORS.continuityText : COLORS.text2} />
       <Text style={[styles.matchText, matched && { color: COLORS.continuityText }]} numberOfLines={2}>
-        {matched ? `Matches ${matched.show.name}` : "Differs from every show in the library"}
+        {matched ? `Matches ${showLabel(matched.show)}` : "Differs from every show in the library"}
       </Text>
     </View>
   ) : null;

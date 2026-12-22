@@ -70,8 +70,9 @@ Every response carries `Access-Control-Allow-Origin: *` and
                          "tubes":[{"rack_id":"rack-a","tube":1}]}]}]}
 ```
 
-**Shared and per show.** `stock`, `modules`, `racks`, `ematches`,
-`scenes` and the show list are shared. Each show has its own **cue map**: its `inventory` (which
+**Shared and per show.** `stock`, `racks`, `ematches`, `scenes` and the
+show list are shared. The top-level `modules` are used by every show
+without a `modules` list of its own. Each show has its own **cue map**: its `inventory` (which
 firework is on which cue), its `positions`, and `module_positions` (where
 each planned module stands in that show). So two shows can load different
 fireworks on the same cue, or set the same module up in different places.
@@ -139,6 +140,10 @@ device.
   is how the real hardware presents it (docs/protocol/verified.md); an
   `18M` or any other type covers one channel. Modules must not overlap (no
   channel covered twice), so a `36M` cannot sit on channel 199.
+- A show's `modules` (optional): that show's own planned modules, same
+  shape and rules. The app writes it the first time modules are changed in
+  a show; other shows and the top-level list stay as they are. An empty
+  list means no modules. Absent: the show uses the top-level `modules`.
 - A show's `module_positions` (optional): `{"channel":N,"position_id":"str"}`,
   at most one per channel: the position (in that show) of the planned
   module on that channel.
@@ -150,15 +155,23 @@ device.
   is at: front-left, front-right, back-left, back-right; absent means
   front-left); `numbering` (`rows`: numbers run along a row, then the next
   row; `columns`: along the depth, then the next column; absent means
-  rows); `notes`. An absent length has not been measured.
+  rows); `lean_deg` (-45 to 45: the whole rack leans sideways, plus is
+  right seen from the front) and `fan_deg` (0-45: the end tubes lean
+  outwards by this much, the middle ones stay straight), both for the
+  preview, absent means straight up; `notes`. An absent length has not been measured.
 - `ematches` (optional): the e-matches owned: `length_m` (above 0, each
   length once) and `count` (a whole number 0 or more; absent means plenty).
+- A show's `rack_angles` (optional): racks angled differently in that show:
+  `rack_id` (each rack once), `lean_deg` and `fan_deg` as on the rack. An
+  entry replaces both of the rack's own angles; an absent one is 0, so
+  `{"rack_id":"rack-a"}` is straight up in that show.
 - A show's `rack_modules` (optional): where a planned module stands beside
   a rack in that show: `rack_id`, `channel` (the module's first channel),
   `side` (front, left, right, back) and `gap_m` (0 or more, from the rack's
-  edge); at most one per rack and channel. A module that serves several
-  racks stands at one of them: the one with an entry (with several, the one
-  with most of its tubes). `rack_gap_m` (optional, 0 or more): space between
+  edge); at most one per rack and channel. A module between two
+  racks has an entry for each (the front of one, the back of the other). A
+  rack it serves without an entry reaches across to the one with an entry
+  (with several, the one with most of its tubes). `rack_gap_m` (optional, 0 or more): space between
   racks, which stand in a row in `racks` order, fronts in line. `wire_slack_m` (optional, 0 or
   more): spare wire allowed per e-match. See "Racks and wire".
 - A show's `inventory`: what is loaded on which cue in that show. `channel` 0-199, `cue` 1-18,
@@ -230,7 +243,7 @@ ASCII, an inventory `stock_id` that is not in the stock, a stock item with
 `used` above `qty x per_pack`, a `position_id` that is not a position, an
 inventory `variant` that is not one of its stock item's variants, a
 compound whose segment shots do not add up to its `shots`, effect words
-outside the lists, a rack id (in `tubes` or `rack_modules`) that is not in
+outside the lists, a rack id (in `tubes`, `rack_modules` or `rack_angles`) that is not in
 `racks`, a tube the rack does not have (a rack made smaller keeps the
 tubes assigned, so they can be fixed), a number of tubes that is not the
 cue's `qty`, two racks with one name, and a `rack_modules` channel that is
@@ -312,7 +325,10 @@ The person chooses one of two ways to apply it.
   an imported entry is removed (the imported one takes the cue). Doing this
   after the updates means two imported entries that swap cues do not
   remove each other.
-- `modules` are matched by `channel`, with the same update rule. Once all
+- `modules` are matched by `channel`, with the same update rule. In a
+  library with several shows, an import that is for a show (it has a
+  "show", a cue map or a `position_id`, or some show has its own modules)
+  changes only that show's modules. Once all
   are added or updated, any library module that is not in the import and
   covers a channel that an imported module covers is removed (a `36M`
   covers N and N+1). An imported `18M` on channel 0 that updates a `36M`

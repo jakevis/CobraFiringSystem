@@ -12,7 +12,7 @@ import { ModuleIcon } from "../components/icons";
 import { asOptInt, ChipGrid, Field, raw, Sheet } from "../components/LibraryBits";
 import { Button, ConfirmButton, EmptyState, IconButton, Section, SectionBlock, Tap } from "../components/ui";
 import { useBridge } from "../hooks/useBridge";
-import { useCueShow } from "../hooks/useCueShow";
+import { useCueShow, usePutArchivedAway } from "../hooks/useCueShow";
 import { ShowPicker } from "../components/ShowPicker";
 import { useUnits } from "../hooks/useUnits";
 import { channelInfos, plannedFromLive } from "../library/channels";
@@ -505,6 +505,7 @@ function ModuleSheet({ existing, onClose }: { existing: PlannedModule | null; on
 
 export default function CuesPanel() {
   const cs = useCueShow();
+  usePutArchivedAway();
   const { view: lib, mutateView: mutate } = cs;
   const { state } = useBridge();
   const infos = channelInfos(lib, state.status);
@@ -527,13 +528,13 @@ export default function CuesPanel() {
   return (
     <>
       <SectionBlock>
-        <ShowPicker cs={cs} what="cue map and firing positions" />
+        <ShowPicker cs={cs} what="modules, cue map and firing positions" />
       </SectionBlock>
       {cs.show ? <PositionsSection onEdit={(p) => setEditingPos({ p })} /> : null}
       <Section
         title={`Planned modules · ${planned.length}`}
         right={<Button label="Add" icon="add" size="sm" variant="plain" onPress={() => setAddingModule({ m: null })} accessibilityLabel="Plan a module" />}
-        footer={`Planned modules list their channels when you pick cues, even with the remote off. They are shared by every show; where each stands${cs.show && cs.shows.length > 1 ? ` (shown here for ${cs.show.name})` : ""} belongs to the show.`}
+        footer={`Planned modules list their channels when you pick cues, even with the remote off. ${cs.show ? ` Changes here are for ${cs.show.name} only.` : ""}`}
       >
         {fromLive.length ? (
           <SectionBlock>

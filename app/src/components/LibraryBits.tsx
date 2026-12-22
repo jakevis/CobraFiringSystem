@@ -10,7 +10,8 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import type { BridgeStatus } from "../api/status";
 import { channelInfos, liveContinuity } from "../library/channels";
-import { cueName, CUES_PER_CHANNEL, inventoryAt, Library } from "../library/model";
+import { cueName, CUES_PER_CHANNEL, inventoryAt, Library, RACK_ANGLE_MAX } from "../library/model";
+import type { Angles } from "../library/racks";
 import { describeKey, findItem } from "../library/sync";
 import { formatAge } from "../lib/format";
 import { useLibrary } from "../hooks/useLibrary";
@@ -553,3 +554,28 @@ const styles = StyleSheet.create({
   cueDur: { ...TYPE.caption, color: COLORS.text3 },
   used: { ...TYPE.caption, color: COLORS.warningText },
 });
+
+/** A rack's sideways angle and fan, 5 degrees a step. */
+export function AngleSteppers({ value, onChange }: { value: Angles; onChange: (v: Angles) => void }) {
+  const { lean, fan } = value;
+  return (
+    <>
+      <Stepper
+        label="Tube angle, sideways"
+        text={lean ? `${Math.abs(lean)}° ${lean < 0 ? "left" : "right"}` : "Straight up"}
+        canLess={lean > -RACK_ANGLE_MAX}
+        canMore={lean < RACK_ANGLE_MAX}
+        onStep={(d) => onChange({ fan, lean: Math.max(-RACK_ANGLE_MAX, Math.min(RACK_ANGLE_MAX, lean + 5 * d)) })}
+        hint="The whole rack leans, seen from the front."
+      />
+      <Stepper
+        label="Fan"
+        text={fan ? `${fan}° at the ends` : "None"}
+        canLess={fan > 0}
+        canMore={fan < RACK_ANGLE_MAX}
+        onStep={(d) => onChange({ lean, fan: Math.max(0, Math.min(RACK_ANGLE_MAX, fan + 5 * d)) })}
+        hint="The end tubes lean outwards, the middle ones stay straight."
+      />
+    </>
+  );
+}

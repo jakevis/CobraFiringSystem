@@ -18,7 +18,7 @@ import {
   scenesOnlyIn,
 } from "../src/library/exportDoc";
 import { findImport } from "../src/library/importDoc";
-import { archiveShow, Library, overText, parseLibrary, stockUsageByShow, unarchiveShow, leftText } from "../src/library/model";
+import { archiveShow, freeTriggerButton, scenesActiveFirst, showsWithScene, Library, overText, parseLibrary, stockUsageByShow, unarchiveShow, leftText } from "../src/library/model";
 import { stableStringify } from "../src/library/sync";
 import { validateLibrary } from "../src/library/validate";
 
@@ -126,6 +126,15 @@ check("archive: shell", shell(plain.lib), { units: 96, fired: 0, used: 30, left:
 check("archive: cake free", leftText(use(plain.lib, "cake")), "2 left");
 check("archive: valid", validateLibrary(plain.lib).errors, []);
 const back = unarchiveShow(plain.lib, "xmas");
+{
+  // archived shows take their own scenes with them, not the shared ones or those in no show
+  const sc = (id: string, trigger_button: number) => ({ id, name: id, trigger_channel: 7, trigger_button, return_channel: 0, events: [] });
+  const l: Library = { v: 1, inventory: [], scenes: [sc("old", 1), sc("both", 2), sc("loose", 3)], shows: [{ id: "a", name: "A", scene_ids: ["old", "both"], archived: true }, { id: "b", name: "B", scene_ids: ["both"] }] };
+  const f = scenesActiveFirst(l);
+  check("archived scenes: only those in no current show", [f.active.map((s) => s.id), f.archived.map((s) => s.id)], [["both", "loose"], ["old"]]);
+  check("archived scenes: the button is free again", freeTriggerButton(l, 7), 1);
+  check("scene's shows: current one first", showsWithScene(l, "both").map((s) => s.id), ["b", "a"]);
+}
 check("unarchive plain: as before", stableStringify(back.lib), stableStringify(base));
 
 // fire Christmas (36 shells of 96) and archive it as fired
