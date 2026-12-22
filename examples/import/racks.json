@@ -1,0 +1,18 @@
+{
+  "v": 1,
+  "kind": "cobra-library-import",
+  "source": "racks and loading plan",
+  "show": "evening",
+  "racks": [
+    { "id": "rack-a", "name": "A", "rows": 5, "cols": 10, "spacing_m": 0.08, "height_m": 0.35 },
+    { "id": "rack-b", "name": "B", "rows": 2, "cols": 4, "spacing_depth_m": 0.12, "first_tube": "back-right", "numbering": "columns", "notes": "borrowed" }
+  ],
+  "ematches": [
+    { "length_m": 1 },
+    { "length_m": 2, "count": 120 }
+  ],
+  "inventory": [
+    { "id": "c0-1", "channel": 0, "cue": 1, "name": "Four shells", "qty": 4,
+      "tubes": [{ "rack_id": "rack-a", "tube": 49 }, { "rack_id": "rack-a", "tube": 50 }, { "rack_id": "rack-b", "tube": 1 }, { "rack_id": "rack-b", "tube": 2 }] }
+  ]
+}

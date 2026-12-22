@@ -1,0 +1,18 @@
+{
+  "v": 1,
+  "kind": "cobra-library-import",
+  "show": "evening",
+  "racks": [
+    { "id": "rack-a", "name": "A", "rows": 0, "cols": 10 },
+    { "id": "rack-a", "name": "B, big", "rows": 5, "cols": 51, "spacing_m": 0, "height_m": "tall", "first_tube": "middle", "numbering": "zigzag" }
+  ],
+  "ematches": [
+    { "length_m": 0 },
+    { "length_m": 2, "count": -1 },
+    { "length_m": 2 }
+  ],
+  "inventory": [
+    { "id": "c0-1", "channel": 0, "cue": 1, "name": "Two shells", "qty": 2, "tubes": [{ "rack_id": "rack-a", "tube": 1 }, { "rack_id": "rack-a", "tube": 1 }] },
+    { "id": "c0-2", "channel": 0, "cue": 2, "name": "No tube", "tubes": [{ "rack_id": "rack-a", "tube": 0 }] }
+  ]
+}

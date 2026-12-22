@@ -1,5 +1,9 @@
 /**
- * Wire up: per channel (module), the cues in order with the firework that
+ * Wire up, three views of the picked show: the list (this file), the
+ * loading map (LoadingMap.tsx) and the racks and e-matches owned
+ * (RacksPanel.tsx).
+ *
+ * The list: per channel (module), the cues in order with the firework that
  * belongs on each, to work down at the rack. Tap a cue's row to tick it once
  * it is wired. With the module live, its continuity is shown per cue:
  * a ticked cue with no continuity is called out (and counted at the top), a
@@ -8,26 +12,37 @@
  * and scene events on an empty cue (tap one to open its scene).
  */
 import Ionicons from "@expo/vector-icons/Ionicons";
+import { useMemo } from "react";
 import { StyleSheet, Text, View } from "react-native";
 
-import { Chip, EmptyState, Section, Tap } from "../components/ui";
+import { Chip, EmptyState, Section, Segmented, Tap } from "../components/ui";
 import { useBridge } from "../hooks/useBridge";
 import { ShowPicker } from "../components/ShowPicker";
 import { useCueShow } from "../hooks/useCueShow";
 import { useLayout } from "../hooks/useLayout";
 import { useLibrary } from "../hooks/useLibrary";
+import { useUnits } from "../hooks/useUnits";
 import { channelInfos, liveContinuity } from "../library/channels";
 import { cueNote, eventsOnEmptyCues, unusedInventory } from "../library/checks";
 import { cueName, CUES_PER_CHANNEL, InventoryItem, inventoryAt, setInventoryItem } from "../library/model";
 import { showScenes } from "../library/csv";
+import { cueTubes, cueWireText, tubesText, wirePlan } from "../library/racks";
 import { COLORS, SPACE, TOUCH, TYPE } from "../theme";
+import LoadingMap from "./LoadingMap";
+import RacksPanel from "./RacksPanel";
 
-export default function WireUpPanel({ onOpenScene }: { onOpenScene: (id: string) => void }) {
+export const WIRE_VIEWS = ["List", "Loading map", "My racks"] as const;
+export type WireView = (typeof WIRE_VIEWS)[number];
+
+export default function WireUpPanel({ view, onView, onOpenScene }: { view: WireView; onView: (v: WireView) => void; onOpenScene: (id: string) => void }) {
   const cs = useCueShow();
   const { view: lib, mutateView: mutate } = cs;
   const { lib: full } = useLibrary();
   const { state } = useBridge();
   const { tablet } = useLayout();
+  const units = useUnits();
+  const showId = cs.show?.id ?? null;
+  const plan = useMemo(() => wirePlan(full, showId), [full, showId]);
   const scenes = cs.show ? showScenes(full, cs.show) : [];
   const infos = channelInfos(lib, state.status).filter((i) => i.planned || lib.inventory.some((x) => x.channel === i.channel) || i.live.length);
   const total = lib.inventory.length;
@@ -51,9 +66,24 @@ export default function WireUpPanel({ onOpenScene }: { onOpenScene: (id: string)
   const picker = (
     <View style={styles.summary}>
       <ShowPicker cs={cs} what="wiring list" />
+      <Segmented options={WIRE_VIEWS} value={view} onChange={onView} accessibilityLabel="Wire up view" compact={!tablet} />
     </View>
   );
+  if (view === "My racks")
+    return (
+      <>
+        {picker}
+        <RacksPanel />
+      </>
+    );
   if (!cs.show) return picker;
+  if (view === "Loading map")
+    return (
+      <>
+        {picker}
+        <LoadingMap key={cs.show.id} show={cs.show} plan={plan} onRacks={() => onView("My racks")} />
+      </>
+    );
   if (!infos.length) {
     return (
       <>
@@ -122,6 +152,8 @@ export default function WireUpPanel({ onOpenScene }: { onOpenScene: (id: string)
               const item = inventoryAt(lib, info.channel, n);
               const has = cont ? cont.has(n) : null;
               const isWired = item?.wired === true;
+              const tubes = item && cueTubes(item).length ? tubesText(full, cueTubes(item)) : null;
+              const wire = item && tubes ? cueWireText(plan, item, units) : "";
               const note = cueNote(item !== null, isWired, has);
               const dotColor = has ? COLORS.continuity : note?.tone === "danger" ? COLORS.armed : COLORS.surface3;
               const body = (
@@ -137,6 +169,12 @@ export default function WireUpPanel({ onOpenScene }: { onOpenScene: (id: string)
                       {item ? cueName(item) : "Nothing in the inventory"}
                       {item?.duration_s !== undefined ? <Text style={styles.meta}>  {item.duration_s} s</Text> : null}
                     </Text>
+                    {tubes ? (
+                      <Text style={styles.tubes} numberOfLines={2}>
+                        {tubes.includes(",") || tubes.includes("-") ? "Tubes" : "Tube"} {tubes}
+                        {wire ? <Text style={styles.wire}>  Wire {wire}</Text> : null}
+                      </Text>
+                    ) : null}
                     {item?.notes ? (
                       <Text style={styles.meta} numberOfLines={1}>
                         {item.notes}
@@ -152,7 +190,7 @@ export default function WireUpPanel({ onOpenScene }: { onOpenScene: (id: string)
                   ) : null}
                 </>
               );
-              const a11y = `Cue ${n}${item ? `, ${cueName(item)}` : ", nothing planned"}${has === null ? "" : has ? ", continuity" : ", no continuity"}${note ? `, ${note.text}` : ""}`;
+              const a11y = `Cue ${n}${item ? `, ${cueName(item)}` : ", nothing planned"}${has === null ? "" : has ? ", continuity" : ", no continuity"}${note ? `, ${note.text}` : ""}${tubes ? `, tubes ${tubes}` : ""}${wire ? `, wire ${wire}` : ""}`;
               // The whole row is the tick box.
               return item ? (
                 <Tap
@@ -216,7 +254,7 @@ export default function WireUpPanel({ onOpenScene }: { onOpenScene: (id: string)
 }
 
 const styles = StyleSheet.create({
-  summary: { gap: SPACE.xs },
+  summary: { gap: SPACE.sm },
   big: { ...TYPE.title, color: COLORS.text },
   bigBad: { ...TYPE.headline, color: COLORS.armedText },
   note: { ...TYPE.caption, color: COLORS.text3, fontWeight: "400" },
@@ -229,6 +267,8 @@ const styles = StyleSheet.create({
   name: { ...TYPE.body, color: COLORS.text, flexShrink: 1 },
   nameDone: { color: COLORS.text2 },
   meta: { ...TYPE.caption, color: COLORS.text3, fontWeight: "400" },
+  tubes: { ...TYPE.callout, color: COLORS.text2, ...TYPE.num },
+  wire: { color: COLORS.text, fontWeight: "700" },
   note2: { ...TYPE.caption },
   emptyText: { ...TYPE.callout, color: COLORS.text3 },
   cont: { flexDirection: "row", alignItems: "center", gap: 6, width: 64 },

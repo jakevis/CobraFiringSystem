@@ -14,7 +14,7 @@ import json
 import re
 import sys
 
-SECTIONS = ("stock", "positions", "modules", "inventory", "scenes", "shows")
+SECTIONS = ("stock", "racks", "ematches", "positions", "modules", "inventory", "scenes", "shows")
 REQUIRED = ("inventory", "scenes", "shows")      # in a whole library; an import may hold any subset
 IMPORT_KIND = "cobra-library-import"
 BUTTON_WORDS = ("STEP", "AUTO-FIRE")
@@ -28,6 +28,10 @@ BURST_ALIASES = {"brocade": "willow", "kamuro": "willow", "report": "salute"}
 RISING = ("none", "tail", "crackling tail", "whistle", "coconut tail")
 PATTERNS = ("straight", "fan", "zipper", "v")
 MAX_BREAKS = 3
+RACK_MAX = 50      # rows, and tubes in a row
+RACK_CORNERS = ("front-left", "front-right", "back-left", "back-right")
+RACK_NUMBERING = ("rows", "columns")
+RACK_SIDES = ("front", "left", "right", "back")
 SLUG = re.compile(r"^[a-z0-9]+(?:[-_.][a-z0-9]+)*$")
 DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -83,7 +87,7 @@ def cue_qty(entry):
 
 DEFAULT_SHOW_ID = "main"
 DEFAULT_SHOW_NAME = "Main show"
-CUE_MAP_KEYS = ("inventory", "positions", "module_positions")
+CUE_MAP_KEYS = ("inventory", "positions", "module_positions", "rack_modules")
 
 
 def migrate_cue_maps(lib):
@@ -294,7 +298,7 @@ def validate(lib, partial=False):
         for k in REQUIRED:
             if not isinstance(lib.get(k), list):
                 errs.append(f'"{k}": missing or not an array')
-        for k in ("modules", "stock", "positions"):
+        for k in ("modules", "stock", "positions", "racks", "ematches"):
             if k in lib and not isinstance(lib[k], list):
                 errs.append(f'"{k}": not an array')
 
@@ -331,6 +335,65 @@ def validate(lib, partial=False):
             errs.append(f"{where}.position_id: {v!r} is not a non-empty string")
         elif check and v not in ids:
             warns.append(f"{where}.position_id: {v!r} is not in the positions")
+
+    def one_of(where, v, known):
+        if not isinstance(v, str) or v not in known:
+            errs.append(f"{where}: {v!r} is not one of {', '.join(known)}")
+
+    def metres(where, v, zero=False):
+        if not (is_num(v) and (v >= 0 if zero else v > 0)):
+            errs.append(f"{where}: {v!r} is not a number {'>= 0' if zero else '> 0'} (metres)")
+
+    racks = {}           # rack id -> its tube count (None when its size is not valid)
+    rack_names = set()
+    for i, r in enumerate(section("racks")):
+        w = f"racks[{i}]"
+        if not isinstance(r, dict):
+            errs.append(f"{w}: not an object")
+            continue
+        text(f"{w}.name", r.get("name"))
+        if isinstance(r.get("name"), str):
+            n = r["name"].strip().lower()
+            if n in rack_names:
+                warns.append(f"{w}: another rack is named {r['name']!r} too, so tube labels are not clear")
+            rack_names.add(n)
+        a = rng(f"{w}.rows", r.get("rows"), 1, RACK_MAX)
+        b = rng(f"{w}.cols", r.get("cols"), 1, RACK_MAX)
+        for k in ("spacing_m", "spacing_depth_m", "height_m"):
+            if k in r:
+                metres(f"{w}.{k}", r[k])
+        if "first_tube" in r:
+            one_of(f"{w}.first_tube", r["first_tube"], RACK_CORNERS)
+        if "numbering" in r:
+            one_of(f"{w}.numbering", r["numbering"], RACK_NUMBERING)
+        text(f"{w}.notes", r.get("notes"), required=False)
+        if ident(f"{w}.id", r.get("id")):
+            if r["id"] in racks:
+                errs.append(f"{w}: rack id {r['id']!r} is used twice")
+            racks.setdefault(r["id"], r["rows"] * r["cols"] if a and b else None)
+    check_rack_refs = not partial or "racks" in lib
+
+    lengths = set()
+    for i, e in enumerate(section("ematches")):
+        w = f"ematches[{i}]"
+        if not isinstance(e, dict):
+            errs.append(f"{w}: not an object")
+            continue
+        metres(f"{w}.length_m", e.get("length_m"))
+        if "count" in e and not (is_int(e["count"]) and e["count"] >= 0):
+            errs.append(f"{w}.count: {e['count']!r} is not a whole number >= 0")
+        if is_num(e.get("length_m")):
+            if e["length_m"] in lengths:
+                errs.append(f"{w}: {e['length_m']} m is listed twice")
+            lengths.add(e["length_m"])
+
+    def rack_ref(where, v):
+        if not isinstance(v, str) or not v:
+            errs.append(f"{where}.rack_id: {v!r} is not a non-empty string")
+            return False
+        if check_rack_refs and v not in racks:
+            warns.append(f"{where}.rack_id: {v!r} is not in the racks")
+        return True
 
     def colour_list(where, v):
         if not isinstance(v, list) or not all(isinstance(c, str) for c in v):
@@ -502,6 +565,7 @@ def validate(lib, partial=False):
         (a dict), the pieces per stock id go there for the check across shows instead of being checked here."""
         inv = {}
         inv_ids = {}
+        tubes = {}       # (rack id, tube) -> the entry using it
         for i, e in enumerate(items):
             w = f"{scope}inventory[{i}]"
             if not isinstance(e, dict):
@@ -534,6 +598,29 @@ def validate(lib, partial=False):
                 if isinstance(e["variant"], str) and check_stock_refs and \
                         e["variant"].strip().lower() not in variant_names.get(e.get("stock_id"), set()):
                     warns.append(f"{w}.variant: {e['variant']!r} is not one of its stock item's variants")
+            if "tubes" in e and not isinstance(e["tubes"], list):
+                errs.append(f"{w}.tubes: not an array")
+            elif "tubes" in e:
+                for k, t in enumerate(e["tubes"]):
+                    wt = f"{w}.tubes[{k}]"
+                    if not isinstance(t, dict):
+                        errs.append(f"{wt}: not an object")
+                        continue
+                    known = rack_ref(wt, t.get("rack_id"))
+                    if not is_int(t.get("tube")) or t["tube"] < 1:
+                        errs.append(f"{wt}.tube: {t.get('tube')!r} is not a whole number >= 1")
+                        continue
+                    if not known:
+                        continue
+                    size = racks.get(t["rack_id"])
+                    if size is not None and t["tube"] > size:
+                        warns.append(f"{wt}: rack {t['rack_id']!r} has only {size} tubes, not a tube {t['tube']}")
+                    key = (t["rack_id"], t["tube"])
+                    if key in tubes:
+                        errs.append(f"{wt}: tube {key[1]} of rack {key[0]!r} is already used by inventory[{tubes[key]}]")
+                    tubes.setdefault(key, i)
+                if e["tubes"] and len(e["tubes"]) != cue_qty(e):
+                    warns.append(f"{w}: {len(e['tubes'])} tube(s) but qty is {cue_qty(e)}")
             if "qty" in e and not (is_int(e["qty"]) and e["qty"] >= 1):
                 errs.append(f"{w}.qty: {e['qty']!r} is not a whole number >= 1")
             if "stock_id" in e:
@@ -668,6 +755,28 @@ def validate(lib, partial=False):
             if modules and not any(isinstance(x, dict) and x.get("channel") == m["channel"] for x in modules):
                 warns.append(f"{wm}: no planned module on channel {m['channel']}")
             pos_ref(wm, m.get("position_id"), sh_pos, sh_check)
+        if "wire_slack_m" in sh:
+            metres(f"{scope}wire_slack_m", sh["wire_slack_m"], zero=True)
+        if "rack_gap_m" in sh:
+            metres(f"{scope}rack_gap_m", sh["rack_gap_m"], zero=True)
+        seen = set()
+        for k, m in enumerate(sh.get("rack_modules") if isinstance(sh.get("rack_modules"), list) else []):
+            wm = f"{scope}rack_modules[{k}]"
+            if not isinstance(m, dict):
+                errs.append(f"{wm}: not an object")
+                continue
+            known = rack_ref(wm, m.get("rack_id"))
+            if "side" in m:
+                one_of(f"{wm}.side", m["side"], RACK_SIDES)
+            if "gap_m" in m:
+                metres(f"{wm}.gap_m", m["gap_m"], zero=True)
+            if not rng(f"{wm}.channel", m.get("channel"), 0, 199) or not known:
+                continue
+            if (m["channel"], m["rack_id"]) in seen:
+                errs.append(f"{wm}: channel {m['channel']} is placed twice at rack {m['rack_id']!r}")
+            seen.add((m["channel"], m["rack_id"]))
+            if modules and not any(isinstance(x, dict) and x.get("channel") == m["channel"] for x in modules):
+                warns.append(f"{wm}: no planned module on channel {m['channel']}")
         if isinstance(sh.get("inventory"), list):
             used = {}
             cues = cue_map(scope, sh["inventory"], sh_pos, sh_check, used)
@@ -702,7 +811,7 @@ def style_notes(doc):
     """Advice for an assistant's output that is not a rule of the format: ids that are not lowercase slugs."""
     notes = []
     for k in SECTIONS:
-        if k == "modules" or not isinstance(doc.get(k), list):
+        if k in ("modules", "ematches") or not isinstance(doc.get(k), list):
             continue
         for i, x in enumerate(doc[k]):
             if isinstance(x, dict) and isinstance(x.get("id"), str) and not SLUG.match(x["id"]):

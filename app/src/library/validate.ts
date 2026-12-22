@@ -5,7 +5,7 @@
  * import is applied. Messages name items by name or id, not by index, so
  * the same problem reads the same before and after an edit.
  */
-import { BURST_ALIASES, BURST_TYPES, EFFECT_COLOURS, MAX_BREAKS, moduleChannels, PATTERNS, RISING_EFFECTS } from "./model";
+import { BURST_ALIASES, BURST_TYPES, EFFECT_COLOURS, MAX_BREAKS, moduleChannels, PATTERNS, RACK_CORNERS, RACK_MAX, RACK_NUMBERING, RACK_SIDES, RISING_EFFECTS } from "./model";
 
 export interface Validation {
   errors: string[];
@@ -65,6 +65,7 @@ export function validateLibrary(lib: unknown): Validation {
   for (const k of ["inventory", "scenes", "shows"]) if (!Array.isArray(lib[k])) errors.push(`"${k}": missing or not a list.`);
   if ("modules" in lib && !Array.isArray(lib.modules)) errors.push('"modules": not a list.');
   if ("stock" in lib && !Array.isArray(lib.stock)) errors.push('"stock": not a list.');
+  for (const k of ["racks", "ematches"]) if (k in lib && !Array.isArray(lib[k])) errors.push(`"${k}": not a list.`);
   const list = (k: string): unknown[] => (Array.isArray(lib[k]) ? (lib[k] as unknown[]) : []);
 
   // firing positions: a show's own (or the legacy global list); `scope` prefixes messages
@@ -92,6 +93,56 @@ export function validateLibrary(lib: unknown): Validation {
     else if (!posIds.has(v)) warnings.push(`${where}: position "${v}" is not in the positions list.`);
   };
   const legacyPos = "positions" in lib ? positionsOf("", lib.positions) : new Set<string>();
+
+  // racks and e-matches
+  const oneOf = (where: string, v: unknown, known: readonly string[]) => {
+    if (typeof v !== "string" || !known.includes(v)) errors.push(`${where}: ${show(v)} is not one of ${known.join(", ")}.`);
+  };
+  const above0 = (where: string, v: unknown) => {
+    if (!(isNum(v) && v > 0)) errors.push(`${where}: ${show(v)} is not a number above 0 (metres).`);
+  };
+  /** Rack id -> its name and tube count (null when its size is not valid). */
+  const racks = new Map<string, { name: string; size: number | null }>();
+  const rackNames = new Set<string>();
+  list("racks").forEach((r, i) => {
+    if (!isObj(r)) return errors.push(`Rack ${i + 1}: not an object.`);
+    const w = label("Rack", i, r);
+    text(`${w} name`, r.name, true);
+    if (typeof r.name === "string") {
+      const n = r.name.trim().toLowerCase();
+      if (rackNames.has(n)) warnings.push(`${w}: another rack has the same name, so tube labels are not clear.`);
+      rackNames.add(n);
+    }
+    const a = range(`${w} rows`, r.rows, 1, RACK_MAX, true);
+    const b = range(`${w} cols`, r.cols, 1, RACK_MAX, true);
+    for (const f of ["spacing_m", "spacing_depth_m", "height_m"]) if (f in r) above0(`${w} ${f}`, r[f]);
+    if ("first_tube" in r) oneOf(`${w} first_tube`, r.first_tube, RACK_CORNERS);
+    if ("numbering" in r) oneOf(`${w} numbering`, r.numbering, RACK_NUMBERING);
+    text(`${w} notes`, r.notes, false);
+    if (ident(w, r.id)) {
+      if (racks.has(r.id)) errors.push(`${w}: rack id "${r.id}" is used twice.`);
+      else racks.set(r.id, { name: String(r.name), size: a && b ? (r.rows as number) * (r.cols as number) : null });
+    }
+  });
+  const matchLengths = new Set<number>();
+  list("ematches").forEach((e, i) => {
+    const w = `E-matches ${i + 1}`;
+    if (!isObj(e)) return errors.push(`${w}: not an object.`);
+    above0(`${w} length_m`, e.length_m);
+    if ("count" in e && !(isInt(e.count) && e.count >= 0)) errors.push(`${w} count: ${show(e.count)} is not a whole number 0 or more.`);
+    if (isNum(e.length_m)) {
+      if (matchLengths.has(e.length_m)) errors.push(`${w}: ${e.length_m} m is listed twice.`);
+      matchLengths.add(e.length_m);
+    }
+  });
+  const rackRef = (where: string, v: unknown): v is string => {
+    if (typeof v !== "string" || !v) {
+      errors.push(`${where} rack_id: ${show(v)} is not a rack id.`);
+      return false;
+    }
+    if (!racks.has(v)) warnings.push(`${where}: rack "${v}" is not in the racks list.`);
+    return true;
+  };
 
   // modules
   const modCh = new Map<number, Obj>();
@@ -233,6 +284,7 @@ export function validateLibrary(lib: unknown): Validation {
   // `used` given: the pieces per stock item go there; else a map over owned warns here.
   const cueMap = (scope: string, raw: unknown, posIds: Set<string>, usedOut?: Map<string, number>): Set<string> => {
     const inv = new Map<string, string>();
+    const tubes = new Map<string, string>();
     const invIds = new Set<string>();
     const used = usedOut ?? new Map<string, number>();
     if (raw !== undefined && !Array.isArray(raw)) {
@@ -270,6 +322,26 @@ export function validateLibrary(lib: unknown): Validation {
         if (typeof e.stock_id !== "string" || !e.stock_id) errors.push(`${where} stock_id: ${show(e.stock_id)} is not a stock id.`);
         else if (!stockQty.has(e.stock_id)) warnings.push(`${where} ("${String(e.name)}"): stock item "${e.stock_id}" is not in the stock list.`);
         else used.set(e.stock_id, (used.get(e.stock_id) ?? 0) + (isInt(e.qty) && e.qty >= 1 ? e.qty : 1));
+      }
+      if ("tubes" in e) {
+        if (!Array.isArray(e.tubes)) errors.push(`${where} tubes: not a list.`);
+        else {
+          e.tubes.forEach((t: unknown, k: number) => {
+            const wt = `${where} tube ${k + 1}`;
+            if (!isObj(t)) return errors.push(`${wt}: not an object.`);
+            const known = rackRef(wt, t.rack_id);
+            if (!isInt(t.tube) || t.tube < 1) return errors.push(`${wt}: ${show(t.tube)} is not a whole number 1 or more.`);
+            if (!known) return;
+            const r = racks.get(t.rack_id as string);
+            if (r && r.size !== null && t.tube > r.size) warnings.push(`${wt}: rack "${r.name}" has only ${r.size} tubes, not a tube ${t.tube}.`);
+            const key = `${String(t.rack_id)}/${t.tube}`;
+            const other = tubes.get(key);
+            if (other !== undefined) errors.push(`${wt}: tube ${t.tube} of rack "${r?.name ?? String(t.rack_id)}" is already used by ${other}.`);
+            else tubes.set(key, where.slice(scope.length));
+          });
+          const n = isInt(e.qty) && e.qty >= 1 ? e.qty : 1;
+          if (e.tubes.length && e.tubes.length !== n) warnings.push(`${where}: ${e.tubes.length} tube${e.tubes.length === 1 ? "" : "s"} but qty is ${n}.`);
+        }
       }
       if ("qty" in e && !(isInt(e.qty) && e.qty >= 1)) errors.push(`${where} qty: ${show(e.qty)} is not a whole number 1 or more.`);
     });
@@ -354,6 +426,26 @@ export function validateLibrary(lib: unknown): Validation {
           seen.add(m.channel as number);
           if (modules.length && !modules.some((x) => isObj(x) && x.channel === m.channel)) warnings.push(`${wm}: no planned module on channel ${String(m.channel)}.`);
           posRef(posIds, wm, m.position_id);
+        });
+      }
+    }
+    if ("wire_slack_m" in sh && !(isNum(sh.wire_slack_m) && sh.wire_slack_m >= 0)) errors.push(`${scope}wire_slack_m: ${show(sh.wire_slack_m)} is not a number 0 or more (metres).`);
+    if ("rack_gap_m" in sh && !(isNum(sh.rack_gap_m) && sh.rack_gap_m >= 0)) errors.push(`${scope}rack_gap_m: ${show(sh.rack_gap_m)} is not a number 0 or more (metres).`);
+    if ("rack_modules" in sh) {
+      if (!Array.isArray(sh.rack_modules)) errors.push(`${scope}rack_modules: not a list.`);
+      else {
+        const seen = new Set<string>();
+        sh.rack_modules.forEach((m: unknown, k: number) => {
+          const wm = `${scope}rack module ${k + 1}`;
+          if (!isObj(m)) return errors.push(`${wm}: not an object.`);
+          const known = rackRef(wm, m.rack_id);
+          if ("side" in m) oneOf(`${wm} side`, m.side, RACK_SIDES);
+          if ("gap_m" in m && !(isNum(m.gap_m) && m.gap_m >= 0)) errors.push(`${wm} gap_m: ${show(m.gap_m)} is not a number 0 or more (metres).`);
+          if (!range(`${wm} channel`, m.channel, 0, 199, true) || !known) return;
+          const key = `${String(m.channel)}/${String(m.rack_id)}`;
+          if (seen.has(key)) errors.push(`${wm}: channel ${String(m.channel)} is placed twice at rack "${racks.get(m.rack_id as string)?.name ?? String(m.rack_id)}".`);
+          seen.add(key);
+          if (modules.length && !modules.some((x) => isObj(x) && x.channel === m.channel)) warnings.push(`${wm}: no planned module on channel ${String(m.channel)}.`);
         });
       }
     }

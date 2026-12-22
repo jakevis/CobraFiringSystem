@@ -6,7 +6,7 @@
  *    "app_version":"0.1.0", "source_rev":12, "v":1, "stock":[...], ...}
  * A show export holds the show (cue map, positions, module positions and
  * its archived / fired fields), its scenes, the stock items its cues use
- * (whole) and the planned modules it needs. A library export is the whole
+ * (whole), the planned modules and the racks it needs. A library export is the whole
  * document. Either is a valid library on its own.
  *
  * Importing never overwrites without being asked. Per item:
@@ -18,12 +18,16 @@
  * - a stock item with the same id but a different definition: the existing
  *   one is kept, unless Replace (which takes the file's definition but keeps
  *   the owned and fired counts here); the same for a planned module on the
- *   same channel, or one whose channels another module covers.
+ *   same channel, or one whose channels another module covers, and for a
+ *   rack with the same id or name;
+ * - e-matches (library files only): lengths not listed here are added; the
+ *   counts here never change.
  * A library export can also replace the whole library (a separate, clearly
  * confirmed choice). Pure functions; the screen is ImportScreen.tsx.
  */
 import { findV1Object } from "./importDoc";
-import { Library, moduleChannels, newId, parseLibrary, PlannedModule, Scene, Show, StockItem, todayIso } from "./model";
+import { Library, moduleChannels, newId, parseLibrary, PlannedModule, Rack, Scene, Show, StockItem, todayIso } from "./model";
+import { cueTubes } from "./racks";
 import { differingKeys, ItemKey, sameItem } from "./sync";
 import { validateLibrary } from "./validate";
 
@@ -68,7 +72,9 @@ export function exportShow(lib: Library, showId: string, meta: ExportMeta): Obj 
   const stock = (lib.stock ?? []).filter((s) => stockIds.has(s.id));
   const chans = showChannels(lib, show);
   const modules = (lib.modules ?? []).filter((m) => typeof m.channel === "number" && moduleChannels(m).some((c) => chans.has(c)));
-  return clone({ ...header("show", meta), show_name: show.name, v: 1, stock, modules, scenes, shows: [show], inventory: [] });
+  const rackIds = new Set([...(show.inventory ?? []).flatMap((i) => cueTubes(i).map((t) => t.rack_id)), ...(show.rack_modules ?? []).map((m) => m.rack_id)]);
+  const racks = (lib.racks ?? []).filter((r) => rackIds.has(r.id));
+  return clone({ ...header("show", meta), show_name: show.name, v: 1, stock, modules, ...(racks.length ? { racks } : {}), scenes, shows: [show], inventory: [] });
 }
 
 /** The whole library as an export document. */
@@ -168,9 +174,9 @@ export function readExportObject(o: Obj): ReadExport {
 
 // ---------------------------------------------------------------- the merge
 
-export type ExportSection = "stock" | "modules" | "scenes" | "shows";
-export const EXPORT_SECTIONS: ExportSection[] = ["shows", "scenes", "stock", "modules"];
-export const EXPORT_SECTION_TITLE: Record<ExportSection, string> = { shows: "Shows", scenes: "Scenes", stock: "Stock", modules: "Modules" };
+export type ExportSection = "stock" | "modules" | "racks" | "ematches" | "scenes" | "shows";
+export const EXPORT_SECTIONS: ExportSection[] = ["shows", "scenes", "stock", "modules", "racks", "ematches"];
+export const EXPORT_SECTION_TITLE: Record<ExportSection, string> = { shows: "Shows", scenes: "Scenes", stock: "Stock", modules: "Modules", racks: "Racks", ematches: "E-matches" };
 
 /** new: added. same: already here, skipped. differs: something with the same id, name or channel is different. */
 export type ItemStatus = "new" | "same" | "differs";
@@ -328,6 +334,34 @@ export function applyExportFile(lib0: Library, file: ExportFile, replace: Readon
     }
   }
 
+  // racks: by id, else by name; a different one keeps the library's unless Replace (tube numbers stay as assigned)
+  const rackMap = new Map<string, string>();
+  for (const r of src.racks ?? []) {
+    const key = `racks:${r.id}`;
+    const list: Rack[] = lib.racks ?? [];
+    const byId = list.find((x) => x.id === r.id);
+    const match = byId ?? list.find((x) => norm(x.name) === norm(r.name));
+    rackMap.set(r.id, match?.id ?? r.id);
+    if (!match) {
+      items.push({ section: "racks", key, name: r.name, status: "new", action: "add", canReplace: false });
+      lib = { ...lib, racks: [...list, clone(r)] };
+      continue;
+    }
+    const matchedBy = byId ? ("id" as const) : ("name" as const);
+    if (sameItem(withoutId(match), withoutId(r))) {
+      items.push({ section: "racks", key, name: r.name, status: "same", action: "skip", matchedBy, existing: match.name, canReplace: false });
+      continue;
+    }
+    const take = replace.has(key);
+    items.push({ section: "racks", key, name: r.name, status: "differs", action: take ? "replace" : "keep", matchedBy, existing: match.name, canReplace: true });
+    if (take) lib = { ...lib, racks: list.map((x) => (x === match ? { ...clone(r), id: match.id } : x)) };
+  }
+  for (const e of src.ematches ?? []) {
+    const have = (lib.ematches ?? []).some((x) => x.length_m === e.length_m);
+    items.push({ section: "ematches", key: `ematches:${e.length_m}`, name: `${e.length_m} m`, status: have ? "same" : "new", action: have ? "skip" : "add", canReplace: false });
+    if (!have) lib = { ...lib, ematches: [...(lib.ematches ?? []), clone(e)] };
+  }
+
   // scenes and shows: a different one with the same id or name becomes a copy, unless Replace
   const place = <T extends Scene | Show>(section: "scenes" | "shows", incoming: T, prefix: string, idMap: Map<string, string> | null) => {
     const list = lib[section] as T[];
@@ -399,8 +433,13 @@ export function applyExportFile(lib0: Library, file: ExportFile, replace: Readon
   for (const sh0 of src.shows) {
     // the show's references follow where its scenes and stock items went
     const sh: Show = { ...sh0, scene_ids: sh0.scene_ids.map((id) => sceneMap.get(id) ?? id) };
+    const rackTo = <T extends { rack_id: string }>(x: T): T => (rackMap.has(x.rack_id) ? { ...x, rack_id: rackMap.get(x.rack_id)! } : x);
     if (Array.isArray(sh0.inventory))
-      sh.inventory = sh0.inventory.map((i) => (typeof i.stock_id === "string" && stockMap.has(i.stock_id) ? { ...i, stock_id: stockMap.get(i.stock_id)! } : i));
+      sh.inventory = sh0.inventory.map((i) => {
+        const n = typeof i.stock_id === "string" && stockMap.has(i.stock_id) ? { ...i, stock_id: stockMap.get(i.stock_id)! } : i;
+        return cueTubes(n).length ? { ...n, tubes: cueTubes(n).map(rackTo) } : n;
+      });
+    if (Array.isArray(sh0.rack_modules)) sh.rack_modules = sh0.rack_modules.map(rackTo);
     place("shows", sh, "sh", null);
   }
 

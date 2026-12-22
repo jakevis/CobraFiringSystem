@@ -93,7 +93,22 @@ ARMED). STOP is never dimmed, including when the status is out of date.
   open the scene in the Library). With no shows it says to make one in
   Library > Shows, with a button that goes there (the same in Library Cues).
   It works from the library, so it shows with no bridge too; continuity
-  needs the module live.
+  needs the module live. A cue with rack tubes also shows them and the
+  wire each needs ("Tubes A1-A2  Wire 2 m").
+  Two more views sit beside the list (`&wire=Loading map`, `&wire=My racks`).
+  **Loading map** draws each rack of the show from above, front at the
+  bottom, with the module on its side: every tube has its number, channel
+  and cue, a colour and shape per kind of shell, and its e-match: quiet for
+  the shortest, a white "2 m" tag for a longer one, an amber "1m+0.4" for a
+  splice. Tap a tube to light up its whole cue, tick it wired or change its
+  tubes; tap the module to pick its side and gap (with how many longer
+  wires each side takes). A module that feeds two racks stands at one of
+  them; "Space between racks" then counts, and the other rack shows it dashed
+  at the end nearest to it. Shells with no tube are filled from the labels in
+  their names or in firing order, never over tubes already set.
+  **My racks** records the racks (rows, tubes, spacing, height; numbering
+  under More) and the e-match lengths owned. How the wire is worked out:
+  docs/scene-library.md, "Racks and wire".
 - **Fire**: a banner that says which state it is in: LOCKED (and why),
   TEST FIRE ("Remote is in TEST: cues are sent but nothing fires.") or LIVE
   ("ARMED: holding a cue fires it."); a channel picker (a key icon marks a
@@ -537,7 +552,7 @@ npm run serve:web      # serves dist/ on port 8090 on all interfaces (--port N f
 ```
 
 Each tab has its own URL: `/Status`, `/Modules`, `/Modules/2`, `/Fire`,
-`/Scripts`, `/Scripts/0`, `/Modules?view=Wire up`, `/Library` (`?tab=Shows`, `Cues`, `Scenes`; Stock by default),
+`/Scripts`, `/Scripts/0`, `/Modules?view=Wire up` (`&wire=Loading map`, `My racks`), `/Library` (`?tab=Shows`, `Cues`, `Scenes`; Stock by default),
 `/Library/scene/<id>`, `/Library/show/<id>`, `/Library/show/<id>/packing`, `/Library/import`, `/Settings`, and the browser tab title follows the
 screen. `?bridge=<address>` on any URL sets the bridge address, e.g.
 `http://localhost:8090/Fire?bridge=localhost:8787` for the mock.
@@ -768,7 +783,8 @@ src/api/                  bridge protocol: types, NDJSON parser, status model,
 src/library/              scenes, shows, inventory, stock: model, CSV, checks, channels,
                           rebase and migration (sync.ts), the sync engine (engine.ts),
                           full validation (validate.ts), paste import (importDoc.ts),
-                          export files and their merge (exportDoc.ts)
+                          export files and their merge (exportDoc.ts), racks, tubes and
+                          e-match lengths (racks.ts)
 src/lib/                  can-fire rule (safety.ts), connection reducer, formatting,
                           saving / opening a file (files.ts: share sheet, document picker, web download)
 src/theme.ts              colours, spacing, radii, type scale, mode colours (TEST / LIVE)
@@ -780,7 +796,7 @@ src/components/           ui.tsx (Tap, Chip, Button, Section, Row, Tile, EmptySt
                           Cues, ModuleBits, HoldButton, Toast, Screen
 src/components/icons/     custom SVG icons (24 pt grid, rounded strokes, currentColor)
 src/lib/haptics.ts        haptics (no-op on web)
-src/screens/              Status, Modules (Modules / Wire up), Module detail, Fire, Scripts, Script detail, Settings,
+src/screens/              Status, Modules (Modules / Wire up: WireUpPanel, LoadingMap, RacksPanel), Module detail, Fire, Scripts, Script detail, Settings,
                           Library (Stock / Shows / Cues / Scenes), Scene editor, Show editor, Packing list,
                           Import (file or paste; ExportImport.tsx for export files), ShowArchive.tsx
                           (archive / unarchive / export / delete from the bridge),

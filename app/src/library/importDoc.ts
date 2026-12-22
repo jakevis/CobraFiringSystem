@@ -1,12 +1,13 @@
 /**
  * Import by paste: an assistant (or a person) turns an order sheet, a
  * wiring plan or scene ideas into an import document, the same JSON as the
- * library with "v":1 and any subset of the sections stock, positions,
- * modules, inventory, scenes, shows. The pasted text may wrap it in prose or a
+ * library with "v":1 and any subset of the sections stock, racks, ematches,
+ * positions, modules, inventory, scenes, shows. The pasted text may wrap it in prose or a
  * ```json fence. Pure functions; the screen is ImportScreen.tsx.
  *
  * Two ways to apply it (docs/scene-library.md, "Import"):
- * - "add": section by section, items matched by id (modules by channel);
+ * - "add": section by section, items matched by id (modules by channel,
+ *   e-matches by length);
  *   a matched item's fields are replaced by the pasted ones, fields only
  *   the existing item has are kept; new items are appended. A pasted cue
  *   entry takes its channel and cue from another entry holding them; a
@@ -24,7 +25,7 @@ import { applyView, DEFAULT_SHOW_ID, DEFAULT_SHOW_NAME, Library, moduleChannels,
 import { differingKeys, ItemKey, sameItem } from "./sync";
 import { validateLibrary } from "./validate";
 
-export const IMPORT_SECTIONS = ["stock", "positions", "modules", "inventory", "scenes", "shows"] as const;
+export const IMPORT_SECTIONS = ["stock", "racks", "ematches", "positions", "modules", "inventory", "scenes", "shows"] as const;
 export type ImportSection = (typeof IMPORT_SECTIONS)[number];
 export type ImportMode = "add" | "replace";
 
@@ -42,6 +43,8 @@ export const MODE_TEXT: Record<ImportMode, { title: string; line: string }> = {
 
 export const SECTION_TITLE: Record<ImportSection, string> = {
   stock: "Stock",
+  racks: "Racks",
+  ematches: "E-matches",
   positions: "Positions",
   modules: "Modules",
   inventory: "Cues",
@@ -159,7 +162,7 @@ function checkShape(o: Obj): FindResult {
   }
   if (problems.length) return { ok: false, error: `The import is not in the right shape: ${problems.join(" ")}` };
   if (!Object.keys(sections).length)
-    return { ok: false, error: "The import has none of the sections stock, positions, modules, inventory, scenes or shows, so there is nothing to apply." };
+    return { ok: false, error: "The import has none of the sections stock, racks, ematches, positions, modules, inventory, scenes or shows, so there is nothing to apply." };
   if ("show" in o && (typeof o.show !== "string" || !o.show.trim())) return { ok: false, error: 'The import\'s "show" is not a show id or name.' };
   return { ok: true, doc: { sections, source: typeof o.source === "string" ? o.source : undefined, show: typeof o.show === "string" ? o.show.trim() : undefined } };
 }
@@ -198,10 +201,11 @@ const modName = (x: Obj) => [`Ch ${String(x.channel)}`, x.type, x.name].filter((
 function describe(section: ImportSection, x: Obj): string {
   if (section === "inventory") return cueName(x);
   if (section === "modules") return modName(x);
+  if (section === "ematches") return `${String(x.length_m)} m`;
   return nameOf(x);
 }
 
-const matchKey = (section: ImportSection, x: Obj) => (section === "modules" ? `ch:${String(x.channel)}` : `id:${idOf(x)}`);
+const matchKey = (section: ImportSection, x: Obj) => (section === "modules" ? `ch:${String(x.channel)}` : section === "ematches" ? `m:${String(x.length_m)}` : `id:${idOf(x)}`);
 
 function current(lib: Library, section: ImportSection): Obj[] {
   return ((lib[section] as Obj[] | undefined) ?? []) as Obj[];
@@ -255,7 +259,7 @@ function addSection(section: ImportSection, before: Obj[], pasted: Obj[]): Obj[]
 }
 
 /** The order sections are applied in: shows before the cue map that may name one of them. */
-const APPLY_ORDER: ImportSection[] = ["stock", "scenes", "shows", "modules", "positions", "inventory"];
+const APPLY_ORDER: ImportSection[] = ["stock", "racks", "ematches", "scenes", "shows", "modules", "positions", "inventory"];
 
 /**
  * What applying `doc` to `lib` in `mode` gives, with a per-section summary,
@@ -303,7 +307,7 @@ export function applyImport(lib: Library, doc: ImportDoc, mode: ImportMode, show
         const o = old.get(idOf(x));
         if (!o) return x;
         const keep: Obj = {};
-        for (const k of ["inventory", "positions", "module_positions"]) if (k in o && !(k in x)) keep[k] = o[k];
+        for (const k of ["inventory", "positions", "module_positions", "rack_modules", "wire_slack_m", "rack_gap_m"]) if (k in o && !(k in x)) keep[k] = o[k];
         return { ...keep, ...x };
       });
     }

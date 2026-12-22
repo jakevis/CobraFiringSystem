@@ -28,6 +28,64 @@ export interface InventoryItem {
   position_id?: string;
   /** For a stock item with variants (a shell assortment): the name of the variant loaded on this cue. */
   variant?: string;
+  /** The rack tubes this cue's shells sit in, one per shell (library/racks.ts). */
+  tubes?: TubeRef[];
+  [extra: string]: unknown;
+}
+
+/** One tube of a rack; `tube` counts from 1 in the rack's own numbering. */
+export interface TubeRef {
+  rack_id: string;
+  tube: number;
+}
+
+export const RACK_CORNERS = ["front-left", "front-right", "back-left", "back-right"] as const;
+export type RackCorner = (typeof RACK_CORNERS)[number];
+export const RACK_NUMBERING = ["rows", "columns"] as const;
+export type RackNumbering = (typeof RACK_NUMBERING)[number];
+export const RACK_SIDES = ["front", "left", "right", "back"] as const;
+export type RackSide = (typeof RACK_SIDES)[number];
+/** Most rows, and most tubes in a row. */
+export const RACK_MAX = 50;
+
+/**
+ * A mortar rack, shared by every show. `rows` go front to back, `cols` is
+ * the tubes in a row. Lengths are metres; one that is absent has not been
+ * measured and counts as the default (library/racks.ts).
+ */
+export interface Rack {
+  id: string;
+  name: string;
+  rows: number;
+  cols: number;
+  /** Tube centre to tube centre, along a row (and front to back unless spacing_depth_m is set). */
+  spacing_m?: number;
+  /** Centre to centre front to back, when it differs. */
+  spacing_depth_m?: number;
+  /** Ground to the top of the tubes. */
+  height_m?: number;
+  /** The corner tube 1 is at; absent means front left. */
+  first_tube?: RackCorner;
+  /** Whether numbers run along the rows or down the columns; absent means rows. */
+  numbering?: RackNumbering;
+  notes?: string;
+  [extra: string]: unknown;
+}
+
+/** E-matches owned, by wire length. `count` absent means plenty. */
+export interface EmatchStock {
+  length_m: number;
+  count?: number;
+  [extra: string]: unknown;
+}
+
+/** Where a module (by its first channel) sits beside a rack in one show; absent means at the front, the default gap away. */
+export interface RackModule {
+  rack_id: string;
+  channel: number;
+  side?: RackSide;
+  /** From the rack's edge to the module. */
+  gap_m?: number;
   [extra: string]: unknown;
 }
 
@@ -162,6 +220,12 @@ export interface Show {
   inventory?: InventoryItem[];
   positions?: FiringPosition[];
   module_positions?: ModulePosition[];
+  /** Where each module sits beside each rack (library/racks.ts). */
+  rack_modules?: RackModule[];
+  /** Spare wire allowed per e-match in this show, metres; absent means the default. */
+  wire_slack_m?: number;
+  /** Space between racks standing side by side, metres; absent means the default. Used when one module serves several. */
+  rack_gap_m?: number;
   /** Archived: kept and viewable, but claims no stock (left out of used, left and the over warnings). */
   archived?: boolean;
   /** Archived as fired on this date (YYYY-MM-DD): its pieces were added to the stock items' `fired`. */
@@ -204,6 +268,9 @@ export interface Library {
   stock?: StockItem[];
   /** Legacy (moved into the shows when read); in a show view, that show's positions. */
   positions?: FiringPosition[];
+  /** Mortar racks and e-match lengths owned, shared by every show. */
+  racks?: Rack[];
+  ematches?: EmatchStock[];
   [extra: string]: unknown;
 }
 
@@ -285,12 +352,15 @@ export function parseLibrary(v: unknown): Library {
       if ("inventory" in s) show.inventory = objects<InventoryItem>(s.inventory);
       if ("positions" in s) show.positions = objects<FiringPosition>(s.positions);
       if ("module_positions" in s) show.module_positions = objects<ModulePosition>(s.module_positions);
+      if ("rack_modules" in s) show.rack_modules = objects<RackModule>(s.rack_modules);
       return show;
     }),
   };
   if ("modules" in v) lib.modules = objects<PlannedModule>(v.modules);
   if ("stock" in v) lib.stock = objects<StockItem>(v.stock);
   if ("positions" in v) lib.positions = objects<FiringPosition>(v.positions);
+  if ("racks" in v) lib.racks = objects<Rack>(v.racks);
+  if ("ematches" in v) lib.ematches = objects<EmatchStock>(v.ematches);
   return migrateCueMaps(lib);
 }
 
@@ -407,7 +477,8 @@ export function editShow(lib: Library, showId: string | null, fn: (view: Library
 
 /**
  * A new show: empty, or with a copy of another show's cue map (inventory,
- * positions and module positions, with the same ids) and none of its scenes
+ * positions, module positions and where modules sit at the racks, with the
+ * same ids) and none of its scenes
  * unless asked.
  */
 export function newShow(lib: Library, name: string, copyFrom?: string | null, withScenes = false): Show {
@@ -416,6 +487,9 @@ export function newShow(lib: Library, name: string, copyFrom?: string | null, wi
   if (src?.inventory?.length) show.inventory = clone(src.inventory);
   if (src?.positions?.length) show.positions = clone(src.positions);
   if (src?.module_positions?.length) show.module_positions = clone(src.module_positions);
+  if (src?.rack_modules?.length) show.rack_modules = clone(src.rack_modules);
+  if (typeof src?.wire_slack_m === "number") show.wire_slack_m = src.wire_slack_m;
+  if (typeof src?.rack_gap_m === "number") show.rack_gap_m = src.rack_gap_m;
   return show;
 }
 

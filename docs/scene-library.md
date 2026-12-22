@@ -55,6 +55,8 @@ Every response carries `Access-Control-Allow-Origin: *` and
  "stock":[{"id":"str","name":"str","qty":12,"category":"cake","duration_s":18,
            "shots":25,"calibre_mm":30,"supplier":"str","sku":"str","notes":"str","fired":0}],
  "modules":[{"channel":0,"type":"18M","name":"str"}],
+ "racks":[{"id":"rack-a","name":"A","rows":5,"cols":10,"spacing_m":0.075,"height_m":0.3}],
+ "ematches":[{"length_m":1},{"length_m":2,"count":120}],
  "inventory":[],
  "scenes":[{"id":"str","name":"str","trigger_channel":0,"trigger_button":1,"return_channel":0,
             "events":[{"t":100,"channel":0,"cue":1,"note":"str"}]}],
@@ -62,12 +64,14 @@ Every response carries `Access-Control-Allow-Origin: *` and
            "archived":true,"fired":"2026-12-25","fired_pieces":{"stock id":36},"last_fired":"2025-12-25",
            "positions":[{"id":"str","name":"str","x_m":15,"depth_m":3}],
            "module_positions":[{"channel":0,"position_id":"str"}],
+           "rack_modules":[{"rack_id":"rack-a","channel":0,"side":"front","gap_m":0.3}],"wire_slack_m":0.3,
            "inventory":[{"id":"str","channel":0,"cue":1,"name":"str","duration_s":3.5,"notes":"str","wired":true,
-                         "stock_id":"str","qty":4,"variant":"str","position_id":"str"}]}]}
+                         "stock_id":"str","qty":4,"variant":"str","position_id":"str",
+                         "tubes":[{"rack_id":"rack-a","tube":1}]}]}]}
 ```
 
-**Shared and per show.** `stock`, `modules`, `scenes` and the show list
-are shared. Each show has its own **cue map**: its `inventory` (which
+**Shared and per show.** `stock`, `modules`, `racks`, `ematches`,
+`scenes` and the show list are shared. Each show has its own **cue map**: its `inventory` (which
 firework is on which cue), its `positions`, and `module_positions` (where
 each planned module stands in that show). So two shows can load different
 fireworks on the same cue, or set the same module up in different places.
@@ -138,6 +142,25 @@ device.
 - A show's `module_positions` (optional): `{"channel":N,"position_id":"str"}`,
   at most one per channel: the position (in that show) of the planned
   module on that channel.
+- `racks` (optional): the mortar racks owned. `id` (unique), `name`,
+  `rows` (front to back) and `cols` (tubes in a row), both 1-50, are
+  required. Optional: `spacing_m` (tube centre to tube centre, both ways),
+  `spacing_depth_m` (front to back, when it differs), `height_m` (ground
+  to the top of the tubes), all above 0; `first_tube` (the corner tube 1
+  is at: front-left, front-right, back-left, back-right; absent means
+  front-left); `numbering` (`rows`: numbers run along a row, then the next
+  row; `columns`: along the depth, then the next column; absent means
+  rows); `notes`. An absent length has not been measured.
+- `ematches` (optional): the e-matches owned: `length_m` (above 0, each
+  length once) and `count` (a whole number 0 or more; absent means plenty).
+- A show's `rack_modules` (optional): where a planned module stands beside
+  a rack in that show: `rack_id`, `channel` (the module's first channel),
+  `side` (front, left, right, back) and `gap_m` (0 or more, from the rack's
+  edge); at most one per rack and channel. A module that serves several
+  racks stands at one of them: the one with an entry (with several, the one
+  with most of its tubes). `rack_gap_m` (optional, 0 or more): space between
+  racks, which stand in a row in `racks` order, fronts in line. `wire_slack_m` (optional, 0 or
+  more): spare wire allowed per e-match. See "Racks and wire".
 - A show's `inventory`: what is loaded on which cue in that show. `channel` 0-199, `cue` 1-18,
   at most one entry per channel and cue. `duration_s`, `notes` and `wired`
   (true / false) are optional. `stock_id` (optional) is the id of the
@@ -149,7 +172,10 @@ device.
   4 or 2. `variant` (optional) names which of the stock item's
   `variants` is on this cue. `position_id` (optional) moves just this cue
   to another position (a cable or breakout); otherwise the cue fires from
-  its module's position. Not stored but worked out: a stock item's `used`
+  its module's position. `tubes` (optional) is a list of
+  `{"rack_id":"str","tube":1}`, one per shell: the rack tubes this cue's
+  shells sit in. A tube holds one shell, so the same tube twice in one
+  show is an error. Not stored but worked out: a stock item's `used`
   is the sum of `qty` over the inventory entries whose `stock_id` is its
   id (an entry without `qty` counts 1), counted per show and added up
   over **all shows**. Every show fires for real and uses up what is on
@@ -204,16 +230,47 @@ ASCII, an inventory `stock_id` that is not in the stock, a stock item with
 `used` above `qty x per_pack`, a `position_id` that is not a position, an
 inventory `variant` that is not one of its stock item's variants, a
 compound whose segment shots do not add up to its `shots`, effect words
-outside the lists.
+outside the lists, a rack id (in `tubes` or `rack_modules`) that is not in
+`racks`, a tube the rack does not have (a rack made smaller keeps the
+tubes assigned, so they can be fixed), a number of tubes that is not the
+cue's `qty`, two racks with one name, and a `rack_modules` channel that is
+no planned module's first channel.
 
 The rules are written once, in `skills/cobra-library/validate_import.py`
 (the AI skill's own checker); `tools/scenes.py` imports them from there.
+
+## Racks and wire
+
+The app's loading map (Modules > Wire up > Loading map) works out which
+e-match each tube needs (`app/src/library/racks.ts`). Racks, tubes and
+e-matches never change the CSV or the stock.
+
+- The match goes into the fuse at the top of the tube. Wire needed =
+  straight across from the tube to the module + the rack's height + the
+  show's slack. The module is on the middle of its side, `gap_m` out from
+  the rack's edge (half a spacing beyond the outer tubes).
+- A module that serves several racks stands at one of them; tubes in the
+  others are measured across to it, with `rack_gap_m` between racks (0.30 m
+  when absent).
+- Defaults where nothing is recorded: tubes 0.075 m apart, 0.30 m tall,
+  module at the front with a 0.30 m gap, 0.30 m slack, 1 m e-matches with
+  plenty of them. The app marks spacing, height and gap as defaults to check.
+- Each tube takes the shortest length that reaches. When a length runs
+  out, the farthest tubes it reaches get it and the others move on to the
+  next length; what is left gets wire spliced onto the longest match
+  still to be had, rounded up to 0.1 m. Counts are for one show at a time.
+- It is an estimate: wires do not run dead straight. Try one first.
+- Filling tubes only touches cues that have none: from the label in the
+  cue's name ("(A4)", "(A1-A4)", "(A49-B1)" running on into the next rack
+  in the list), or in firing order, where cues at different firing
+  positions never share a rack.
 
 ## Import
 
 An import document is what an AI assistant (see `skills/`) or a person
 produces to load into the library: the same JSON as the library, with
-`"v":1` and **any subset** of the sections `stock`, `positions`, `modules`,
+`"v":1` and **any subset** of the sections `stock`, `racks`, `ematches`,
+`positions`, `modules`,
 `inventory`, `scenes`, `shows`. Optional extra top-level fields:
 `"kind":"cobra-library-import"`, `"source":"str"` (free text, for
 example the order sheet's name) and `"show":"str"` (below). None of them,
@@ -242,7 +299,8 @@ The person chooses one of two ways to apply it.
 
 **Add items** (merge). For each section in the import:
 
-- `stock`, `positions`, `inventory`, `scenes`, `shows` are matched by `id`
+- `ematches` are matched by `length_m`; `stock`, `racks`, `positions`,
+  `inventory`, `scenes`, `shows` by `id`
   (positions and inventory within the target show). An item
   with a new id is added at the end, in import order. An item with an id
   already there updates it in place: each field in the import replaces the
@@ -298,7 +356,8 @@ be pasted into the app's import box:
   positions, `archived` / `fired` / `fired_pieces` / `last_fired`), its
   scenes in show order, the stock items its cues use (whole, with `qty`
   and `fired`) and the planned modules covering any channel its cues,
-  module positions or scenes use. A library export is the whole document.
+  module positions or scenes use, and the racks its tubes and
+  `rack_modules` use (not the e-matches owned). A library export is the whole document.
 - File names: `cobra-show-<name>-<date>.json`,
   `cobra-library-<date>.json`. The app writes indented JSON.
 
@@ -323,6 +382,10 @@ its channels. Then:
 - **different module** (same channel, or overlapping channels): the
   library's is kept. Replace puts the file's in place of the ones it
   overlaps.
+- **racks**: matched by id, then by name; the show's tubes follow to the
+  library's id. A different one is kept unless Replace is picked.
+- **e-matches** (library files): lengths the library does not have are
+  added; its own counts never change.
 - A library export onto a library that is not empty can instead **replace
   the whole library** (the file's document, header removed), behind a
   separate confirm.

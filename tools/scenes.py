@@ -337,8 +337,8 @@ def edit_add_show(lib, sid, name, scene_ids, copy_from=None):
     show = {"id": sid, "name": name, "scene_ids": list(scene_ids)}
     if copy_from:
         src = find_show(lib, copy_from)
-        for k in ("inventory", "positions", "module_positions"):
-            if src.get(k):
+        for k in ("inventory", "positions", "module_positions", "rack_modules", "wire_slack_m", "rack_gap_m"):
+            if k in src and src[k] != []:
                 show[k] = json.loads(json.dumps(src[k]))
     for i, sh in enumerate(lib["shows"]):
         if isinstance(sh, dict) and sh.get("id") == sid:
@@ -394,12 +394,14 @@ def read_import(path):
 def _key(section, item):
     if not isinstance(item, dict):
         return None
-    return item.get("channel") if section == "modules" else item.get("id")
+    return item.get({"modules": "channel", "ematches": "length_m"}.get(section, "id"))
 
 
 def _label(section, item):
     if section == "modules":
         return f"{item.get('type')} on channel {item.get('channel')}"
+    if section == "ematches":
+        return f"{item.get('length_m')} m"
     if section == "inventory":
         return f"{item.get('id')} (channel {item.get('channel')} cue {item.get('cue')})"
     return str(item.get("id"))
@@ -411,7 +413,7 @@ def _covers(m):
     return set()
 
 
-APPLY_ORDER = ("stock", "scenes", "shows", "modules", "positions", "inventory")
+APPLY_ORDER = ("stock", "racks", "ematches", "scenes", "shows", "modules", "positions", "inventory")
 PER_SHOW = ("positions", "inventory")
 
 
@@ -480,7 +482,7 @@ def merge_import(lib, doc, mode, show=None):
                 for p in pasted:
                     o = olds.get(_key(k, p))
                     if isinstance(o, dict) and isinstance(p, dict):
-                        for f in ("inventory", "positions", "module_positions"):
+                        for f in ("inventory", "positions", "module_positions", "rack_modules", "wire_slack_m", "rack_gap_m"):
                             if f in o and f not in p:
                                 p[f] = o[f]
             items = pasted
@@ -693,7 +695,7 @@ def stock_lines(lib, show=None):
 EXPORT_VERSION = 1
 HEADER_KEYS = ("cobra_export", "kind", "exported", "app_version", "source_rev", "show_name")
 COPY_SUFFIX = "(imported)"
-EXPORT_SECTIONS = ("shows", "scenes", "stock", "modules")
+EXPORT_SECTIONS = ("shows", "scenes", "stock", "modules", "racks", "ematches")
 
 
 def _stable(x):
@@ -718,9 +720,14 @@ def export_header(kind, rev, date=None):
             "app_version": "tools/scenes.py", "source_rev": rev}
 
 
+def _tubes(entry):
+    """An inventory entry's tubes that are objects."""
+    return [t for t in entry.get("tubes") or [] if isinstance(t, dict)] if isinstance(entry.get("tubes"), list) else []
+
+
 def export_show(lib, show, rev=None, date=None):
     """One show and everything needed to recreate it elsewhere: the show (cue map, positions, module positions,
-    archived / fired fields), its scenes, the stock items its cues use (whole) and the planned modules it needs."""
+    archived / fired fields), its scenes, the stock items its cues use (whole), the planned modules and the racks it needs."""
     lib = migrate_cue_maps(lib)
     sh = find_show(lib, show)
     ids = list(dict.fromkeys(x for x in sh.get("scene_ids", []) if isinstance(x, str)))
@@ -735,6 +742,11 @@ def export_show(lib, show, rev=None, date=None):
     doc = export_header("show", rev, date)
     doc.update({"show_name": sh.get("name"), "v": 1, "stock": stock, "modules": modules, "scenes": scenes,
                 "shows": [sh], "inventory": []})
+    rack_ids = {t.get("rack_id") for e in sh.get("inventory") or [] if isinstance(e, dict) for t in _tubes(e)}
+    rack_ids |= {m.get("rack_id") for m in sh.get("rack_modules") or [] if isinstance(m, dict)}
+    racks = [r for r in lib.get("racks") or [] if isinstance(r, dict) and r.get("id") in rack_ids]
+    if racks:
+        doc["racks"] = racks
     return json.loads(json.dumps(doc))
 
 
@@ -797,11 +809,12 @@ def _mod_name(m):
 def merge_export(lib, src, replace=()):
     """(merged library, items) for an export file's library `src` imported into `lib`. items: [dict(section, key,
     name, status: new|same|differs, action: add|skip|keep|copy|replace, existing, copy_name)]. Neither argument
-    is changed. `replace`: keys ("shows:<id>", "scenes:<id>", "stock:<id>", "modules:<channel>") to replace."""
+    is changed. `replace`: keys ("shows:<id>", "scenes:<id>", "stock:<id>", "modules:<channel>",
+    "racks:<id>") to replace."""
     replace = set(replace)
     out = json.loads(json.dumps(migrate_cue_maps(lib)))
     src = json.loads(json.dumps(src))
-    items, stock_map, scene_map = [], {}, {}
+    items, stock_map, scene_map, rack_map = [], {}, {}, {}
 
     def item(section, key, name, status, action, **kw):
         items.append(dict(section=section, key=key, name=name, status=status, action=action, **kw))
@@ -862,6 +875,33 @@ def merge_export(lib, src, replace=()):
                 rest.insert(min(at, len(rest)), m)
                 out["modules"] = rest
 
+    for r in src.get("racks") or []:
+        racks = out.setdefault("racks", [])
+        key = f"racks:{r.get('id')}"
+        match = next((x for x in racks if x.get("id") == r.get("id")), None) or \
+            next((x for x in racks if _norm(x.get("name")) == _norm(r.get("name"))), None)
+        rack_map[r["id"]] = match["id"] if match else r["id"]
+        if match is None:
+            item("racks", key, r.get("name"), "new", "add")
+            racks.append(r)
+        elif _same(no_id(match), no_id(r)):
+            item("racks", key, r.get("name"), "same", "skip", existing=match.get("name"))
+        else:
+            take = key in replace
+            item("racks", key, r.get("name"), "differs", "replace" if take else "keep", existing=match.get("name"))
+            if take:
+                racks[racks.index(match)] = dict(r, id=match["id"])
+
+    for e in src.get("ematches") or []:    # lengths not listed here are added; the counts here never change
+        have = any(x.get("length_m") == e.get("length_m") for x in out.get("ematches") or [])
+        item("ematches", f"ematches:{e.get('length_m')}", _label("ematches", e), "same" if have else "new",
+             "skip" if have else "add")
+        if not have:
+            out.setdefault("ematches", []).append(e)
+
+    def rack_to(x):
+        return dict(x, rack_id=rack_map[x["rack_id"]]) if isinstance(x, dict) and x.get("rack_id") in rack_map else x
+
     def place(section, inc, prefix, id_map):
         lst = out.setdefault(section, [])
         key = f"{section}:{inc.get('id')}"
@@ -899,6 +939,10 @@ def merge_export(lib, src, replace=()):
         if isinstance(sh.get("inventory"), list):
             sh["inventory"] = [dict(e, stock_id=stock_map[e["stock_id"]]) if isinstance(e, dict) and
                                e.get("stock_id") in stock_map else e for e in sh["inventory"]]
+            sh["inventory"] = [dict(e, tubes=[rack_to(t) for t in _tubes(e)]) if isinstance(e, dict) and _tubes(e)
+                               else e for e in sh["inventory"]]
+        if isinstance(sh.get("rack_modules"), list):
+            sh["rack_modules"] = [rack_to(m) for m in sh["rack_modules"]]
         place("shows", sh, "sh", None)
     return out, items
 
@@ -1524,6 +1568,79 @@ def selftest():
     check([s for s in out4["shows"] if s["id"] == "xmas"] == [fx_["shows"][0]] and
           out4["stock"][1] == dict(fx_["stock"][1], qty=9) and out4["modules"][0] == fx_["modules"][0] and
           len(out4["shows"]) == len(ch["shows"]), f"--overwrite {out4}")
+    # ---- racks, tubes and e-matches
+    rk = json.loads(json.dumps(fx_))
+    rk["racks"] = [{"id": "rack-a", "name": "A", "rows": 5, "cols": 10},
+                   {"id": "rack-b", "name": "B", "rows": 2, "cols": 4, "spacing_m": 0.1, "first_tube": "back-right"},
+                   {"id": "rack-z", "name": "Z", "rows": 1, "cols": 1}]
+    rk["ematches"] = [{"length_m": 1}, {"length_m": 2, "count": 120}]
+    xm = rk["shows"][0]
+    xm["inventory"][0].update(qty=2, tubes=[{"rack_id": "rack-a", "tube": 50}, {"rack_id": "rack-b", "tube": 1}])
+    xm["rack_modules"] = [{"rack_id": "rack-a", "channel": 0, "side": "left", "gap_m": 0.5}]
+    xm["wire_slack_m"] = 0.2
+    xm["rack_gap_m"] = 0.4
+    check(validate(rk) == ([], []), f"racks are valid {validate(rk)}")
+    plain = json.loads(json.dumps(rk))
+    for k in ("racks", "ematches"):
+        del plain[k]
+    for k in ("rack_modules", "wire_slack_m", "rack_gap_m"):
+        del plain["shows"][0][k]
+    del plain["shows"][0]["inventory"][0]["tubes"]
+    check(show_csv(rk, "xmas") == show_csv(plain, "xmas"), "racks and tubes do not change the CSV")
+
+    def rack_msgs(change):
+        x = json.loads(json.dumps(rk))
+        change(x)
+        return validate(x)
+
+    def first(x):
+        return x["shows"][0]["inventory"][0]
+    for what, change, needle in (
+            ("rack id twice", lambda x: x["racks"][1].update(id="rack-a"), "used twice"),
+            ("rows 0", lambda x: x["racks"][0].update(rows=0), "racks[0].rows"),
+            ("cols 51", lambda x: x["racks"][0].update(cols=51), "racks[0].cols"),
+            ("rows 2.5", lambda x: x["racks"][0].update(rows=2.5), "racks[0].rows"),
+            ("spacing 0", lambda x: x["racks"][0].update(spacing_m=0), "racks[0].spacing_m"),
+            ("depth spacing", lambda x: x["racks"][0].update(spacing_depth_m="x"), "racks[0].spacing_depth_m"),
+            ("height", lambda x: x["racks"][0].update(height_m=-1), "racks[0].height_m"),
+            ("corner", lambda x: x["racks"][0].update(first_tube="middle"), "racks[0].first_tube"),
+            ("numbering", lambda x: x["racks"][0].update(numbering="zigzag"), "racks[0].numbering"),
+            ("length 0", lambda x: x["ematches"][0].update(length_m=0), "ematches[0].length_m"),
+            ("length twice", lambda x: x["ematches"][0].update(length_m=2), "listed twice"),
+            ("count", lambda x: x["ematches"][1].update(count=1.5), "ematches[1].count"),
+            ("racks not a list", lambda x: x.update(racks={}), '"racks"'),
+            ("tube twice", lambda x: first(x).update(tubes=[{"rack_id": "rack-a", "tube": 1}] * 2), "already used"),
+            ("tube 0", lambda x: first(x)["tubes"][0].update(tube=0), "tubes[0].tube"),
+            ("tube without a rack", lambda x: first(x)["tubes"][0].pop("rack_id"), "tubes[0].rack_id"),
+            ("side", lambda x: x["shows"][0]["rack_modules"][0].update(side="top"), "rack_modules[0].side"),
+            ("gap", lambda x: x["shows"][0]["rack_modules"][0].update(gap_m=-1), "rack_modules[0].gap_m"),
+            ("rack module twice", lambda x: x["shows"][0]["rack_modules"].append({"rack_id": "rack-a", "channel": 0}),
+             "placed twice"),
+            ("slack", lambda x: x["shows"][0].update(wire_slack_m="x"), "wire_slack_m"),
+            ("rack gap", lambda x: x["shows"][0].update(rack_gap_m=-1), "rack_gap_m")):
+        errs, _ = rack_msgs(change)
+        check(any(needle in e for e in errs), f"racks, {what}: {errs}")
+    for what, change, needle in (
+            ("out of range", lambda x: x["racks"][0].update(rows=4), "has only 40 tubes, not a tube 50"),
+            ("unknown rack", lambda x: x["racks"].pop(1), "'rack-b' is not in the racks"),
+            ("tubes and qty", lambda x: first(x).update(qty=4), "2 tube(s) but qty is 4"),
+            ("same name", lambda x: x["racks"][1].update(name="a"), "is named 'a' too"),
+            ("no module", lambda x: x["shows"][0]["rack_modules"][0].update(channel=9), "no planned module on channel 9")):
+        errs, warns = rack_msgs(change)
+        check(not errs and any(needle in w for w in warns), f"racks, {what}: {errs} {warns}")
+    rdoc = export_show(rk, "xmas", rev=1, date="2026-12-21")
+    check([r["id"] for r in rdoc["racks"]] == ["rack-a", "rack-b"] and "ematches" not in rdoc,
+          "a show export carries the racks it uses, not the e-matches owned")
+    _, _, rsrc = read_export(rdoc)
+    rgone = json.loads(json.dumps(gone))
+    rgone["racks"] = [{"id": "mine", "name": "a", "rows": 5, "cols": 10}]    # rack A under another id
+    rout, ritems = merge_export(rgone, rsrc)
+    rshow = [s for s in rout["shows"] if s["id"] == "xmas"][0]
+    check([r["id"] for r in rout["racks"]] == ["mine", "rack-b"] and
+          [t["rack_id"] for t in rshow["inventory"][0]["tubes"]] == ["mine", "rack-b"] and
+          rshow["rack_modules"][0]["rack_id"] == "mine" and validate(rout)[0] == [], f"racks follow the match {ritems}")
+    check(_same(merge_export(rk, read_export(export_library(rk))[2])[0], migrate_cue_maps(rk)), "racks: export onto itself")
+
     # a whole-library export survives with its archived and fired fields
     ldoc = export_library(fx_, rev=3, date="2026-12-21")
     k2, _, lsrc = read_export(json.loads(json.dumps(ldoc)))

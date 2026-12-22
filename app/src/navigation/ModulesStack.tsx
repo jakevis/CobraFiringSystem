@@ -2,9 +2,10 @@ import { createNativeStackNavigator } from "@react-navigation/native-stack";
 
 import ModuleDetailScreen from "../screens/ModuleDetailScreen";
 import ModulesScreen, { ModulesView } from "../screens/ModulesScreen";
+import type { WireView } from "../screens/WireUpPanel";
 
 export type ModulesStackParamList = {
-  ModuleList: { view?: ModulesView } | undefined;
+  ModuleList: { view?: ModulesView; wire?: WireView } | undefined;
   ModuleDetail: { id: number };
 };
 

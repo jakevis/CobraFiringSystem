@@ -4,7 +4,7 @@
  *   batteries, signal, 18-dot continuity strip). Phone: tap a row for its
  *   detail. iPad: master-detail, the list beside the selected module.
  * - Wire up: the wiring checklist for the picked show, per channel, with
- *   live continuity (WireUpPanel). Field work at the rack, so it sits with
+ *   live continuity, the loading map and the racks owned (WireUpPanel). Field work at the rack, so it sits with
  *   the modules rather than in the Library; it shares the picked show with
  *   Library Cues and Stock.
  */
@@ -30,7 +30,7 @@ import type { ModulesStackParamList } from "../navigation/ModulesStack";
 import type { RootTabParamList } from "../navigation/RootTabs";
 import { COLORS, RADIUS, SPACE } from "../theme";
 import { ModuleDetailPanel } from "./ModuleDetailScreen";
-import WireUpPanel from "./WireUpPanel";
+import WireUpPanel, { WIRE_VIEWS } from "./WireUpPanel";
 
 export const MODULES_VIEWS = ["Modules", "Wire up"] as const;
 export type ModulesView = (typeof MODULES_VIEWS)[number];
@@ -80,7 +80,11 @@ export default function ModulesScreen({ navigation, route }: Props) {
     return (
       <Screen title="Modules" refreshControl={refresh} maxWidth={MODULES_WIDTH}>
         {head}
-        <WireUpPanel onOpenScene={(id) => navigation.navigate("Library", { screen: "SceneEdit", params: { id }, initial: false })} />
+        <WireUpPanel
+          view={route.params?.wire && WIRE_VIEWS.includes(route.params.wire) ? route.params.wire : "List"}
+          onView={(wire) => navigation.setParams({ wire })}
+          onOpenScene={(id) => navigation.navigate("Library", { screen: "SceneEdit", params: { id }, initial: false })}
+        />
       </Screen>
     );
   }

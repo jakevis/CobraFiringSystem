@@ -49,3 +49,37 @@ export function calibreText(mm: number, u: Units): string {
   const inch = Math.round((mm / 25.4) * 4) / 4;
   return `${mm} mm (${inch} in)`;
 }
+
+// ---------------------------------------------------------------- short lengths
+
+/**
+ * Short lengths (tube spacing, rack height, wire): metres, or inches when
+ * feet are chosen. E-match lengths themselves always read in metres, as on
+ * the packet.
+ */
+export const M_PER_IN = 0.0254;
+export const shortUnit = (u: Units) => (u === "ft" ? "in" : "m");
+
+/** Metres -> "0.075" (to the millimetre) or "3" (inches, to a tenth). */
+export function shortValue(m: number, u: Units): string {
+  return u === "ft" ? String(Math.round((m / M_PER_IN) * 10) / 10) : String(Math.round(m * 1000) / 1000);
+}
+
+export function shortText(m: number, u: Units): string {
+  return `${shortValue(m, u)} ${shortUnit(u)}`;
+}
+
+/** A wire length to cut, never shown shorter than it is: "0.4 m" or "16 in". */
+export function wireText(m: number, u: Units): string {
+  return u === "ft" ? `${Math.ceil(m / M_PER_IN - 1e-6)} in` : `${Math.ceil(m * 10 - 1e-6) / 10} m`;
+}
+
+/** Typed text -> metres (to 0.1 mm). Empty = undefined. Above 0, or 0 and up with `zero`. */
+export function parseShort(text: string, u: Units, zero = false): LengthParse {
+  const t = text.trim().replace(",", ".");
+  if (!t) return { ok: true, value: undefined };
+  const v = /^\d*\.?\d+$/.test(t) ? Number(t) : NaN;
+  const what = u === "ft" ? "inches" : "metres";
+  if (!(zero ? v >= 0 : v > 0)) return { ok: false, error: `A number of ${what}${zero ? "" : " above 0"}.` };
+  return { ok: true, value: Math.round((u === "ft" ? v * M_PER_IN : v) * 10000) / 10000 };
+}

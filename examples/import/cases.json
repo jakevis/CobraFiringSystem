@@ -14,7 +14,9 @@
   {"import": "positions-effects.json", "base": "../library.json", "mode": "replace", "expected": "positions-effects.replace.expected.json"},
   {"import": "retailer-order.txt", "base": "../library.json", "mode": "add", "expected": "retailer-order.add.expected.json"},
   {"import": "retailer-order.txt", "base": "../library.json", "mode": "replace", "expected": "retailer-order.replace.expected.json"},
+  {"import": "racks.json", "base": "../library.json", "mode": "add", "expected": "racks.add.expected.json"},
   {"import": "bad-effects.json", "base": "../library.json", "mode": "add", "expected": "error"},
+  {"import": "bad-racks.json", "base": "../library.json", "mode": "add", "expected": "error"},
   {"import": "bad.json", "base": "../library.json", "mode": "add", "expected": "error"},
   {"import": "bad.json", "base": "../library.json", "mode": "replace", "expected": "error"}
 ]

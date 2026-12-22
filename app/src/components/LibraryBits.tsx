@@ -17,7 +17,7 @@ import { useLibrary } from "../hooks/useLibrary";
 import { useLayout } from "../hooks/useLayout";
 import { useNow } from "../hooks/useNow";
 import { COLORS, ELEVATION, HAIRLINE, RADIUS, SPACE, TOUCH, TOUCH_MIN, TYPE } from "../theme";
-import { Button, Tap } from "./ui";
+import { Button, IconButton, Tap } from "./ui";
 
 // ---------------------------------------------------------------- Field
 
@@ -92,6 +92,38 @@ export function Field<T>({
         style={[styles.input, error ? styles.inputError : null]}
       />
       {error ? <Text style={styles.fieldError}>{error}</Text> : hint ? <Text style={styles.fieldHint}>{hint}</Text> : null}
+    </View>
+  );
+}
+
+/** A number changed with - and +, with its label and an optional hint. */
+export function Stepper({
+  label,
+  text,
+  onStep,
+  canLess = true,
+  canMore = true,
+  hint,
+}: {
+  label: string;
+  /** The value as shown. */
+  text: string;
+  onStep: (dir: -1 | 1) => void;
+  canLess?: boolean;
+  canMore?: boolean;
+  hint?: string;
+}) {
+  return (
+    <View style={styles.stepper}>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text style={styles.fieldLabel}>{label}</Text>
+        {hint ? <Text style={styles.fieldHint}>{hint}</Text> : null}
+      </View>
+      <IconButton icon="remove" accessibilityLabel={`${label}: less`} disabled={!canLess} onPress={() => onStep(-1)} />
+      <Text style={styles.stepperText} accessibilityLabel={`${label}: ${text}`}>
+        {text}
+      </Text>
+      <IconButton icon="add" accessibilityLabel={`${label}: more`} disabled={!canMore} onPress={() => onStep(1)} />
     </View>
   );
 }
@@ -419,6 +451,8 @@ export function CuePicker({
 }
 
 const styles = StyleSheet.create({
+  stepper: { flexDirection: "row", alignItems: "center", gap: SPACE.sm },
+  stepperText: { ...TYPE.headline, color: COLORS.text, minWidth: 56, textAlign: "center", ...TYPE.num },
   flex: { flex: 1, paddingHorizontal: SPACE.sm },
   wide: { paddingHorizontal: SPACE.sm },
   stackButtons: { gap: SPACE.sm },

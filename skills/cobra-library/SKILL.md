@@ -84,6 +84,8 @@ nothing.
  "source": "where it came from, e.g. the order number",
  "show":      "the show the cue map goes into (id or name)",
  "stock":     [ ... ],
+ "racks":     [ ... ],
+ "ematches":  [ ... ],
  "positions": [ ... ],
  "modules":   [ ... ],
  "inventory": [ ... ],
@@ -97,7 +99,7 @@ JSON: double quotes, no comments, no trailing commas.
 
 ### Shared parts and each show's cue map
 
-`stock`, `modules`, `scenes` and `shows` are shared by every show. The
+`stock`, `racks`, `ematches`, `modules`, `scenes` and `shows` are shared by every show. The
 **cue map** belongs to one show: its `inventory` (which firework is on
 which cue), its `positions`, and where each module stands (a module's
 `position_id`). Two shows can load different fireworks on the same cue.
@@ -243,6 +245,25 @@ cues in shows that are not archived: a show with `"archived": true` claims
 no stock. Never add or change `archived`, `fired`, `fired_pieces` or
 `last_fired` on a show; the app sets them.
 
+### racks: the mortar racks owned (only when the person describes them)
+
+`{"id": "rack-a", "name": "A", "rows": 5, "cols": 10, "spacing_m": 0.075, "height_m": 0.3}`.
+`id`, `name`, `rows` (front to back, 1-50) and `cols` (tubes in a row, 1-50)
+required. The rest only when the person measured it, never guessed:
+`spacing_m` (centre of one tube to the centre of the next, metres),
+`spacing_depth_m` (front to back, only if it differs), `height_m` (ground to
+the top of the tubes). `first_tube` (`front-left`, `front-right`,
+`back-left`, `back-right`) and `numbering` (`rows` or `columns`) only when
+tube 1 is not front left with the numbers running along the rows. Keep
+names short ("A"): tubes are called A1, A2 and so on.
+
+### ematches: the e-matches owned, by wire length
+
+`{"length_m": 2, "count": 120}`. Each length once; leave `count` out for
+plenty. Three packs of 40 is 120. These are not `stock`. Only when the
+person asks for racks or wire lengths: on an order sheet, e-matches are
+supplies and stay left out.
+
 ### positions: where things stand (only from a person's layout)
 
 `{"id": "centre", "name": "Centre", "x_m": 15, "depth_m": 3}`. `id` a
@@ -282,6 +303,10 @@ channel, so they have no `id`.
   exactly as in the stock item's `variants`.
 - `position_id`: only when this cue fires from somewhere other than its
   module's position (on a cable or breakout).
+- `tubes`: the rack tubes the shells of this cue sit in, one per shell (as
+  many as `qty`): `[{"rack_id": "rack-a", "tube": 49}, {"rack_id": "rack-a", "tube": 50}]`.
+  Only from a loading plan the person gave. A tube is used once in a show.
+  A label like "(A49-B1)" means A49, A50, then B1 when rack A has 50 tubes.
 - **Never invent wiring.** Channels and cues come only from a plan the
   person gave you. If they ask you to make a plan, propose it in words
   first and wait for a yes.
@@ -481,7 +506,7 @@ Run through this list every time:
 7. Channels 0-199, cues 1-18, nothing invented; no two inventory entries
    on the same channel and cue (several pieces on one cue are one entry
    with `qty`); no channel covered by two modules (a 36M
-   takes two).
+   takes two); no rack tube used twice, and every tube is in its rack.
 8. Scene times in hundredths of a second, whole numbers.
 9. The summary after the block counts **items**, then **pieces** (shells
    counted as shells, so a box of 6 is 6; a compound as one; a cake as
