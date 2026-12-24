@@ -43,6 +43,7 @@ import {
   wirePlan,
 } from "../src/library/racks";
 import { describeKey, differingKeys, itemKeys, rebase, stableStringify } from "../src/library/sync";
+import { applyLayout, assign, showLayouts } from "../src/library/layout";
 import { cueLeans } from "../src/sim/effects";
 import { validateLibrary } from "../src/library/validate";
 
@@ -266,6 +267,69 @@ check("plan: texts", [countsText(plan.counts), cueWireText(plan, showById(loaded
     const bad = { ...set, shows: set.shows.map((s) => ({ ...s, rack_angles: [{ rack_id: "rack-a", fan_deg: 60 }, { rack_id: "rack-a" }] })) };
     check("show angle: too big, or a rack twice", validateLibrary(bad).errors.length, 4);
     check("angle in words", [{ lean: 0, fan: 0 }, { lean: -20, fan: 10 }].map(anglesText), ["Straight up", "Leans 20° left, fan 10°"]);
+  }
+  // ---- layouts: two racks, a 36M between them (front of A, back of B) and an 18M at the right end of B
+  {
+    const racks: Rack[] = ["a", "b"].map((k) => ({ id: `rack-${k}`, name: k.toUpperCase(), rows: 5, cols: 10, spacing_m: 0.068, height_m: 0.305 }));
+    const types = ["s1", "s2", "s3"];
+    const inventory: InventoryItem[] = Array.from({ length: 54 }, (_, k) => {
+      const [channel, cue] = [Math.floor(k / 18), (k % 18) + 1];
+      return { id: `c${channel}-${cue}`, channel, cue, name: `Shell (${k})`, stock_id: types[k % 3], ...(k % 18 < 15 ? { qty: 2 } : {}) } as InventoryItem;
+    });
+    const events = inventory.map((i, k) => ({ t: ((k * 7) % 54) * 100, channel: i.channel, cue: i.cue }));
+    const lib0: Library = {
+      ...emptyLibrary(),
+      racks,
+      stock: types.map((id) => ({ id, name: `Kind ${id}`, qty: 99, category: "shell" })),
+      ematches: [{ length_m: 1 }, { length_m: 2 }],
+      scenes: [{ id: "s", name: "S", trigger_channel: 10, trigger_button: 1, return_channel: 0, events }] as Library["scenes"],
+      shows: [
+        {
+          id: "x", name: "X", scene_ids: ["s"], inventory, wire_slack_m: 0.2,
+          modules: [{ channel: 0, type: "36M" }, { channel: 2, type: "18M" }],
+          rack_modules: [{ rack_id: "rack-a", channel: 0, side: "front", gap_m: 0.2 }, { rack_id: "rack-b", channel: 0, side: "back", gap_m: 0.2 }, { rack_id: "rack-b", channel: 2, side: "right", gap_m: 0.1 }],
+        },
+      ],
+    };
+    const cues = (l: Library) => showById(l, "x")!.inventory!;
+    const whole = (l: Library) => {
+      const t = cues(l).flatMap((i) => cueTubes(i).map((r) => `${r.rack_id}/${r.tube}`));
+      return [t.length, new Set(t).size, cues(l).every((i) => cueTubes(i).length === (i.qty ?? 1)), wirePlan(l, "x").problems.length];
+    };
+    const l0 = showLayouts(lib0, "x");
+    const by = Object.fromEntries(l0.layouts.map((l) => [l.kind, l]));
+    check("layout: nothing loaded yet, every cue placed once", [l0.loaded, ...["wires", "types", "order"].map((k) => whole(applyLayout(lib0, "x", k as "wires")))], [false, ...[0, 1, 2].map(() => [99, 99, true, 0])]);
+    check("layout: shortest has the fewest longer wires", [by.wires.longer < by.order.longer, by.wires.longer <= by.types.longer], [true, true]);
+    check("layout: by type changes kind least", [by.types.changes <= 4, by.types.changes < by.order.changes], [true, true]);
+    check("layout: the numbers shown are what you get", (["wires", "types", "order"] as const).map((k) => showLayouts(applyLayout(lib0, "x", k), "x").now.longer), [by.wires.longer, by.types.longer, by.order.longer]);
+    check("layout: choosing it again moves nothing", (["wires", "types", "order"] as const).map((k) => showLayouts(applyLayout(lib0, "x", k), "x").layouts.find((l) => l.kind === k)!.moved), [0, 0, 0]);
+    check("layout: firing order is the old fill", cues(applyLayout(lib0, "x", "order")).map((i) => tubesText(lib0, cueTubes(i))), cues(applyFill(lib0, "x", fillInOrder(lib0, "x").fill)).map((i) => tubesText(lib0, cueTubes(i))));
+    check("layout: scenes and cues untouched", [stableStringify(applyLayout(lib0, "x", "wires").scenes), cues(applyLayout(lib0, "x", "types")).map((i) => [i.id, i.channel, i.cue])], [stableStringify(lib0.scenes), inventory.map((i) => [i.id, i.channel, i.cue])]);
+    // names, notes and ticks
+    const named = applyLayout(lib0, "x", "order");
+    const lab: Library = { ...named, shows: named.shows.map((s) => ({ ...s, inventory: s.inventory!.map((i) => ({ ...i, wired: true, name: `Shell (${tubesText(named, cueTubes(i)).replace(/, /g, " + ")})`, notes: `Rack tubes ${tubesText(named, cueTubes(i))}. Loud` })) })) };
+    const re = applyLayout(lab, "x", "wires");
+    check("layout: labels in names follow the tubes", cues(re).every((i) => { const l = readLabel(re, i.name); return l !== null && "tubes" in l && tubesText(re, l.tubes) === tubesText(re, cueTubes(i)); }), true);
+    check("layout: and the ones in notes", cues(re).filter((i) => cueTubes(i).length > 1 && !String(i.name).includes("+")).every((i) => i.notes === `Rack tubes ${tubesText(re, cueTubes(i))}. Loud`), true);
+    check("layout: no name the script file refuses", validateLibrary(re).errors, []);
+    check("layout: says how many wired cues move", showLayouts(lab, "x").layouts.map((l) => l.wired === l.moved), [true, true, true]);
+    check("label: shells apart", ((l) => l && "tubes" in l && tubesText(lib0, l.tubes))(readLabel(lib0, "Shell (A1 + A5-A6)")), "A1, A5-A6");
+    // too small, and spots that keep their own rack
+    const small = { ...lib0, racks: [{ ...racks[0] }] };
+    const s = showLayouts(small, "x").layouts;
+    check("layout: what does not fit is said, the rest is placed", s.map((l) => [l.skipped.length > 0, whole(applyLayout(small, "x", l.kind))[0]]), [[true, 50], [true, 50], [true, 50]]);
+    const spots = { ...lib0, shows: lib0.shows.map((x) => ({ ...x, positions: [{ id: "l", name: "L", x_m: -5 }, { id: "r", name: "R", x_m: 5 }], module_positions: [{ channel: 0, position_id: "l" }, { channel: 2, position_id: "r" }], inventory: x.inventory!.filter((i) => i.channel !== 1) })) };
+    check("layout: a firing position keeps its own rack", (["wires", "types", "order"] as const).map((k) => cues(applyLayout(spots, "x", k)).every((i) => cueTubes(i).every((t) => t.rack_id === (i.channel === 0 ? "rack-a" : "rack-b")))), [true, true, true]);
+    check("layout: no show, no harm", [applyLayout(lib0, "nope", "wires") === lib0, showLayouts(lib0, "nope").layouts.length], [true, 3]);
+    // the assignment itself, against trying everything
+    let bad = 0;
+    for (let n = 0; n < 60; n++) {
+      const cost = Array.from({ length: 4 }, (_, i) => Array.from({ length: 5 }, (_, j) => (n * 31 + i * i * 17 + j * 13 * (i + 1) + n * j * 7) % 23));
+      const tryAll = (i: number, used: number[]): number => (i === 4 ? 0 : Math.min(...[0, 1, 2, 3, 4].filter((j) => !used.includes(j)).map((j) => cost[i][j] + tryAll(i + 1, [...used, j]))));
+      const got = assign(cost);
+      if (new Set(got).size !== 4 || got.reduce((a, j, i) => a + cost[i][j], 0) !== tryAll(0, [])) bad++;
+    }
+    check("assign: always the cheapest", bad, 0);
   }
   const r10 = { ...ra, rows: 1, cols: 3 };
   check("tube angle: straight unless set", [1, 2, 3].map((t) => tubeLean(r10, t)), [0, 0, 0]);

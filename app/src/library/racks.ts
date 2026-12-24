@@ -275,7 +275,7 @@ function homeRack(show: Show | null, channel: number, tubes: Map<string, number>
 }
 
 /** Left edge of each rack, standing in a row with their fronts in line. */
-function rackRow(racks: Rack[], gap: number): Map<string, number> {
+export function rackRow(racks: Rack[], gap: number): Map<string, number> {
   const at = new Map<string, number>();
   let x = 0;
   for (const r of racks) {
@@ -624,6 +624,12 @@ export function readLabel(lib: Library, name: string): Label | null {
     const out = refs.find((t) => !tubePlace(rackById(lib, t.rack_id)!, t.tube));
     return out ? `${text}: rack ${rackById(lib, out.rack_id)!.name} has only ${rackSize(rackById(lib, out.rack_id)!)} tubes` : null;
   };
+  // "(A1 + A5-A6)": a cue whose shells are apart (a comma cannot be in a name)
+  if (/[+,]/.test(text)) {
+    const parts = text.split(/[+,]/).map((s) => readLabel(lib, `(${s.trim()})`) ?? { error: `${text}: no rack with that name` });
+    const bad = parts.find((p) => "error" in p);
+    return bad ?? { tubes: parts.flatMap((p) => ("tubes" in p ? p.tubes : [])) };
+  }
   const single = one(text);
   if (single) {
     const e = why([single]);

@@ -277,6 +277,11 @@ e-matches never change the CSV or the stock.
   cue's name ("(A4)", "(A1-A4)", "(A49-B1)" running on into the next rack
   in the list), or in firing order, where cues at different firing
   positions never share a rack.
+- **Layout** lays out the whole show again, each firing position in its own
+  racks: *shortest wires* (fewest tubes that need more than the shortest
+  e-match, then fewest metres), *grouped by shell type* (each rack sorted by
+  kind) or *firing order*. Only `tubes` change, and a tube label in a cue's
+  name and notes; shells of one cue that are apart read "(A1 + A5-A6)".
 
 ## Import
 

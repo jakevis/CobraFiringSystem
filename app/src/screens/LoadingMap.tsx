@@ -8,7 +8,7 @@
  * Wire lengths are an estimate (library/racks.ts) and always called one.
  */
 import Ionicons from "@expo/vector-icons/Ionicons";
-import { useState } from "react";
+import { useState, useMemo } from "react";
 import { ScrollView, StyleSheet, Text, View } from "react-native";
 
 import { AngleSteppers, ChipGrid, Sheet, Stepper } from "../components/LibraryBits";
@@ -43,6 +43,7 @@ import {
   WirePlan,
   withTubes,
 } from "../library/racks";
+import { applyLayout, Layout, LayoutKind, showLayouts } from "../library/layout";
 import { COLORS, HAIRLINE, RADIUS, SPACE, TOUCH_MIN, TYPE } from "../theme";
 
 /** Shell kinds: a colour and a shape each, so colour is never the only sign. */
@@ -199,6 +200,76 @@ function AngleSheet({ show, rack, onClose }: { show: Show; rack: Rack; onClose: 
   );
 }
 
+const LAYOUT_TEXT: Record<LayoutKind, { title: string; text: string }> = {
+  wires: { title: "Shortest wires", text: "As few longer wires as possible. A cue's shells stay together where they can." },
+  types: { title: "Grouped by shell type", text: "Shells of one kind stand together in each rack. Quicker to load and check." },
+  order: { title: "Firing order", text: "Tube 1 fires first, then on through the rack." },
+};
+
+/** Choose how the shells are spread over the tubes. Cues and timing stay as they are. */
+function LayoutSheet({ show, onClose }: { show: Show; onClose: () => void }) {
+  const { lib, mutate } = useLibrary();
+  const all = useMemo(() => showLayouts(lib, show.id), [lib, show.id]);
+  const [kind, setKind] = useState<LayoutKind>(() => (["types", "order"] as const).find((k) => all.layouts.some((l) => l.kind === k && !l.moved)) ?? "wires");
+  const pick = all.layouts.find((l) => l.kind === kind)!;
+  const use = () => {
+    mutate([], (l) => applyLayout(l, show.id, kind));
+    onClose();
+  };
+  const facts = (l: Layout) =>
+    `${l.longer} longer wire${l.longer === 1 ? "" : "s"} · ${l.changes} change${l.changes === 1 ? "" : "s"} of shell type along the racks`;
+  return (
+    <Sheet
+      visible
+      onClose={onClose}
+      title="Layout"
+      footer={
+        !pick.moved ? (
+          <Button label="Done" variant="filled" onPress={onClose} />
+        ) : all.loaded ? (
+          <ConfirmButton label={`Use: ${LAYOUT_TEXT[kind].title.toLowerCase()}`} confirmLabel={`Tap to move ${pick.moved} cue${pick.moved === 1 ? "" : "s"}`} onConfirm={use} />
+        ) : (
+          <Button label={`Use: ${LAYOUT_TEXT[kind].title.toLowerCase()}`} variant="filled" onPress={use} />
+        )
+      }
+    >
+      <Text style={styles.p}>Which shell goes in which tube. Cues and timing stay the same, so a show already on the remote still fires the same.</Text>
+      {all.layouts.map((l) => {
+        const on = l.kind === kind;
+        return (
+          <Tap key={l.kind} onPress={() => setKind(l.kind)} accessibilityRole="radio" accessibilityState={{ checked: on }} style={[styles.choice, on && styles.choiceOn]} pressedStyle={{ opacity: 0.7 }}>
+            <Ionicons name={on ? "radio-button-on" : "radio-button-off"} size={22} color={on ? COLORS.accent : COLORS.text3} />
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <Text style={styles.strong}>
+                {LAYOUT_TEXT[l.kind].title}
+                {l.moved ? "" : " (as it is now)"}
+              </Text>
+              <Text style={styles.small}>{LAYOUT_TEXT[l.kind].text}</Text>
+              <Text style={styles.p}>{facts(l)}</Text>
+            </View>
+          </Tap>
+        );
+      })}
+      {all.loaded && all.layouts.every((l) => l.moved) ? (
+        <Text style={styles.small}>
+          Now: {all.now.longer} longer wire{all.now.longer === 1 ? "" : "s"}, {all.now.changes} changes of shell type. Tubes you picked by hand are replaced.
+        </Text>
+      ) : null}
+      {pick.wired ? (
+        <Text style={styles.warn}>
+          {pick.wired} cue{pick.wired === 1 ? " that moves is" : "s that move are"} already ticked as wired. If those shells are in the racks, they have to be moved too.
+        </Text>
+      ) : null}
+      {pick.skipped.length ? (
+        <Text style={styles.warn}>
+          No room in the racks for {pick.skipped.length} cue{pick.skipped.length === 1 ? "" : "s"}: {pick.skipped.slice(0, 6).map((i) => `${i.channel}/${i.cue}`).join(", ")}
+          {pick.skipped.length > 6 ? " and more" : ""}.
+        </Text>
+      ) : null}
+    </Sheet>
+  );
+}
+
 function SideSheet({ show, plan, channel, onClose }: { show: Show; plan: WirePlan; channel: number; onClose: () => void }) {
   const { mutate } = useLibrary();
   const units = useUnits();
@@ -257,6 +328,7 @@ export default function LoadingMap({ show, plan, onRacks }: { show: Show; plan: 
   const [editing, setEditing] = useState<Editing | null>(null);
   const [side, setSide] = useState<number | null>(null);
   const [angled, setAngled] = useState<string | null>(null);
+  const [laying, setLaying] = useState(false);
   const racks = lib.racks ?? [];
   const inventory = show.inventory ?? [];
 
@@ -614,7 +686,9 @@ export default function LoadingMap({ show, plan, onRacks }: { show: Show; plan: 
                 The tubes in the cue names do not match your racks: {labels.skipped.find((s) => s.why !== "no tubes in its name")!.why}.
               </Text>
             ) : null}
-            {order.fill.length ? (
+            {!loaded ? (
+              <Button label="Choose a layout" icon="grid-outline" variant={labels.fill.length ? "tinted" : "filled"} onPress={() => setLaying(true)} />
+            ) : order.fill.length ? (
               <Button
                 label={`Fill in firing order: ${order.fill.length} cue${order.fill.length === 1 ? "" : "s"}`}
                 icon="time-outline"
@@ -644,6 +718,7 @@ export default function LoadingMap({ show, plan, onRacks }: { show: Show; plan: 
               <Ionicons name={longOnly ? "checkbox" : "square-outline"} size={22} color={longOnly ? COLORS.accent : COLORS.text2} />
               <Text style={styles.strong}>Longer wires only</Text>
             </Tap>
+            {loaded && !editing ? <Button label="Layout" icon="grid-outline" onPress={() => setLaying(true)} accessibilityHint="Shortest wires, grouped by shell type, or firing order" /> : null}
             {fits ? null : (
               <View style={{ flexGrow: 1 }}>
                 <Segmented options={["Large", "Fit"] as const} value={zoom} onChange={setZoom} accessibilityLabel="Map size" compact />
@@ -693,6 +768,7 @@ export default function LoadingMap({ show, plan, onRacks }: { show: Show; plan: 
         />
       ) : null}
       {angledRack ? <AngleSheet show={show} rack={angledRack} onClose={() => setAngled(null)} /> : null}
+      {laying ? <LayoutSheet show={show} onClose={() => setLaying(false)} /> : null}
       {side !== null ? <SideSheet show={show} plan={plan} channel={side} onClose={() => setSide(null)} /> : null}
     </>
   );
@@ -792,6 +868,8 @@ const styles = StyleSheet.create({
   buttons: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: SPACE.sm, marginTop: SPACE.xs },
   wiredBox: { flexDirection: "row", alignItems: "center", gap: SPACE.sm, minHeight: TOUCH_MIN, paddingRight: SPACE.md },
   sum: { gap: SPACE.xs, paddingHorizontal: SPACE.xs },
+  choice: { flexDirection: "row", gap: SPACE.md, alignItems: "flex-start", padding: SPACE.md, borderRadius: RADIUS.md, borderWidth: 1, borderColor: COLORS.hairlineStrong },
+  choiceOn: { borderColor: COLORS.accent },
   modRow: { flexDirection: "row", alignItems: "center", gap: SPACE.sm, minHeight: TOUCH_MIN, borderTopWidth: HAIRLINE, borderTopColor: COLORS.hairlineStrong, paddingTop: SPACE.xs, marginTop: SPACE.xs },
   side: { flexDirection: "row", alignItems: "center", gap: SPACE.md, minHeight: 56, paddingHorizontal: SPACE.md, borderRadius: RADIUS.md, backgroundColor: COLORS.surface2, borderWidth: 1, borderColor: "transparent" },
   sideOn: { borderColor: COLORS.accent, backgroundColor: COLORS.surface3 },

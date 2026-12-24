@@ -105,7 +105,8 @@ ARMED). STOP is never dimmed, including when the status is out of date.
   wires each side takes). A module that feeds two racks stands at one of
   them; "Space between racks" then counts, and the other rack shows it dashed
   at the end nearest to it. Shells with no tube are filled from the labels in
-  their names or in firing order, never over tubes already set.
+  their names or in firing order, never over tubes already set. **Layout** moves
+  a whole show: shortest wires, grouped by shell type, or firing order.
   **My racks** records the racks (rows, tubes, spacing, height; numbering
   under More) and the e-match lengths owned. How the wire is worked out:
   docs/scene-library.md, "Racks and wire".
